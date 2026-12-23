@@ -1,0 +1,12 @@
+[package]
+name = "pear-checker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pear-core.workspace = true
+pear-parser = { path = "../pear-parser" }
+pear-runtime = { path = "../pear-runtime" }
+
+[dev-dependencies]
+serde_json.workspace = true

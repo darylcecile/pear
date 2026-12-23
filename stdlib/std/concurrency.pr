@@ -1,0 +1,30 @@
+module std.concurrency
+import pear.runtime.concurrency as runtime
+
+export class ConcurrencyError {
+  construct(message: String) {}
+}
+
+export type Lock = runtime.Lock
+export type Callback[T] = runtime.Callback[T]
+
+// Transparent forwarding preserves the caller's task group and capture loans.
+export fn thread[T](function: Callback[T]) -> Task[T] fails ConcurrencyError {
+  try runtime.thread(function)
+}
+
+export fn join[T](task: Task[T]) -> T fails ConcurrencyError {
+  try runtime.join(task)
+}
+
+export fn lock() -> Lock fails ConcurrencyError {
+  try runtime.lock()
+}
+
+export fn acquire(lock: Lock) fails ConcurrencyError {
+  try runtime.acquire(lock)
+}
+
+export fn release(lock: Lock) fails ConcurrencyError {
+  try runtime.release(lock)
+}

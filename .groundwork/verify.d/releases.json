@@ -1,0 +1,20 @@
+{
+  "checks": {
+    "release-toolkit": {
+      "command": "bash .groundwork/scripts/check-release.sh",
+      "expect": "A release-profile Pear binary and compiled native runtime are packaged with source, docs and examples; the checksum verifies, and the unpacked CLI passes version/help/check/JIT/native-build assertions using embedded standard modules.",
+      "kind": "workflow",
+      "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "crates/pear-backend/src/lib.rs", ".groundwork/scripts/check-release.sh"],
+      "covers": ["relocatable-toolkit"],
+      "artifacts": ["build.log", "package.log", "smoke.log", "checksum.txt", "contents.txt", "version.txt", "help.txt", "check.json", "run.json", "compile.json", "native.txt"]
+    }
+  },
+  "behaviours": {
+    "relocatable-toolkit": {
+      "description": "Use a downloadable native Pear toolkit with its installed runtime and embedded standard modules.",
+      "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "crates/pear-backend/src/lib.rs"],
+      "entry": "bash .groundwork/scripts/check-release.sh",
+      "guide": ".groundwork/guides/releases.md"
+    }
+  }
+}

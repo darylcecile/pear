@@ -1,0 +1,274 @@
+module std.prelude
+import pear.runtime.string as runtime
+import pear.runtime.convert as conversion
+import std.data.{DataError}
+import std.maths.{MathError}
+import std.temporal as temporal
+
+export prototype Int {
+  fn is_zero() -> Bool { self == 0 }
+  fn is_positive() -> Bool { self > 0 }
+  fn is_negative() -> Bool { self < 0 }
+  fn is_even() -> Bool { self % 2 == 0 }
+  fn is_odd() -> Bool { self % 2 != 0 }
+
+  fn min(other: Int) -> Int {
+    if self < other { return self }
+    other
+  }
+
+  fn max(other: Int) -> Int {
+    if self > other { return self }
+    other
+  }
+
+  fn clamp(minimum: Int, maximum: Int) -> Int fails MathError {
+    if minimum > maximum {
+      return Err(MathError("minimum must not exceed maximum"))
+    }
+    if self < minimum { return minimum }
+    if self > maximum { return maximum }
+    self
+  }
+
+  fn to_string() -> String { conversion.int_to_string(self) }
+
+  fn to_nat() -> Nat fails DataError {
+    try conversion.int_to_nat(self)
+  }
+}
+
+export prototype Nat {
+  fn is_zero() -> Bool { self == 0 }
+  fn is_positive() -> Bool { self > 0 }
+  fn is_even() -> Bool { self % 2 == 0 }
+  fn is_odd() -> Bool { self % 2 != 0 }
+
+  fn min(other: Nat) -> Nat {
+    if self < other { return self }
+    other
+  }
+
+  fn max(other: Nat) -> Nat {
+    if self > other { return self }
+    other
+  }
+
+  fn clamp(minimum: Nat, maximum: Nat) -> Nat fails MathError {
+    if minimum > maximum {
+      return Err(MathError("minimum must not exceed maximum"))
+    }
+    if self < minimum { return minimum }
+    if self > maximum { return maximum }
+    self
+  }
+
+  fn to_string() -> String { conversion.nat_to_string(self) }
+
+  fn to_int() -> Int fails DataError {
+    try conversion.nat_to_int(self)
+  }
+}
+
+export prototype Bool {
+  fn negated() -> Bool { not self }
+  fn to_int() -> Int {
+    if self { return 1 }
+    0
+  }
+  fn to_nat() -> Nat {
+    if self { return 1 }
+    0
+  }
+  fn to_string() -> String {
+    if self { return "true" }
+    "false"
+  }
+}
+
+// String owns its storage in the runtime. Its methods are ordinary Pear code.
+export prototype String {
+  fn replace(search: String, replacement: String) -> String {
+    runtime.replace_first(self, search, replacement)
+  }
+
+  fn bytes() -> Bytes {
+    runtime.bytes(self)
+  }
+
+  // Length counts Unicode scalar values, just like len, not UTF-8 bytes.
+  fn length() -> Nat { len(self) }
+  fn is_empty() -> Bool { len(self) == 0 }
+  fn contains(search: String) -> Bool { search in self }
+
+  fn starts_with(prefix: String) -> Bool {
+    runtime.starts_with(self, prefix)
+  }
+
+  fn ends_with(suffix: String) -> Bool {
+    runtime.ends_with(self, suffix)
+  }
+
+  // ASCII whitespace and case changes leave non-ASCII text unchanged.
+  fn trim() -> String { runtime.trim(self) }
+  fn to_ascii_lowercase() -> String { runtime.ascii_lowercase(self) }
+  fn to_ascii_uppercase() -> String { runtime.ascii_uppercase(self) }
+
+  fn split(separator: String) -> List[String] fails DataError {
+    try runtime.split(self, separator)
+  }
+
+  fn repeated(count: Nat) -> String fails DataError {
+    try runtime.repeated(self, count)
+  }
+
+  // Parsing is strict. Call trim explicitly when whitespace is acceptable.
+  fn to_int() -> Int fails DataError { try conversion.parse_int(self) }
+  fn to_nat() -> Nat fails DataError { try conversion.parse_nat(self) }
+
+  fn to_bool() -> Bool fails DataError {
+    if self == "true" { return true }
+    if self == "false" { return false }
+    Err(DataError("expected true or false"))
+  }
+}
+
+export fn string_replace_first(self: String, search: String, replacement: String) -> String {
+  runtime.replace_first(self, search, replacement)
+}
+
+// Use the factories below for validated values. The raw constructor stores an Int.
+export class DateTime {
+  let unix_milliseconds: Int
+  construct(unix_milliseconds: Int) {}
+}
+
+export prototype DateTime {
+  fn to_unix_milliseconds() -> Int { unix_milliseconds }
+
+  fn to_string() -> String fails temporal.TimeError {
+    try temporal.format(unix_milliseconds)
+  }
+
+  fn year() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[0]
+  }
+
+  fn month() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[1]
+  }
+
+  fn day() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[2]
+  }
+
+  fn hour() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[3]
+  }
+
+  fn minute() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[4]
+  }
+
+  fn second() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[5]
+  }
+
+  fn millisecond() -> Int fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    fields[6]
+  }
+
+  fn with_date(year: Int, month: Int, day: Int) -> DateTime fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    DateTime(try temporal.from_parts(year, month, day, fields[3], fields[4], fields[5], fields[6]))
+  }
+
+  fn with_time(hour: Int, minute: Int, second: Int = 0, millisecond: Int = 0) -> DateTime fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    DateTime(try temporal.from_parts(fields[0], fields[1], fields[2], hour, minute, second, millisecond))
+  }
+
+  fn add_days(amount: Int) -> DateTime fails temporal.TimeError {
+    try datetime_shift(unix_milliseconds, amount, 86400000)
+  }
+
+  fn add_hours(amount: Int) -> DateTime fails temporal.TimeError {
+    try datetime_shift(unix_milliseconds, amount, 3600000)
+  }
+
+  fn add_minutes(amount: Int) -> DateTime fails temporal.TimeError {
+    try datetime_shift(unix_milliseconds, amount, 60000)
+  }
+
+  fn add_seconds(amount: Int) -> DateTime fails temporal.TimeError {
+    try datetime_shift(unix_milliseconds, amount, 1000)
+  }
+
+  fn add_milliseconds(amount: Int) -> DateTime fails temporal.TimeError {
+    try datetime_shift(unix_milliseconds, amount, 1)
+  }
+
+  fn start_of_day() -> DateTime fails temporal.TimeError {
+    let fields = try temporal.parts(unix_milliseconds)
+    DateTime(try temporal.from_parts(fields[0], fields[1], fields[2], 0, 0, 0, 0))
+  }
+
+  fn is_before(other: DateTime) -> Bool fails temporal.TimeError {
+    try temporal.parts(unix_milliseconds)
+    try temporal.parts(other.unix_milliseconds)
+    unix_milliseconds < other.unix_milliseconds
+  }
+
+  fn is_after(other: DateTime) -> Bool fails temporal.TimeError {
+    try temporal.parts(unix_milliseconds)
+    try temporal.parts(other.unix_milliseconds)
+    unix_milliseconds > other.unix_milliseconds
+  }
+
+  fn same_day_as(other: DateTime) -> Bool fails temporal.TimeError {
+    let left = try temporal.parts(unix_milliseconds)
+    let right = try temporal.parts(other.unix_milliseconds)
+    left[0] == right[0] and left[1] == right[1] and left[2] == right[2]
+  }
+
+  fn milliseconds_until(other: DateTime) -> Int fails temporal.TimeError {
+    try temporal.parts(unix_milliseconds)
+    try temporal.parts(other.unix_milliseconds)
+    other.unix_milliseconds - unix_milliseconds
+  }
+}
+
+export fn datetime(timestamp: String) -> DateTime fails temporal.TimeError {
+  DateTime(try temporal.parse(timestamp))
+}
+
+export fn datetime_now() -> DateTime fails temporal.TimeError {
+  try datetime_from_unix_milliseconds(try temporal.now())
+}
+
+export fn datetime_utc(year: Int, month: Int, day: Int) -> DateTime fails temporal.TimeError {
+  DateTime(try temporal.from_parts(year, month, day, 0, 0, 0, 0))
+}
+
+export fn datetime_from_unix_milliseconds(value: Int) -> DateTime fails temporal.TimeError {
+  try temporal.parts(value)
+  DateTime(value)
+}
+
+fn datetime_shift(value: Int, amount: Int, unit: Int) -> DateTime fails temporal.TimeError {
+  try temporal.parts(value)
+  let minimum = try temporal.from_parts(0, 1, 1, 0, 0, 0, 0)
+  let maximum = try temporal.from_parts(9999, 12, 31, 23, 59, 59, 999)
+  // Divide before multiplying. Even the smallest Int amount stays safe here.
+  if amount > (maximum - value) / unit or amount < (minimum - value) / unit {
+    return Err(temporal.TimeError("date arithmetic exceeds years 0000 through 9999"))
+  }
+  DateTime(value + amount * unit)
+}

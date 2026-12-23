@@ -1,0 +1,14 @@
+import std.data.{RefinementError}
+
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
+export fn inspect(raw: Int) -> Bool fails RefinementError {
+  return passed(try Score.check(raw))
+}
+
+log(try inspect(86))
+match inspect(104) {
+  Ok(result) => log(result)
+  Err(reason) => log("invalid")
+}

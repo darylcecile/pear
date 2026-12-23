@@ -1,0 +1,15 @@
+import std.files.{Files, FileError}
+
+export fn readConfig(path: String) -> String uses Files fails FileError {
+  return try Files.read(path)
+}
+
+provide Files = Replay("examples/expected.json") {
+  scope {
+    let a = spawn readConfig("missing.conf")
+    let b = spawn readConfig("app.conf")
+    log(try await a)
+    log(try await b)
+  }
+}
+log("must not run")

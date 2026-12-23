@@ -1,0 +1,11 @@
+module learning.quiz
+
+export type Score = Int{ 0 <= self <= 100 }
+
+export fn passed(s: Score) -> Bool {
+  return s >= 80
+}
+
+fn privateThreshold() -> Int {
+  return 80
+}

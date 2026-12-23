@@ -1,0 +1,10 @@
+class Label {
+  construct(name: Text, grams: Nat) { }
+  destruct() { }
+  fn bulk() -> Bool { grams >= 500 }
+}
+
+prototype small = Label("Anjou", 250)
+let large = small with { grams: 750 }
+log(large.bulk())
+log(small.grams)

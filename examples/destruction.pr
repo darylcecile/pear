@@ -1,0 +1,13 @@
+class Label {
+  construct(name: String) { }
+  destruct() { log(name) }
+}
+
+fn consume(take label: Label) { }
+
+scope {
+  let label = Label("Anjou")
+  consume(take label)
+  log("after take")
+}
+log("after scope")

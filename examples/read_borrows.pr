@@ -1,0 +1,11 @@
+class Image {
+  construct(width: Nat) { }
+}
+
+fn combinedWidth(ref a: Image, ref b: Image) -> Nat {
+  return a.width + b.width
+}
+
+let photo = Image(20)
+log(combinedWidth(ref photo, ref photo))
+log(photo.width)

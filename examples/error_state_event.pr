@@ -1,0 +1,11 @@
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
+state QuizAttempt {
+  start Answering
+  Answering on Submit(s: Score) -> Scored(s)
+  Scored(s) on Continue if passed(s) -> Completed(s)
+}
+
+let attempt = QuizAttempt()
+Continue(take attempt)

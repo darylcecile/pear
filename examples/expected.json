@@ -1,0 +1,538 @@
+{
+  "schema_version": 1,
+  "description": "Conformance requirements, not observed compiler results. Run each case in a fresh process from the repository root.",
+  "version": 1,
+  "calls": [
+    {
+      "effect": "std.files.Files",
+      "operation": "read",
+      "arguments": ["app.conf"],
+      "result": {"Ok": "theme=dark"}
+    },
+    {
+      "effect": "std.files.Files",
+      "operation": "read",
+      "arguments": ["user.conf"],
+      "result": {"Ok": "language=en"}
+    },
+    {
+      "effect": "std.files.Files",
+      "operation": "read",
+      "arguments": ["missing.conf"],
+      "result": {"Err": {"type": "std.files.FileError", "message": "not found"}}
+    }
+  ],
+  "contract": {
+    "working_directory": ".",
+    "source_encoding": "UTF-8",
+    "stdout": "Exact text when a string is given. Null means that no console-output assertion applies.",
+    "diagnostics": "Required semantic categories. Only code fields name fixed compiler codes. Categories are not compiler codes. Additional diagnostics may occur.",
+    "proof": "Expected proof result. not_applicable means the case declares no required model.",
+    "verification": "unverified until a saved run checks the corresponding assertions. Expected data is never observed evidence.",
+    "replay": "version and calls are the Replay recording. Other top-level keys are conformance metadata. Each case starts with all entries unused."
+  },
+  "commands": {
+    "check": "pear check {path}",
+    "check_json": "pear check {path} --json",
+    "run": "pear run {path}",
+    "compile_native": "pear compile {path}",
+    "compile_wasm": "pear compile {path} --target wasm",
+    "lint": "pear lint {path}",
+    "format": "pear fmt {path}"
+  },
+  "support_files": [
+    "examples/modules/learning/quiz.pr",
+    "examples/modules/learning/other.pr"
+  ],
+  "valid": [
+    {
+      "id": "hello",
+      "path": "examples/hello.pr",
+      "sections": ["01"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "Hello\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "fibonacci",
+      "path": "examples/fibonacci.pr",
+      "sections": ["01", "11"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "55\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "values",
+      "path": "examples/values.pr",
+      "sections": ["01"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "2\n1\n0\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "scopes",
+      "path": "examples/scopes.pr",
+      "sections": ["01", "06"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "2\n1\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "module-alias",
+      "path": "examples/modules/alias.pr",
+      "sections": ["02"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "true\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "module-named",
+      "path": "examples/modules/named.pr",
+      "sections": ["02"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "true\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "module-namespaces",
+      "path": "examples/modules/namespaces.pr",
+      "sections": ["02"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "true\nfalse\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "prototypes",
+      "path": "examples/prototypes.pr",
+      "sections": ["03"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "true\n250\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "prototype-nested",
+      "path": "examples/prototype_nested.pr",
+      "sections": ["03"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "750\n250\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "strings",
+      "path": "examples/strings.pr",
+      "sections": ["03"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "ripe pear green\ngreen pear green\ngreen pear green\nripe green pear green\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "destruction",
+      "path": "examples/destruction.pr",
+      "sections": ["03", "04"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "Anjou\nafter take\nafter scope\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "ownership",
+      "path": "examples/ownership.pr",
+      "sections": ["04"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "20\n10\n10\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "read-borrows",
+      "path": "examples/read_borrows.pr",
+      "sections": ["04"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "40\n20\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "effect-interface",
+      "path": "examples/effect_interface.pr",
+      "sections": ["05"],
+      "phase": "check",
+      "expected": {"exit_code": 0, "stdout": null, "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "effects",
+      "path": "examples/effects.pr",
+      "sections": ["05"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "theme=dark\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "effects-error",
+      "path": "examples/effects_error.pr",
+      "sections": ["05"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "not found\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "typed-errors",
+      "path": "examples/typed_errors.pr",
+      "sections": ["05", "07"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "7\nrejected\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "tasks",
+      "path": "examples/tasks.pr",
+      "sections": ["05", "06"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "theme=dark\nlanguage=en\nBoth files loaded\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"},
+      "remaining_assertion": "A runtime test must observe overlapping task execution. Output order only follows the awaits."
+    },
+    {
+      "id": "task-join",
+      "path": "examples/task_join.pr",
+      "sections": ["06"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "child\njoined\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "refinements",
+      "path": "examples/refinements.pr",
+      "sections": ["07"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "false\n0\n100\ninvalid\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "refinement-try",
+      "path": "examples/refinement_try.pr",
+      "sections": ["05", "07", "10"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "true\ninvalid\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "quiz-pass",
+      "path": "examples/quiz_pass.pr",
+      "sections": ["08"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "You can continue to the next lesson\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "quiz-refused",
+      "path": "examples/quiz_refused.pr",
+      "sections": ["08"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "refused twice\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "model-guarded",
+      "path": "examples/model_guarded.pr",
+      "sections": ["09", "12"],
+      "phase": "check",
+      "expected": {
+        "exit_code": 0,
+        "stdout": null,
+        "diagnostics": [],
+        "proof": {"status": "proved", "model": "QuizCompletion", "required": true, "states": 123, "reachable": {"Answering": 1, "Scored": 101, "Completed": 21}}
+      },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "model-unreachable",
+      "path": "examples/model_unreachable.pr",
+      "sections": ["09"],
+      "phase": "check",
+      "expected": {
+        "exit_code": 0,
+        "stdout": null,
+        "diagnostics": [],
+        "proof": {"status": "proved", "model": "QuizCompletion", "required": true, "states": 102, "reachable": {"Answering": 1, "Scored": 101, "Completed": 0}, "unreachable": ["Completed"]}
+      },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "lint-unused",
+      "path": "examples/modules/lint_unused.pr",
+      "sections": ["02", "12"],
+      "phase": "lint",
+      "expected": {"exit_code": 0, "stdout": null, "diagnostics": [{"category": "unused_import", "severity": "warning", "name": "quiz"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "format",
+      "path": "examples/format_input.pr",
+      "sections": ["12"],
+      "phase": "format",
+      "expected": {
+        "exit_code": 0,
+        "stdout": null,
+        "diagnostics": [],
+        "proof": {"status": "not_applicable"},
+        "formatted_source": "fn identity(value: Int) -> Int {\n  return value // Keep this comment.\n}\n\nlog(identity(7))\n",
+        "idempotent": true,
+        "run_stdout": "7\n"
+      },
+      "verification": {"status": "unverified"}
+    }
+  ],
+  "errors": [
+    {
+      "id": "replay-missing",
+      "path": "examples/replay_missing.pr",
+      "sections": ["05"],
+      "phase": "run",
+      "expected": {"exit_code": "nonzero", "stdout": "", "diagnostics": [{"category": "replay_infrastructure_failure", "message": "Replay has no matching unused call"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"},
+      "remaining_assertion": "A runtime test must prove no live file access occurs. This console result alone cannot establish that."
+    },
+    {
+      "id": "nat-negative",
+      "path": "examples/error_nat_negative.pr",
+      "sections": ["01"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "negative_nat"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "let-assignment",
+      "path": "examples/error_let_assignment.pr",
+      "sections": ["01"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "immutable_binding_assignment"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "scope-name",
+      "path": "examples/error_scope_name.pr",
+      "sections": ["01"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "name_out_of_scope", "name": "inner"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "module-private",
+      "path": "examples/modules/error_private.pr",
+      "sections": ["02"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "private_module_member", "name": "privateThreshold"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "module-not-effect",
+      "path": "examples/modules/error_module_effect.pr",
+      "sections": ["02", "05"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "module_is_not_effect", "name": "quiz"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "prototype-write",
+      "path": "examples/error_prototype_write.pr",
+      "sections": ["03"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "immutable_prototype_field"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "use-after-take",
+      "path": "examples/error_use_after_take.pr",
+      "sections": ["04"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "use_after_take", "name": "photo"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "borrow-overlap",
+      "path": "examples/error_borrow_overlap.pr",
+      "sections": ["04"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "overlapping_mutable_borrow", "name": "photo"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "effect-contract",
+      "path": "examples/error_effect_contract.pr",
+      "sections": ["05"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "undeclared_exported_effect", "effect": "std.files.Files"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "try-permission",
+      "path": "examples/error_try_permission.pr",
+      "sections": ["05"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "undeclared_exported_error", "error_type": "FileError"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "task-failure",
+      "path": "examples/error_task_failure.pr",
+      "sections": ["05", "06"],
+      "phase": "run",
+      "expected": {"exit_code": "nonzero", "stdout": "", "diagnostics": [{"category": "unhandled_task_error", "error_type": "FileError", "message": "not found"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"},
+      "remaining_assertion": "Runtime instrumentation must establish cancellation and joining before failure returns."
+    },
+    {
+      "id": "task-overlap",
+      "path": "examples/error_task_overlap.pr",
+      "sections": ["04", "06"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "overlapping_task_write", "name": "photo"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "spawn-without-scope",
+      "path": "examples/error_spawn_scope.pr",
+      "sections": ["06"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "spawn_without_scope"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "score-literal",
+      "path": "examples/error_score_literal.pr",
+      "sections": ["07", "10"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "refinement_violation", "code": "P104"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "score-input",
+      "path": "examples/error_score_input.pr",
+      "sections": ["07", "10"],
+      "phase": "check",
+      "expected": {
+        "exit_code": "nonzero",
+        "stdout": null,
+        "diagnostics": [{"category": "unproved_refinement", "code": "P104", "file": "examples/error_score_input.pr", "range": [5, 17, 5, 20], "edit_kind": "match", "review": true}],
+        "proof": {"status": "not_applicable"}
+      },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "score-input-try",
+      "path": "examples/error_score_input_try.pr",
+      "sections": ["07", "10"],
+      "phase": "check",
+      "expected": {
+        "exit_code": "nonzero",
+        "stdout": null,
+        "diagnostics": [{"category": "unproved_refinement", "code": "P104", "file": "examples/error_score_input_try.pr", "range": [7, 17, 7, 20], "edit": "try Score.check(raw)", "review": true}],
+        "proof": {"status": "not_applicable"}
+      },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "match-incomplete",
+      "path": "examples/error_match_incomplete.pr",
+      "sections": ["07"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "non_exhaustive_result_match", "missing_variant": "Err"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "state-event",
+      "path": "examples/error_state_event.pr",
+      "sections": ["08"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "invalid_known_state_event", "event": "Continue", "stage": "Answering"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "model-unguarded",
+      "path": "examples/error_model_unguarded.pr",
+      "sections": ["09", "12"],
+      "phase": "check",
+      "expected": {
+        "exit_code": "nonzero",
+        "stdout": null,
+        "diagnostics": [],
+        "proof": {"status": "violation", "model": "QuizCompletion", "required": true, "counterexample_stages": ["Answering", "Scored", "Completed"], "violating_score": {"minimum": 0, "maximum": 79}}
+      },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "model-threshold",
+      "path": "examples/error_model_threshold.pr",
+      "sections": ["09", "12"],
+      "phase": "check",
+      "expected": {
+        "exit_code": "nonzero",
+        "stdout": null,
+        "diagnostics": [],
+        "proof": {"status": "violation", "model": "QuizCompletion", "required": true, "counterexample_stages": ["Answering", "Scored", "Completed"], "violating_score": 79}
+      },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "model-unbounded",
+      "path": "examples/error_model_unbounded.pr",
+      "sections": ["09", "12"],
+      "phase": "check",
+      "expected": {
+        "exit_code": "nonzero",
+        "stdout": null,
+        "diagnostics": [],
+        "proof": {"status": "incomplete", "model": "Nonnegative", "required": true, "reason_category": "unrefined_transition_parameter"}
+      },
+      "verification": {"status": "unverified"}
+    }
+  ],
+  "cross_mode_requirements": [
+    {
+      "id": "llvm-backends",
+      "case": "fibonacci",
+      "modes": ["llvm-orc", "llvm-native", "llvm-wasm"],
+      "expected_stdout": "55\n",
+      "assertions": ["Execute real emitted machine code.", "Compile ORC functions on demand.", "Link WebAssembly with wasm-ld and execute it with a console host."],
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "required-proof-gate",
+      "cases": ["model-unguarded", "model-threshold", "model-unbounded"],
+      "modes": ["check", "llvm-orc", "llvm-native", "llvm-wasm"],
+      "expected_exit_code": "nonzero",
+      "assertions": ["Reject before user code or code generation.", "Keep violation and incomplete distinct in JSON."],
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "diagnostic-parity",
+      "cases": ["score-input", "score-input-try"],
+      "modes": ["text", "json"],
+      "assertions": ["Use the same P104 diagnostic and exclusive source range.", "Suggest match, not try, when the caller does not permit the refinement error.", "Suggest try Score.check(raw) when the caller permits std.data.RefinementError.", "Mark the proposed edit for review."],
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "bounded-search-limit",
+      "case": "model-guarded",
+      "entry_point": "pear_verifier::verify",
+      "limit": 2,
+      "expected_proof_status": "incomplete",
+      "assertions": ["Pass the checked guarded model and limit 2 to the verifier.", "Do not report a proof after the limit stops the finite search.", "Apply the required-proof gate to the incomplete result."],
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "incremental-body-edit",
+      "before": "model-guarded",
+      "after": "model-threshold",
+      "edit": {"old": "s >= 80", "new": "s >= 79", "occurrence": 1},
+      "assertions": ["Apply the edit to one source path with the same cache.", "Reuse compatible caller type checks.", "Repeat the dependent proof.", "Report the violation at score 79.", "Measure clean-check and edit-check time separately."],
+      "verification": {"status": "unverified"}
+    }
+  ],
+  "remaining_gaps": [
+    "No compiler run is recorded by this manifest.",
+    "The bounded-search-limit requirement uses the verifier API because the CLI limit option is not fixed.",
+    "Output fixtures do not prove task overlap, cancellation, memory cleanup, or absence of live Replay fallback.",
+    "Runtime-owned standard-library APIs and host capability tests need their own examples.",
+    "Coverage at or above 95 percent requires measured whole-implementation coverage, not a count of these cases."
+  ]
+}

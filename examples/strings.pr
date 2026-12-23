@@ -1,0 +1,5 @@
+let name: String = "green pear green"
+log(name.replace("green", "ripe"))
+log(name)
+log(name.replace("blue", "ripe"))
+log(name.replace("", "ripe "))

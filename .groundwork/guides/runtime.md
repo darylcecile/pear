@@ -1,0 +1,174 @@
+# Runtime verification and durable decisions
+
+## Ownership and tasks
+
+The implementation is `runtime/pear_runtime.c`.
+The public ABI is `runtime/pear_runtime.h`.
+The foundation owns ABI declarations.
+The compiler calls native functions. There is no source interpreter.
+
+Frames keep deterministic reverse-order owner lists. They do not trace values.
+`pear_frame_take` detaches an owner before transfer.
+The consuming object, sequence, map, field, index, result, and assignment APIs
+preserve the moved value. Their error paths release transferred inputs.
+
+`pear_clone` rejects recursive destructor-bearing and linear values.
+`pear_with` is an explicit independent construction, not an implicit copy.
+It permits a new destructor-bearing object but rejects shared resource fields.
+Result, field, and index take operations leave drop-safe empty storage.
+Task await copies a copyable result. It moves a linear result once.
+
+POSIX threads provide real task overlap.
+A scope owns its task records until it joins every child.
+Read-only copyable inputs use snapshots. Linear read-only inputs remain loans.
+The checker must enforce each loan's lifetime until the child joins.
+An explicit await can establish that join before the enclosing scope ends.
+Task providers share Replay cursors safely.
+The first failure retains payload identity internally.
+Later failures cannot replace its cause.
+A body Err reaches `pear_scope_fail` before the join.
+Spawning into a failed group does not execute the new task.
+
+Cancellation is cooperative, not forced.
+Sleep checks at 10 ms intervals. Runtime calls and compiler loop checks
+are cancellation points. DNS and host calls can delay completion.
+Destructors still run during error cleanup.
+
+Task context faults are separate from typed outcomes.
+`task_run` stores no fabricated `Err(ConcurrencyError)`.
+`pear_await`, `pear_await_take`, and `pear_scope_leave` propagate a child's
+fatal context message before user typed error handling.
+Scope exit still joins all children before it returns.
+Groups record the first domain payload or fatal message under their mutex.
+That cause is installed before cancellation becomes visible.
+A cooperative cancellation marker can be cleared during scope cleanup when
+the group already holds its original domain error.
+That error keeps its payload identity.
+A genuine runtime fault is never cleared as cooperative cancellation.
+
+These choices implement the shared
+[architecture contract](architecture.md#runtime-abi).
+They prevent the observed duplicate-destructor failures caused by treating a
+Result extraction or a taken constructor argument as a deep copy.
+Internal identity reference counts are not a tracing collector.
+
+## Libraries and platforms
+
+`stdlib/std/*.pr` owns the public module declarations and function bodies.
+`stdlib/prelude.pr` owns the public String prototype methods.
+`crates/pear-runtime/src/lib.rs` embeds these sources and describes only typed
+internal operations and core builtins.
+`docs/standard-library.md` specifies arguments, units, errors, and platform limits.
+Public Pear functions call the real runtime implementation through internal
+operations or the Files effect. The backend source-library tests exercise
+these compiled wrappers; native C tests alone do not verify that layer.
+Filesystem tests use files under the driver's private working directory.
+Network tests use local listening sockets bound to loopback.
+Crypto vectors exercise OpenSSL SHA-256 and RFC 4231 HMAC.
+
+Native C requires GCC or Clang, libcurl, OpenSSL, libm, and POSIX threads.
+The test driver links `-lcurl -lcrypto -lm -pthread`.
+The wasm driver uses `PEAR_CLANG`, `PEAR_WASM_LD`, `PEAR_WASI_SYSROOT`, and
+`PEAR_WASMTIME`, or the confirmed local backend tool locations.
+Unsupported wasm OS operations return capability errors.
+WASI Replay can read a saved recording from a host-preopened directory.
+Live Files operations and recording capture remain unsupported.
+Pure runtime operations execute in an actual Wasmtime process.
+
+The native driver runs ASan, UBSan, LSan, and a separate TSan execution.
+`runtime/tests/lsan.supp` suppresses only the host libp11-kit constructor's
+29-byte locale allocation. It does not suppress Pear code.
+The log retains the suppression count.
+TSan checks the real overlap, lock, provider, and shared-read journeys.
+It supplements the explicit synchronization and join assertions.
+
+## Record and Replay
+
+`pear_record_begin` starts a context-owned writer.
+It appends `.json` when needed.
+`pear_effect_call` records actual effect outcomes under the shared context lock.
+The format is UTF-8 JSON with `version:1` and a `calls` array.
+Each call has `effect`, `operation`, `arguments`, and exactly one Ok or Err result.
+Canonical class names and complete fields are written.
+The legacy message-only error shape requires the exact canonical class name.
+Short labels are never resolved by nominal suffix matching.
+`pear_effect_call_typed` accepts an immutable call-site `PearType` descriptor.
+It checks live provider outcomes without cloning or replacing the owner.
+It decodes Replay data into the declared concrete type before returning it.
+Built-in Files calls use six trusted result descriptors.
+An untyped custom call fails closed.
+Mismatches, missing providers, and Replay misses fail the context, not a fabricated
+typed Result. Invalid owners are dropped once before user error handling.
+
+Schemas describe numeric types, containers, exact nominal names and fields,
+results, unions, and refinements. A Replay union must match exactly one member.
+Refinement callbacks execute outside Replay and recording locks.
+Shape validation precedes construction and attachment of user destructors.
+Arrays represent lists, tuples, or sets according to the schema.
+Bytes use `$bytes` arrays. Non-string maps use `$map` key/value pairs.
+String maps use JSON objects, except a single `$map` key uses the pair form.
+Objects use canonical `type` and `fields` members.
+Opaque resources, functions, and tasks cannot be recorded or replayed.
+See the standard-library reference for exact JSON shapes.
+
+`builtin_bounds()` publishes numeric, ordered, and copyable requirements.
+`FunctionType.call_contracts` carries those requirements through first-class
+function values, including collection shape and task scope requirements.
+
+`pear_record_end` is a terminal program finalizer.
+It requires all task scopes to have joined.
+It drains global destructors while recording remains active.
+It then flushes and closes the recording.
+The context remains alive so the backend can report a final save error.
+Repeated finalization does not repeat destructors.
+Finalization without a recording still drains globals.
+
+Captured Files operations include read, write, exists, list, remove, and mkdir.
+Opaque resource serialization fails explicitly.
+Capture does not mutate process environment variables.
+Replay consumes the next exact unused match under a resource lock.
+Set and map arguments compare by value, not insertion order.
+A miss never falls back to live I/O.
+The capture tests delete the original file before replaying its saved result.
+They also verify that replayed writes do not create files.
+
+## Checks
+
+Use the real darylcecile/groundwork engine:
+
+```sh
+groundwork trace status
+groundwork view guide runtime
+groundwork verify runtime-native runtime-metadata runtime-wasm --fresh
+groundwork view report RUN_ID
+```
+
+If Groundwork is not on PATH, use the verified session-local command:
+
+```sh
+node /path/to/groundwork/skills/verify-work/verify.mjs verify runtime-native runtime-metadata runtime-wasm --fresh
+```
+
+`runtime-native` builds and runs the C tests three times.
+The first execution uses memory and undefined-behavior sanitizers.
+The second execution uses ThreadSanitizer.
+The third execution collects GCC coverage.
+The driver runs each invocation in `.groundwork/cache/runtime-check-PID`.
+It copies full build, test, sanitizer, and coverage evidence to Groundwork.
+Build logs include actual compiler versions, quoted commands, and exit statuses.
+Successful clean builds therefore retain nonempty, meaningful build evidence.
+`runtime-coverage.mjs` requires every `runtime/*.c` file in the GCC report.
+There are no C implementation exclusions.
+Each source file must meet 95 percent line coverage.
+Branch and function coverage are reported, not mislabeled as line coverage.
+
+`runtime-metadata` runs only `cargo test -p pear-runtime`.
+Set `LLVM_COV` and `LLVM_PROFDATA` to tools matching rustc.
+Tests are outside `src`, so test code does not inflate implementation coverage.
+The gate requires 95 percent Rust metadata line coverage separately from C.
+The workspace-wide Rust coverage worker owns the combined compiler report.
+
+`runtime-wasm` compiles both the actual runtime and the capability test with
+Clang, links with wasm-ld, and executes the result with Wasmtime.
+The check asserts real arithmetic and string results.
+It also asserts explicit capability errors for unsupported OS operations.

@@ -1,0 +1,24 @@
+class Problem {
+  construct(message: String) { }
+}
+
+fn accept() -> Int fails Problem {
+  return 7
+}
+
+fn reject() -> Int fails Problem {
+  return Err(Problem("rejected"))
+}
+
+export fn relay() -> Int fails Problem {
+  return try reject()
+}
+
+match accept() {
+  Ok(value) => log(value)
+  Err(reason) => log(reason.message)
+}
+match relay() {
+  Ok(value) => log(value)
+  Err(reason) => log(reason.message)
+}

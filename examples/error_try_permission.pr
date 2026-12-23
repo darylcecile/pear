@@ -1,0 +1,5 @@
+import std.files.{Files, FileError}
+
+export fn readConfig(path: String) -> String uses Files {
+  return try Files.read(path)
+}

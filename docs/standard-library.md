@@ -1,0 +1,518 @@
+# Standard library
+
+The public standard library is written in Pear.
+The compiler parses, checks, and compiles these modules like application modules.
+Their bodies call typed internal operations.
+Rust metadata describes those internal operations, not the public module APIs.
+The internal operations call `runtime/pear_runtime.c`.
+The runtime does not evaluate source code or an AST.
+
+## Read the source
+
+| Area | Pear source |
+| --- | --- |
+| Int, Nat, Bool, String, and DateTime values | [prelude.pr](../stdlib/prelude.pr) |
+| Filesystem and the Files effect | [files.pr](../stdlib/std/files.pr) |
+| Maths and generic functions | [maths.pr](../stdlib/std/maths.pr) |
+| Network resources | [net.pr](../stdlib/std/net.pr) |
+| Data and collections | [data.pr](../stdlib/std/data.pr) |
+| Time | [temporal.pr](../stdlib/std/temporal.pr) |
+| Tasks and locks | [concurrency.pr](../stdlib/std/concurrency.pr) |
+| Secure-library operations | [crypto.pr](../stdlib/std/crypto.pr) |
+
+Start with `module`, `import`, and `export fn` in `maths.pr`.
+Read `files.pr` for an effect declaration and a function that uses it.
+Read `prelude.pr` for primitive type prototypes and their `self` receiver.
+String storage remains native. Its public methods are Pear functions.
+The `pear.runtime.*` imports are private to the bundled library.
+Applications use the public `std.*` modules and String methods.
+
+The compiler embeds these source files when it is built.
+An installed CLI does not need a `stdlib` directory in the working directory.
+The sources keep stable `stdlib/` diagnostic paths.
+Changing a library body changes its checked and compiled cache inputs.
+Public function values call the same compiled bodies as direct calls.
+
+Import a module with an alias. For example:
+
+```pear
+import std.maths as maths
+log(try maths.sqrt(9.0))
+```
+
+`Text` is an alias for `String`.
+An omitted parameter mode means `ref`.
+`mut` permits a change to the caller's value.
+`take` transfers its owner.
+`T fails E` returns `Ok(T)` or `Err(E)`.
+The tables below show the success type and the error type separately.
+
+## Value methods
+
+The prelude supplies these methods without an import.
+Each method returns a value. It does not change its receiver.
+Use `try` or `match` when a method can fail.
+See the executable [beginner example](../examples/beginner_values.pr).
+
+| Type | Methods | Result |
+| --- | --- | --- |
+| `Int`, `Nat` | `is_zero()`, `is_positive()`, `is_even()`, `is_odd()` | `Bool` |
+| `Int` | `is_negative()` | `Bool` |
+| `Int`, `Nat` | `min(other)`, `max(other)` | The same numeric type |
+| `Int`, `Nat` | `clamp(minimum, maximum)` | The same numeric type; fails `std.maths.MathError` |
+| `Int`, `Nat`, `Bool` | `to_string()` | `String` |
+| `Int` | `to_nat()` | `Nat`; fails `std.data.DataError` |
+| `Nat` | `to_int()` | `Int`; fails `std.data.DataError` |
+| `Bool` | `negated()` | `Bool` |
+| `Bool` | `to_int()`, `to_nat()` | `Int` or `Nat` |
+
+`min`, `max`, and `clamp` take arguments of the receiver's type.
+Clamp limits the result to the inclusive bounds.
+Reversed bounds return `Err(MathError)`.
+Negative odd integers satisfy `is_odd()`.
+These predicates and bounds methods do not negate the receiver.
+They work at both numeric extremes.
+
+`Int` ranges from -9223372036854775808 to 9223372036854775807.
+`Nat` ranges from 0 to 18446744073709551615.
+Converting a negative `Int` to `Nat` returns `Err(DataError)`.
+Converting a `Nat` above the maximum `Int` returns `Err(DataError)`.
+Conversions do not wrap or truncate.
+Numeric `to_string()` produces decimal digits, with a minus sign when needed.
+Bool conversions produce `true`/`false` text or the numbers 1/0.
+
+```pear
+let score: Int = 107
+log(try score.clamp(0, 100))
+log(score)
+```
+
+This prints `100`, then `107`. The method does not change `score`.
+
+## Strings and bytes
+
+Strings contain valid UTF-8. A string index selects one Unicode scalar value.
+It does not select a byte or a grapheme cluster. Indices start at zero.
+An invalid index causes a runtime failure.
+Bytes can contain any byte value. A byte index returns a `Nat` from 0 to 255.
+
+| Operation | Signature |
+| --- | --- |
+| `print`, `log` | `(value: T) -> Unit` |
+| `len` | `(value: T) -> Nat` for strings, bytes, and containers |
+| `String.replace` | `(self: String, search: String, replacement: String) -> String` |
+| `string_replace_first` | Same arguments and result as `String.replace` |
+| `String.bytes` | `(self: String) -> Bytes` |
+| `std.data.bytes` | `(text: String) -> Bytes` |
+| `std.data.text` | `(bytes: Bytes) -> String fails std.data.DataError` |
+
+Both output functions append one newline.
+Byte output uses lowercase hexadecimal.
+Replacement changes the first literal match only.
+An empty search inserts the replacement once at the start.
+The receiver does not change.
+
+### String methods
+
+| Method | Result | Error |
+| --- | --- | --- |
+| `length()` | `Nat` | — |
+| `is_empty()` | `Bool` | — |
+| `contains(search: String)` | `Bool` | — |
+| `starts_with(prefix: String)`, `ends_with(suffix: String)` | `Bool` | — |
+| `trim()` | `String` | — |
+| `split(separator: String)` | `List[String]` | `std.data.DataError` |
+| `repeated(count: Nat)` | `String` | `std.data.DataError` |
+| `to_ascii_lowercase()`, `to_ascii_uppercase()` | `String` | — |
+| `to_int()`, `to_nat()`, `to_bool()` | `Int`, `Nat`, or `Bool` | `std.data.DataError` |
+
+`length()` counts Unicode scalar values, like `len`.
+It does not count UTF-8 bytes or visible grapheme clusters.
+For example, `"é🫐"` has length 2.
+Search, prefix, and suffix checks use literal, case-sensitive text.
+An empty search, prefix, or suffix matches.
+
+`trim()` removes ASCII space, tab, line feed, carriage return, vertical tab,
+and form feed from both ends.
+It preserves internal whitespace and non-ASCII whitespace, including no-break space.
+The ASCII case methods change only `A`–`Z` or `a`–`z`.
+They preserve all other Unicode characters.
+They do not perform Unicode case folding or locale-specific conversion.
+
+`split()` keeps empty fields, including a field after a trailing separator.
+For example, `"pear,,plum,"` split on `","` has four fields.
+An empty receiver with a nonempty separator gives one empty field.
+An empty separator returns `Err(DataError)`.
+`repeated(0)` and repeating an empty string return an empty string.
+The name is `repeated`, because `repeat` is a language keyword.
+A result whose byte length plus its terminator cannot fit the host address
+space returns `Err(DataError)`.
+A genuine allocation failure is a fatal runtime error.
+
+String conversions accept only these complete forms:
+
+- `to_int()`: an optional `+` or `-`, then one or more ASCII digits.
+- `to_nat()`: one or more ASCII digits, without a sign.
+- `to_bool()`: exactly `true` or `false`.
+
+Whitespace, separators, fractional values, and numeric overflow return `Err(DataError)`.
+Use `trim()` explicitly if input may contain surrounding ASCII whitespace.
+
+## DateTime
+
+The prelude supplies a real Pear `DateTime` class and UTC factory functions.
+No import is needed.
+Use `datetime(...)`, `datetime_now()`, `datetime_utc(...)`, or
+`datetime_from_unix_milliseconds(...)` to create validated values.
+Its prototype methods read components, replace dates or times, add signed
+amounts, and compare values without changing the receiver.
+Failures use `std.temporal.TimeError`.
+
+Read the [DateTime guide](datetime.md) for examples, boundaries, and the
+unchecked low-level constructor contract.
+
+## Filesystem
+
+`std.files.Files` is an explicit effect.
+Use `import std.files.{Files, FileError}` to import the effect and its error.
+The `std.files.read` function calls `Files.read` from its Pear body.
+It uses the active provider. Without an override, it uses the native provider.
+Each operation below can fail with `std.files.FileError`.
+
+| Operation | Signature |
+| --- | --- |
+| `read` | `(path: String) -> String` |
+| `write` | `(path: String, content: String) -> Unit` |
+| `exists` | `(path: String) -> Bool` |
+| `list` | `(path: String) -> List[String]` |
+| `remove` | `(path: String) -> Unit` |
+| `mkdir` | `(path: String) -> Unit` |
+
+Paths use the host platform's filesystem rules.
+Paths must not contain a NUL character.
+`read` rejects invalid UTF-8.
+`write` replaces the file contents.
+`list` returns immediate entry names. The order is not specified.
+`mkdir` creates one directory. It does not create missing parent directories.
+`remove` removes one file or an empty directory.
+Missing paths make `exists` return `Ok(false)`.
+Other filesystem errors return `Err`.
+
+## Maths
+
+| Operation | Signature | Error |
+| --- | --- | --- |
+| `std.maths.abs` | `(value: T) -> T`, numeric `T` | Context failure on integer overflow |
+| `std.maths.min`, `max` | `(left: T, right: T) -> T`, ordered `T` | Context failure for unordered values |
+| `std.maths.sqrt`, `sin`, `cos`, `floor`, `ceil`, `round` | `(value: Float) -> Float` | `std.maths.MathError` |
+| `std.maths.pow` | `(base: Float, exponent: Float) -> Float` | `std.maths.MathError` |
+
+Trigonometric arguments use radians.
+`round` rounds halfway values away from zero.
+Domain and range errors return `Err`.
+Integer operators check overflow and division by zero.
+`Int` uses signed 64-bit values. `Nat` uses unsigned 64-bit values.
+`Float` uses binary64.
+Numeric generic inputs must use `Int`, `Nat`, or `Float`.
+`abs` returns the base numeric type when its input has a refinement.
+Ordered generic inputs must use numbers, strings, or bytes.
+The compiler rejects unsupported generic arguments, including through aliases.
+
+## Net
+
+Each operation can fail with `std.net.NetError`.
+
+| Operation | Signature |
+| --- | --- |
+| `std.net.get` | `(url: String) -> String` |
+| `std.net.request` | `(method: String, url: String, body: String) -> String` |
+| `std.net.tcp_connect` | `(host: String, port: Nat) -> std.net.Socket` |
+| `std.net.tcp_send` | `(mut socket: std.net.Socket, data: Bytes) -> Nat` |
+| `std.net.tcp_receive` | `(mut socket: std.net.Socket, limit: Nat) -> Bytes` |
+| `std.net.close` | `(mut socket: std.net.Socket) -> Unit` |
+
+HTTP uses libcurl. HTTPS uses its configured TLS provider.
+Certificate checks remain enabled.
+Only HTTP and HTTPS URLs are accepted.
+The result contains the UTF-8 response body.
+HTTP status 400 or greater returns an error.
+The connection timeout is 5 seconds. The HTTP timeout is 30 seconds.
+Redirects are not followed automatically.
+
+TCP uses host sockets and DNS.
+Ports must be from 1 to 65535.
+`tcp_send` sends the complete input or returns an error.
+`tcp_receive` returns at most `limit` bytes.
+An empty result indicates the end of the input.
+The receive limit must not exceed `INT_MAX`.
+Socket send and receive operations use a 5-second host timeout.
+Dropping the last socket owner closes the socket.
+An explicit second close returns an error.
+
+## Data
+
+| Operation | Signature | Error |
+| --- | --- | --- |
+| `std.data.sort` | `(items: List[T]) -> List[T]` | Context failure for unordered elements |
+| `std.data.range` | `(begin: Int, end: Int) -> List[Int]` | Context failure on allocation |
+| `std.data.list` | `() -> List[T]` | — |
+| `std.data.map` | `() -> Map[K,V]` | — |
+| `std.data.set` | `() -> Set[T]` | — |
+| `std.data.contains` | `(items: T, key: K) -> Bool` | — |
+| `std.data.get` | `(items: Map[K,V], key: K) -> V` | `std.data.DataError` |
+| `std.data.put` | `(mut items: Map[K,V], key: K, value: V) -> Unit` | — |
+| `std.data.keys` | `(items: Map[K,V]) -> List[K]` | — |
+| `std.data.values` | `(items: Map[K,V]) -> List[V]` | — |
+| `std.data.iterator` | `(items: List[T]) -> std.data.Iterator[T]` | — |
+| `std.data.next` | `(mut iterator: std.data.Iterator[T]) -> T` | `std.data.EndOfIteration` |
+
+Lists preserve element order.
+Sets remove equal duplicate elements.
+Map keys use value equality.
+A duplicate map key replaces the previous value.
+Keys and values use insertion order.
+`contains` checks map keys or list, tuple, and set elements.
+
+`sort` returns a stable, independent list.
+It orders numbers, strings, or bytes.
+It does not change the input.
+`range` excludes `end`. An empty or descending range returns an empty list.
+`iterator` owns an independent snapshot of the list.
+`next` returns `Err(EndOfIteration)` after the last item.
+Linear elements require an explicit move. Copying operations reject them.
+`sort` requires ordered, copyable elements.
+`get` and `values` require copyable values. `keys` requires copyable keys.
+`put` requires copyable keys and values.
+`iterator` and `next` require copyable elements.
+
+## Temporal
+
+Each operation can fail with `std.temporal.TimeError`.
+
+| Operation | Signature |
+| --- | --- |
+| `std.temporal.now` | `() -> Int` |
+| `std.temporal.monotonic` | `() -> Int` |
+| `std.temporal.sleep` | `(milliseconds: Nat) -> Unit` |
+| `std.temporal.format` | `(unix_milliseconds: Int) -> String` |
+| `std.temporal.parse` | `(timestamp: String) -> Int` |
+| `std.temporal.parts` | `(unix_milliseconds: Int) -> List[Int]` |
+| `std.temporal.from_parts` | `(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, millisecond: Int) -> Int` |
+
+`now` returns milliseconds since the Unix epoch.
+`monotonic` returns milliseconds from the host's monotonic clock.
+Its epoch is not specified. Use differences, not absolute values.
+Sleep checks task cancellation at intervals of at most 10 milliseconds.
+Host scheduling can delay wake-up.
+
+Formatting produces UTC `YYYY-MM-DDTHH:mm:ss.sssZ`.
+Parsing accepts that form or UTC without the fractional part.
+Years must be from 0000 to 9999.
+Invalid calendar dates and leap-second fields return errors.
+No local timezone conversion occurs.
+`parts` returns year, month, day, hour, minute, second, and millisecond in that order.
+`from_parts` validates these components and returns Unix milliseconds.
+Both use the same calendar bounds as parsing and formatting.
+They handle negative epochs without truncating them into the next day.
+The DateTime source uses these operations instead of parsing formatted strings.
+
+## Concurrency
+
+Each operation can fail with `std.concurrency.ConcurrencyError`.
+
+| Operation | Signature |
+| --- | --- |
+| `std.concurrency.thread` | `(function: fn() -> T) -> Task[T]` |
+| `std.concurrency.join` | `(task: Task[T]) -> T` |
+| `std.concurrency.lock` | `() -> std.concurrency.Lock` |
+| `std.concurrency.acquire` | `(lock: std.concurrency.Lock) -> Unit` |
+| `std.concurrency.release` | `(lock: std.concurrency.Lock) -> Unit` |
+
+`thread` requires an active `scope`.
+Its callback must be pure and must not declare failures.
+It starts a real native thread. `spawn` uses the same task implementation.
+Task completion can overlap.
+A scope joins all children on normal return, failure, and cancellation.
+Dropping a task handle does not detach its child.
+
+A child inherits the provider environment.
+Read-only scalar and copyable data arguments use independent snapshots.
+Read-only linear values remain borrowed until that child joins.
+An explicit `await` can end that child's loan before the scope ends.
+Mutable arguments remain exclusive loans.
+Take arguments transfer their original identity.
+The compiler must prove each loan's lifetime and exclude conflicting access.
+
+The first recorded task or scope-body failure requests cancellation.
+The scope reports that same failure after all children join.
+A later canceled child cannot replace its domain error payload.
+Runtime faults use a separate context failure channel.
+An await or implicit scope join propagates a child runtime fault before user
+`try` or `match` code. It does not fabricate `ConcurrencyError`.
+A genuine runtime fault stays fatal during cleanup.
+Cancellation alone does not hide an earlier domain error.
+Cancellation is cooperative.
+Runtime calls and compiler loop checks observe cancellation.
+Native code, DNS, or a blocked host operation can delay cancellation.
+The runtime does not terminate a thread forcibly.
+
+Locks are shared synchronization handles.
+They are not recursive.
+The thread that acquired a lock must release it.
+Releasing another thread's lock returns an error.
+The API does not prevent a program from creating a lock-order deadlock.
+
+## Crypto
+
+OpenSSL provides these operations.
+Pear does not implement a custom cipher, hash, random generator, or comparison.
+
+| Operation | Signature | Error |
+| --- | --- | --- |
+| `std.crypto.sha256` | `(data: Bytes) -> Bytes` | `std.crypto.CryptoError` |
+| `std.crypto.hmac_sha256` | `(key: Bytes, data: Bytes) -> Bytes` | `std.crypto.CryptoError` |
+| `std.crypto.random_bytes` | `(count: Nat) -> Bytes` | `std.crypto.CryptoError` |
+| `std.crypto.constant_time_equal` | `(left: Bytes, right: Bytes) -> Bool` | Context capability failure on unsupported platforms |
+
+Hash and HMAC results contain 32 raw bytes.
+Random bytes come from OpenSSL's system-seeded random provider.
+Random requests and HMAC key lengths must not exceed `INT_MAX`.
+Equal-length comparison uses `CRYPTO_memcmp`.
+Length differences are public and can return immediately.
+This API does not provide password hashing or encryption.
+
+## Record and Replay
+
+Capture actual effect outcomes with:
+
+```sh
+pear run application.pr --record recording.json
+```
+
+The path gets `.json` if it does not already have that suffix.
+Capture executes each effect operation once.
+It saves the real arguments and success or error result.
+It includes child tasks and global destructor effects.
+File-open, serialization, write, flush, and close errors make the run fail.
+Capture never reports unsupported opaque values as fabricated data.
+
+Replay accepts this UTF-8 format:
+
+```json
+{"version":1,"calls":[
+  {"effect":"std.files.Files","operation":"read","arguments":["app.conf"],
+   "result":{"Ok":"theme=dark"}},
+  {"effect":"std.files.Files","operation":"read","arguments":["absent"],
+   "result":{"Err":{"type":"std.files.FileError","message":"not found"}}}
+]}
+```
+
+New recordings use canonical class names and typed field data.
+Short class names such as `FileError` are not accepted.
+The legacy message-only error form above remains valid with its canonical name.
+The compiler supplies an immutable result schema for each custom effect call.
+Replay checks all fields and reconstructs the declared numeric and container types.
+It checks canonical nominal error identities before user `try` or `match` code.
+It runs refinement checks outside the Replay and recording locks.
+Malformed values and ambiguous unions cause a runtime failure.
+For example, an integer cannot satisfy a declared `String` result.
+An untagged positive integer cannot select between `Int` and `Nat` in a union.
+
+Lists, tuples, and sets use JSON arrays.
+Bytes use `{"$bytes":[0,255]}`.
+String-key maps use JSON objects.
+Other maps use `{"$map":[[key,value]]}`.
+A single string key named `$map` also uses the pair form to avoid ambiguity.
+Objects use `{"type":"module.Class","fields":{"field":value}}`.
+Functions, tasks, and OS resources cannot be saved or reconstructed.
+Live provider results keep their original ownership identity after validation.
+Replay ignores unrelated top-level metadata.
+It matches the effect, operation, and arguments under a lock.
+Map and set argument order does not change their value match.
+It consumes the next matching unused entry.
+A miss causes a runtime failure. It never performs live I/O for a miss.
+An absent provider also fails execution. It does not fabricate an undeclared error value.
+Concurrent capture records completion order.
+Identical concurrent calls consume saved entries in lock-acquisition order.
+
+## Ownership and platform limits
+
+Frames own explicit values. They do not trace the heap.
+The runtime has no tracing garbage collector.
+Moves preserve identity.
+Implicit copies reject destructor-bearing or linear values, including nested ones.
+An explicit `with` creates an independent object.
+It can create a new destructor-bearing instance.
+Each deliberate instance runs its destructor once.
+`with` rejects resource fields that have no independent copy operation.
+
+Internal reference counts protect task handles, shared lock and Replay resources,
+and the identity of a task group's first error.
+They do not permit arbitrary writable aliases in source programs.
+The compiler checks ownership and borrowing.
+Runtime code also checks bounds, frozen values, arithmetic, and resource types.
+
+Native builds require POSIX threads and sockets, libcurl, OpenSSL, and libm.
+Link with `-lcurl -lcrypto -lm -pthread`.
+
+WebAssembly builds use Clang, wasm-ld, a WASI sysroot, and a real WASI host.
+Pure values, arithmetic, strings, and collections work in that target.
+Console and clock operations require host support.
+The current wasm runtime returns explicit capability errors for live filesystem,
+network, thread, lock, recording capture, and cryptographic operations.
+Replay can load a saved recording from a directory preopened by the WASI host.
+That access does not enable live `Files` operations or recording capture.
+It does not substitute fake success or sequential tasks.
+
+## Verification
+
+Run the compiled public-library tests:
+
+```sh
+cargo test -p pear-backend --test stdlib
+cargo test -p pear-cli --test cli copied_cli_loads_packaged_standard_sources
+```
+
+For a change to the beginner methods, use the focused case:
+
+```sh
+cargo test -p pear-backend --test stdlib beginner_prototypes
+```
+
+It compiles the beginner example and method boundary cases on all three targets.
+The saved `beginner-prototypes.json` contains the source, output, and executed
+prelude entries.
+
+These tests execute Pear wrappers through ORC, native code, and WASI.
+They use local files and loopback sockets.
+They check compiled function identities and first-class function values.
+The native journey inventories every exported function, prototype method,
+and error constructor in the loaded library sources.
+It requires each entry to appear in the ORC execution record.
+It records bodyless types and effects separately.
+This is function-entry evidence. It is not Pear line or branch coverage.
+A controlled checked-body edit changes execution with the same artifact cache.
+The edit covers a module function and a String prototype method.
+WASI tests require explicit errors for unavailable services.
+
+Run the native runtime tests and C coverage check:
+
+```sh
+bash .groundwork/scripts/check-runtime.sh
+```
+
+The driver uses isolated project-local fixtures.
+Network tests bind only to loopback.
+It checks allocation failures, identity-preserving moves, real overlap,
+first-failure cleanup, capture and Replay, and all library groups.
+It runs AddressSanitizer, UndefinedBehaviorSanitizer, and LeakSanitizer.
+A separate execution uses ThreadSanitizer.
+One named suppression covers the host libp11-kit startup locale allocation.
+It does not suppress Pear allocations.
+
+The coverage gate includes every `runtime/*.c` implementation file.
+It requires at least 95 percent line coverage for each file.
+Branch and function results are also retained.
+The Rust metadata gate measures `crates/pear-runtime/src` separately.
+Runtime-only tests do not establish that the public Pear wrappers execute.
+See [the runtime verification guide](../.groundwork/guides/runtime.md).

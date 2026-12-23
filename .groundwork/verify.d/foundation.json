@@ -1,0 +1,27 @@
+{
+  "checks": {
+    "foundation-tests": {
+      "command": "cargo test -p pear-core",
+      "expect": "Source locations, diagnostic edits, typed AST interchange, finite domains, and proof gates satisfy the shared compiler contracts.",
+      "paths": ["crates/pear-core/**", "runtime/pear_runtime.h"],
+      "covers": ["compiler-foundation"],
+      "kind": "constraint"
+    },
+    "foundation-coverage": {
+      "command": "bash .groundwork/scripts/check-foundation-coverage.sh",
+      "expect": "All Rust foundation implementation source has at least 95 percent measured line coverage, with no source exclusions.",
+      "paths": ["crates/pear-core/**", ".groundwork/scripts/check-foundation-coverage.sh"],
+      "covers": ["compiler-foundation"],
+      "artifacts": ["report.txt", "coverage.json"],
+      "kind": "constraint"
+    }
+  },
+  "behaviours": {
+    "compiler-foundation": {
+      "description": "Common Rust source, AST, type, diagnostic and proof-gate contracts.",
+      "paths": ["crates/pear-core/**"],
+      "entry": "cargo test -p pear-core",
+      "guide": ".groundwork/guides/architecture.md#core-data-model"
+    }
+  }
+}

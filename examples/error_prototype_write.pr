@@ -1,0 +1,10 @@
+class Label {
+  construct(grams: Nat) { }
+}
+
+class Box {
+  construct(label: Label) { }
+}
+
+prototype small = Box(Label(250))
+small.label.grams = 750

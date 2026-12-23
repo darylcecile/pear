@@ -1,0 +1,33 @@
+module std.net
+import pear.runtime.net as runtime
+
+export class NetError {
+  construct(message: String) {}
+}
+
+// Socket is an opaque, linear runtime resource, not a copyable Pear object.
+export type Socket = runtime.Socket
+
+export fn get(url: String) -> String fails NetError {
+  try runtime.get(url)
+}
+
+export fn request(method: String, url: String, body: String) -> String fails NetError {
+  try runtime.request(method, url, body)
+}
+
+export fn tcp_connect(host: String, port: Nat) -> Socket fails NetError {
+  try runtime.tcp_connect(host, port)
+}
+
+export fn tcp_send(mut socket: Socket, data: Bytes) -> Nat fails NetError {
+  try runtime.tcp_send(mut socket, data)
+}
+
+export fn tcp_receive(mut socket: Socket, limit: Nat) -> Bytes fails NetError {
+  try runtime.tcp_receive(mut socket, limit)
+}
+
+export fn close(mut socket: Socket) fails NetError {
+  try runtime.close(mut socket)
+}

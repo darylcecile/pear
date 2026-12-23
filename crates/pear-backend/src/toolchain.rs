@@ -1,0 +1,153 @@
+use crate::{Result, error, execute, runtime_dir};
+use pear_core::contracts::{BuildOptions, Target, Toolchain};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[cfg(test)]
+#[path = "../tests/support/toolchain.rs"]
+mod tests;
+
+fn find(variable: &str, candidates: &[&str]) -> Result<PathBuf> {
+    if let Some(value) = env::var_os(variable) {
+        if Path::new(&value).components().count() == 1 {
+            for directory in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+                let path = directory.join(&value);
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
+        }
+        return Ok(PathBuf::from(value));
+    }
+    for candidate in candidates {
+        for directory in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+            let path = directory.join(candidate);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    Err(error(format!(
+        "cannot find {}; set {variable}",
+        candidates.join(" or ")
+    )))
+}
+
+/// Resolve configured tools and fail before writing output when a tool is absent.
+pub fn discover_toolchain(require_wasm: bool) -> Result<Toolchain> {
+    let clang = find("PEAR_CLANG", &["clang-20", "clang"])?;
+    let version = execute(Command::new(&clang).arg("--version"))?;
+    let version = String::from_utf8_lossy(&version.stdout);
+    if !version.contains("clang version 20.") {
+        return Err(error(format!("LLVM 20 Clang is required; found {version}")));
+    }
+    let llvm_library = if let Some(path) = env::var_os("PEAR_LLVM_LIBRARY") {
+        PathBuf::from(path)
+    } else {
+        let config = find("PEAR_LLVM_CONFIG", &["llvm-config-20", "llvm-config"])?;
+        let output = execute(Command::new(config).args(["--link-shared", "--libfiles"]))?;
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+    };
+    if !llvm_library.is_file() {
+        return Err(error(format!(
+            "LLVM library is missing: {}",
+            llvm_library.display()
+        )));
+    }
+    let (wasm_ld, wasi_sysroot) = if require_wasm {
+        let linker = find("PEAR_WASM_LD", &["wasm-ld-20", "wasm-ld"])?;
+        execute(Command::new(&linker).arg("--version"))?;
+        let root = env::var_os("PEAR_WASI_SYSROOT")
+            .map(PathBuf::from)
+            .ok_or_else(|| error("set PEAR_WASI_SYSROOT to a WASI SDK sysroot"))?;
+        if !root.join("lib/wasm32-wasi/libc.a").is_file()
+            && !root.join("lib/wasm32-wasip1/libc.a").is_file()
+        {
+            return Err(error(
+                "PEAR_WASI_SYSROOT does not contain a wasm32 WASI libc",
+            ));
+        }
+        (Some(linker), Some(root))
+    } else {
+        (None, None)
+    };
+    Ok(Toolchain {
+        clang,
+        llvm_library,
+        wasm_ld,
+        wasi_sysroot,
+    })
+}
+
+pub(crate) fn clang(tools: &Toolchain, options: &BuildOptions) -> Command {
+    let mut command = Command::new(&tools.clang);
+    command.args(["-std=c11", "-fPIC", "-Werror=implicit-function-declaration"]);
+    command.arg(format!("-O{}", options.optimize));
+    command.arg("-I").arg(runtime_dir());
+    if options.debug {
+        command.arg("-g");
+    }
+    if options.target == Target::Wasm {
+        command.args(["--target=wasm32-wasi", "-DPEAR_WASM=1"]);
+        if let Some(root) = &tools.wasi_sysroot {
+            command.arg(format!("--sysroot={}", root.display()));
+        }
+    } else {
+        command.arg("-D_POSIX_C_SOURCE=200809L");
+    }
+    command
+}
+
+pub(crate) fn link_flags(command: &mut Command) {
+    command.args(["-pthread", "-lcurl", "-lcrypto", "-lm"]);
+}
+
+pub(crate) fn compile_wasm(tools: &Toolchain, objects: &[PathBuf], output: &Path) -> Result<()> {
+    let root = tools
+        .wasi_sysroot
+        .as_ref()
+        .ok_or_else(|| error("WASI sysroot is missing"))?;
+    let libraries = ["wasm32-wasi", "wasm32-wasip1"]
+        .into_iter()
+        .map(|target| root.join("lib").join(target))
+        .find(|path| path.join("libc.a").is_file())
+        .ok_or_else(|| error("WASI libc is missing"))?;
+    let builtins = env::var_os("PEAR_WASI_BUILTINS")
+        .map(PathBuf::from)
+        .or_else(|| {
+            [
+                libraries.join("libclang_rt.builtins-wasm32.a"),
+                root.join("../lib/clang/20/lib/wasi/libclang_rt.builtins-wasm32.a"),
+                root.join("../lib/clang/20/lib/wasm32-unknown-wasi/libclang_rt.builtins.a"),
+            ]
+            .into_iter()
+            .find(|path| path.is_file())
+        })
+        .ok_or_else(|| error("set PEAR_WASI_BUILTINS to libclang_rt.builtins-wasm32.a"))?;
+    let linker = tools
+        .wasm_ld
+        .as_ref()
+        .ok_or_else(|| error("wasm-ld is missing"))?;
+    execute(
+        Command::new(linker)
+            .arg("-L")
+            .arg(&libraries)
+            .arg(libraries.join("crt1-command.o"))
+            .args(objects)
+            .args(["-lc", "-lm"])
+            .arg(builtins)
+            .args(["-z", "stack-size=1048576"])
+            .arg("-o")
+            .arg(output),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn path_cstring(path: &Path) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| error("a tool path contains a NUL byte"))
+}

@@ -1,0 +1,8 @@
+import std.files.{Files, FileError}
+
+provide Files = Replay("examples/expected.json") {
+  match Files.read("not-recorded.conf") {
+    Ok(config) => log("unexpected success")
+    Err(reason) => log("missing recording")
+  }
+}

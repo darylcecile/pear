@@ -1,0 +1,4 @@
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
+log(passed(104))

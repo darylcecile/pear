@@ -1,0 +1,39 @@
+{
+  "checks": {
+    "verifier-tests": {
+      "command": "cargo test -p pear-verifier",
+      "expect": "The finite AST search reports true safety results and witnesses, persisted proof queries skip real work, and unused import warnings respect lexical scopes.",
+      "paths": ["crates/pear-verifier/**", "docs/verification.md"],
+      "covers": ["finite-model-checking", "incremental-proof-cache", "unused-import-lint"],
+      "kind": "constraint"
+    },
+    "verifier-coverage": {
+      "command": "bash .groundwork/scripts/check-verifier-coverage.sh",
+      "expect": "All verifier implementation sources meet 95 percent line and region coverage without source exclusions.",
+      "paths": ["crates/pear-verifier/**", ".groundwork/scripts/check-verifier-coverage.sh"],
+      "covers": ["finite-model-checking", "incremental-proof-cache", "unused-import-lint"],
+      "artifacts": ["report.txt", "coverage.json"],
+      "kind": "constraint"
+    }
+  },
+  "behaviours": {
+    "finite-model-checking": {
+      "description": "Explore finite checked state machines and distinguish proof, violation, and incomplete search.",
+      "paths": ["crates/pear-verifier/src/model.rs"],
+      "entry": "pear_verifier::verify",
+      "guide": ".groundwork/guides/verifier.md#journey"
+    },
+    "incremental-proof-cache": {
+      "description": "Persist proof outputs and invalidate body-dependent results without claiming hash-only reuse.",
+      "paths": ["crates/pear-verifier/src/cache.rs", "crates/pear-verifier/src/syntax.rs"],
+      "entry": "pear_verifier::IncrementalCache",
+      "guide": ".groundwork/guides/verifier.md#decisions"
+    },
+    "unused-import-lint": {
+      "description": "Report unused alias and named import bindings with deterministic warning ranges.",
+      "paths": ["crates/pear-verifier/src/lint.rs"],
+      "entry": "pear_verifier::lint",
+      "guide": ".groundwork/guides/verifier.md#journey"
+    }
+  }
+}

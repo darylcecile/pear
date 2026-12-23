@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(pwd)
+cache="$root/.groundwork/cache/runtime-wasm-$$"
+mkdir -p "$cache/compiler-scratch"
+export TMPDIR="$cache/compiler-scratch"
+clang=${PEAR_CLANG:-clang}
+linker=${PEAR_WASM_LD:-wasm-ld}
+sysroot=${PEAR_WASI_SYSROOT:-"$root/.groundwork/backend-tools/wasi-sysroot-27.0"}
+host=${PEAR_WASMTIME:-"$root/.groundwork/backend-tools/wasmtime-v52.0.1-x86_64-linux/wasmtime"}
+test -f "$sysroot/lib/wasm32-wasi/crt1-command.o"
+test -x "$host"
+run_build() {
+  printf 'command:' >> "$cache/build.log"
+  printf ' %q' "$@" >> "$cache/build.log"
+  printf '\n' >> "$cache/build.log"
+  local status=0
+  "$@" >> "$cache/build.log" 2>&1 || status=$?
+  printf 'exit status: %s\n' "$status" >> "$cache/build.log"
+  return "$status"
+}
+run_build "$clang" --version
+run_build "$linker" --version
+run_build "$clang" --target=wasm32-wasi --sysroot="$sysroot" -std=c11 -Wall -Wextra -Werror \
+  -I "$root/runtime" -c "$root/runtime/pear_runtime.c" -o "$cache/runtime.o"
+run_build "$clang" --target=wasm32-wasi --sysroot="$sysroot" -std=c11 -Wall -Wextra -Werror \
+  -I "$root/runtime" -c "$root/runtime/tests/wasm_test.c" -o "$cache/test.o"
+run_build "$linker" -L "$sysroot/lib/wasm32-wasi" "$sysroot/lib/wasm32-wasi/crt1-command.o" \
+  "$cache/test.o" "$cache/runtime.o" -lc -lm "$sysroot/lib/wasm32-wasi/libclang_rt.builtins-wasm32.a" \
+  -z stack-size=1048576 -o "$cache/runtime.wasm"
+"$host" "$cache/runtime.wasm" | tee "$cache/tests.log"
+if [ -n "${GROUNDWORK_EVIDENCE_DIR:-}" ]; then
+  cp "$cache/"{build.log,tests.log,runtime.wasm} "$GROUNDWORK_EVIDENCE_DIR/"
+fi
+printf 'Wasm runtime evidence: %s\n' "$cache"

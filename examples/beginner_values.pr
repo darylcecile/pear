@@ -1,0 +1,22 @@
+let label = "  Green PEAR  "
+let clean = label.trim().to_ascii_lowercase()
+log(clean)
+log(label)
+
+let score: Int = 107
+log(try score.clamp(0, 100))
+
+let quantity: Nat = 4
+log(quantity.is_even())
+log(try "pear ".repeated(quantity))
+
+let ready: Bool = true
+log(ready.negated())
+
+let fields = try "pear,plum".split(",")
+log(fields[1])
+
+match "12".to_nat() {
+  Ok(count) => log(count)
+  Err(error) => log(error.message)
+}

@@ -1,0 +1,8 @@
+state Counter {
+  start Empty
+  Empty on Set(value: Int) -> Ready(value)
+}
+
+model Nonnegative for Counter {
+  always Ready(value) implies value >= 0
+}

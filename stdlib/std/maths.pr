@@ -1,0 +1,48 @@
+module std.maths
+import pear.runtime.maths as runtime
+
+export class MathError {
+  construct(message: String) {}
+}
+
+// Native operations infer numeric or ordered requirements for T.
+// Those requirements remain part of the checked public callable contract.
+export fn abs[T](value: T) -> T {
+  runtime.abs(value)
+}
+
+export fn min[T](left: T, right: T) -> T {
+  runtime.min(left, right)
+}
+
+export fn max[T](left: T, right: T) -> T {
+  runtime.max(left, right)
+}
+
+export fn sqrt(value: Float) -> Float fails MathError {
+  try runtime.sqrt(value)
+}
+
+export fn sin(value: Float) -> Float fails MathError {
+  try runtime.sin(value)
+}
+
+export fn cos(value: Float) -> Float fails MathError {
+  try runtime.cos(value)
+}
+
+export fn floor(value: Float) -> Float fails MathError {
+  try runtime.floor(value)
+}
+
+export fn ceil(value: Float) -> Float fails MathError {
+  try runtime.ceil(value)
+}
+
+export fn round(value: Float) -> Float fails MathError {
+  try runtime.round(value)
+}
+
+export fn pow(base: Float, exponent: Float) -> Float fails MathError {
+  try runtime.pow(base, exponent)
+}

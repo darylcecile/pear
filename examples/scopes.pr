@@ -1,0 +1,6 @@
+let value: Int = 1
+scope {
+  let value: Int = 2
+  log(value)
+}
+log(value)

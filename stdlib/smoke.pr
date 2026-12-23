@@ -1,0 +1,11 @@
+import std.maths as maths
+import std.data as data
+import std.temporal as temporal
+import std.crypto as crypto
+
+log("green green pear".replace("green", "ripe"))
+log(data.sort([3, 1, 2]))
+log(data.range(0, 3))
+log(try maths.sqrt(9.0))
+log(try temporal.format(0))
+log(try crypto.sha256(data.bytes("abc")))

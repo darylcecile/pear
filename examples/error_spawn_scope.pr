@@ -1,0 +1,4 @@
+fn child() -> Int { 1 }
+
+let task = spawn child()
+log(await task)

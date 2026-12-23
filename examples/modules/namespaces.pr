@@ -1,0 +1,5 @@
+import learning.quiz as quiz
+import learning.other as other
+
+log(quiz.passed(86))
+log(other.passed(86))

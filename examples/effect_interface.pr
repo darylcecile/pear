@@ -1,0 +1,7 @@
+class ReadError {
+  construct(message: String) { }
+}
+
+effect Source {
+  fn read(path: String) -> String fails ReadError
+}
