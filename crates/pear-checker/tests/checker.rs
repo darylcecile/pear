@@ -1,0 +1,1578 @@
+use pear_checker::{check, check_reusing, load_modules};
+use pear_core::{SourceFile, ast::*, contracts::*, types::*};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+};
+
+fn unit(text: &str) -> ModuleUnit {
+    let source = SourceFile::new("test.pr", text);
+    let program = pear_parser::parse(&source)
+        .unwrap_or_else(|errors| panic!("parse failed for:\n{text}\n{errors:#?}"));
+    ModuleUnit { source, program }
+}
+
+fn checked(text: &str) -> CheckedProgram {
+    check(unit(text), BTreeMap::new())
+}
+
+fn accepts(text: &str) -> CheckedProgram {
+    let result = checked(text);
+    assert!(
+        result.is_ok(),
+        "unexpected diagnostics for:\n{text}\n{:#?}",
+        result.diagnostics
+    );
+    result
+}
+
+fn rejects(text: &str, code: &str) {
+    let result = checked(text);
+    assert!(
+        result.diagnostics.iter().any(|error| error.code == code),
+        "missing {code} for:\n{text}\n{:#?}",
+        result.diagnostics
+    );
+}
+
+const IMAGE: &str = "class Image { construct(width: Nat) {} }\nfn read(ref image: Image) -> Nat { image.width }\nfn write(mut image: Image) { image.width = 5 }\nfn consume(take image: Image) {}\n";
+
+#[test]
+fn proposal_conformance_sources() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("examples/expected.json")).unwrap())
+            .unwrap();
+    let mut failures = vec![];
+    for section in ["valid", "errors"] {
+        for case in manifest[section].as_array().unwrap() {
+            let path = case["path"].as_str().unwrap();
+            let source = SourceFile::new(path, fs::read_to_string(root.join(path)).unwrap());
+            let program =
+                pear_parser::parse(&source).unwrap_or_else(|errors| panic!("{path}: {errors:#?}"));
+            let entry = ModuleUnit { source, program };
+            let modules = load_modules(&entry, &[root.join("examples/modules")]).unwrap();
+            let result = check(entry, modules);
+            let semantic_error = section == "errors"
+                && case["phase"] == "check"
+                && !case["expected"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty();
+            if result.is_ok() == semantic_error {
+                failures.push(format!(
+                    "{path}: expected semantic error={semantic_error}: {:#?}",
+                    result.diagnostics
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn preserves_original_ast_ids_and_canonical_calls() {
+    let input = unit("fn twice(n: Nat) -> Nat { n + n }\nlog(twice(2))");
+    let ast = input.program.clone();
+    let output = check(input, BTreeMap::new());
+    assert_eq!(output.entry.program, ast);
+    assert!(output.symbols.values().any(|name| name == "__main__.twice"));
+    assert_eq!(output.functions["__main__.twice"].returns, Type::Nat);
+    assert!(!output.types.is_empty());
+}
+
+#[test]
+fn lexical_bindings_tuple_updates_and_control_flow() {
+    accepts(
+        "var (a,b) = (0,1)\n(a,b) = (b,a+b)\nif true { let a=5\nlog(a) } else { log(b) }\nrepeat 2 { a += 1 }\nwhile a < 5 { a += 1\nif a == 4 { continue }\nbreak }\nfor n in [1,2] { log(n) }\nlog(a)",
+    );
+    rejects("let x=1\nx=2", "P200");
+    rejects("if true { let x=1 }\nlog(x)", "P100");
+    rejects("break", "P102");
+    rejects("continue", "P102");
+    rejects("var (a,b) = (1,2)\n(a,b) = (3,)", "P101");
+    rejects("fn f() -> Nat { if true { return 1 } }", "P101");
+}
+
+#[test]
+fn numeric_ranges_checked_arithmetic_and_operators() {
+    accepts(
+        "let a: Int = -9223372036854775808\nlet b: Nat = 18446744073709551615\nlet f: Float = 1.5\nlog(not false and true or false)\nlog(1 < 2 <= 3)\nlog(\"a\" + \"b\")\nlog(1 in [1,2])",
+    );
+    rejects("let a: Nat = -1", "P101");
+    rejects("let a: Int = 18446744073709551615", "P101");
+    rejects("log(18446744073709551615 + 1)", "P105");
+    rejects("log(1 / 0)", "P105");
+    rejects("log(true + false)", "P101");
+    rejects("log(1 in 2)", "P101");
+}
+
+#[test]
+fn collections_generics_defaults_labels_and_closures() {
+    accepts(
+        "fn identity[T](take value: T) -> T { value }\nlet n=identity(take 5)\nvar values: List[Nat]=[1,2]\nvalues[0]=3\nlet m={\"a\":1}\nlog(m[\"a\"])\nlet s=set{1,2}\nlog(2 in s)\nlet f=fn(x: Nat) -> Nat { x+1 }\nlog(f(2))",
+    );
+    accepts("fn sum(a: Nat, b: Nat = 2) -> Nat { a+b }\nlog(sum(1))\nlog(sum(b: 3, a: 1))");
+    rejects("let a: List[Nat]=[\"x\"]", "P101");
+    rejects("log([1,\"x\"])", "P101");
+    rejects("let a=1\nlog(a())", "P101");
+    rejects("fn f(x: Nat) {}\nf(1,2)", "P101");
+}
+
+#[test]
+fn fresh_collection_literals_use_their_expected_member_types() {
+    let result = accepts(
+        "let xs:List[Int]=[1,2]\nlet mixed:List[Int]=[1,-2]\nlet nested:List[List[Int]]=[[1],[-2]]\nlet unique:Set[Int]=set{1,-2}\nlet mapping:Map[Int,String]={1:\"a\",-2:\"b\"}\nlet pair:(Int,Float)=(1,2)\nlet empty:List[Int]=[]\nfn values()->List[Int] {[1,-2]}\nfn first(xs:List[Int])->Int {xs[0]}\nlog(first([1,-2]))",
+    );
+    let StmtKind::Binding { value, .. } = &result.entry.program.statements[0].kind else {
+        panic!()
+    };
+    assert_eq!(
+        result.types[&value.id],
+        Type::Named("List".into(), vec![Type::Int])
+    );
+    let ExprKind::List(items) = &value.kind else {
+        panic!()
+    };
+    assert!(items.iter().all(|item| result.types[&item.id] == Type::Int));
+    accepts(
+        "type Score=Int{0<=self<=100}\nlet scores:List[Score]=[0,100]\nlet tuples:List[(Int,String)]=[(1,\"a\"),(-2,\"b\")]",
+    );
+    for source in [
+        "var xs:List[Nat]=[1,2]\nlet ys:List[Int]=xs",
+        "var xs:List[Nat]=[1,2]\nfn change(mut ys:List[Int]) {ys[0]=-1}\nchange(mut xs)",
+        "let n:Nat=1\nlet xs:List[Int]=[n]",
+        "let xs:List[Int]=[18446744073709551615]",
+        "let xs:List[Nat]=[-1]",
+        "let xs:List[Int]=[1,\"bad\"]",
+        "log([1,\"bad\"])",
+    ] {
+        rejects(source, "P101");
+    }
+    rejects(
+        "type Score=Int{0<=self<=100}\nlet scores:List[Score]=[99,101]",
+        "P104",
+    );
+}
+
+#[test]
+fn explicit_string_copy_or_transfer_can_return_owned_text() {
+    accepts(
+        "fn echo(s:String)->String {s+\"\"}\nfn own(take s:String)->String {s}\nlet word=\"Anjou\"\nlet copy=echo(word)\nlet moved=own(take word)\nlog(copy)\nlog(moved)",
+    );
+    rejects("fn echo(s:String)->String {s}", "P203");
+}
+
+#[test]
+fn generic_classes_and_type_aliases() {
+    accepts(
+        "type Values[T]=List[T]\nclass Box[T] { construct(value: T) {} }\nlet b=Box(4)\nlet xs: Values[Nat]=[b.value]\nlog(xs[0])",
+    );
+    rejects("type Broken=Missing", "P100");
+    rejects("type A=B\ntype B=A\nfn f(x:A) {}", "P101");
+    rejects("let x: List[Nat,Int]=[]", "P101");
+}
+
+#[test]
+fn borrow_last_use_aliases_and_read_only_fields() {
+    accepts(&format!(
+        "{IMAGE}var image=Image(1)\nlet alias=image\nlog(read(alias))\nwrite(mut image)\nconsume(take image)"
+    ));
+    rejects(
+        &format!("{IMAGE}var image=Image(1)\nlet alias=image\nwrite(mut image)\nlog(read(alias))"),
+        "P204",
+    );
+    rejects(
+        &format!("{IMAGE}var image=Image(1)\nlet alias=image\nalias.width=2"),
+        "P202",
+    );
+    rejects(
+        &format!("{IMAGE}fn bad(ref image: Image) {{ image.width=2 }}"),
+        "P202",
+    );
+    rejects(
+        &format!("{IMAGE}var image=Image(1)\nconsume(take image)\nlog(read(image))"),
+        "P201",
+    );
+}
+
+#[test]
+fn call_aliases_and_nested_argument_evaluation() {
+    rejects(
+        &format!("{IMAGE}fn pair(mut a:Image, b:Image) {{}}\nvar x=Image(1)\npair(mut x,x)"),
+        "P204",
+    );
+    rejects(
+        &format!("{IMAGE}fn pair(a:Image, mut b:Image) {{}}\nvar x=Image(1)\npair(x,mut x)"),
+        "P204",
+    );
+    accepts(&format!(
+        "{IMAGE}fn pair(a:Image,b:Image) {{}}\nlet x=Image(1)\npair(x,x)\nwrite(mut x)"
+    ));
+    rejects(&format!("{IMAGE}var x=Image(1)\nwrite(x)"), "P202");
+    rejects(&format!("{IMAGE}var x=Image(1)\nread(take x)"), "P202");
+}
+
+#[test]
+fn branch_ownership_joins_and_reinitialization() {
+    rejects(
+        &format!("{IMAGE}var x=Image(1)\nif true {{ consume(take x) }}\nread(x)"),
+        "P201",
+    );
+    accepts(&format!(
+        "{IMAGE}fn f(flag:Bool) {{ var x=Image(1)\nif flag {{ consume(take x)\nreturn }}\nlog(read(x)) }}"
+    ));
+    accepts(&format!(
+        "{IMAGE}var x=Image(1)\nconsume(take x)\nif true {{ x=Image(2) }} else {{ x=Image(3) }}\nread(x)"
+    ));
+    rejects(
+        &format!("{IMAGE}var x=Image(1)\nrepeat 2 {{ consume(take x) }}"),
+        "P201",
+    );
+    accepts(&format!(
+        "{IMAGE}var x=Image(1)\nrepeat 2 {{ consume(take x)\nx=Image(2) }}\nread(x)"
+    ));
+}
+
+#[test]
+fn frozen_nested_fields_and_disjoint_copies() {
+    let classes =
+        "class Inner { construct(n:Nat) {} }\nclass Outer { construct(inner:Inner) {} }\n";
+    accepts(&format!(
+        "{classes}prototype base=Outer(Inner(1))\nlet copy=base with {{}}\ncopy.inner.n=3\nlog(base.inner.n)"
+    ));
+    rejects(
+        &format!("{classes}prototype base=Outer(Inner(1))\nbase.inner.n=3"),
+        "P202",
+    );
+    rejects("class C { let n:Nat=1 }\nlet c=C()\nc.n=2", "P202");
+}
+
+#[test]
+fn references_cannot_escape_or_take_the_owner() {
+    rejects(
+        &format!("{IMAGE}fn escape(ref x:Image) -> Image {{ x }}"),
+        "P203",
+    );
+    rejects(
+        &format!("{IMAGE}fn escape(mut x:Image) {{ consume(take x) }}"),
+        "P203",
+    );
+    accepts(&format!(
+        "{IMAGE}fn copy(ref x:Image) -> Image {{ x with {{}} }}"
+    ));
+    rejects(
+        &format!(
+            "{IMAGE}fn closure() {{ let x=Image(1)\nlet f=fn() -> Nat {{ x.width }}\nconsume(take x)\nf() }}"
+        ),
+        "P204",
+    );
+}
+
+#[test]
+fn task_conflicts_await_and_disjoint_fields() {
+    rejects(
+        &format!(
+            "{IMAGE}var x=Image(1)\nscope {{ let a=spawn write(mut x)\nlet b=spawn read(x) }}"
+        ),
+        "P204",
+    );
+    accepts(&format!(
+        "{IMAGE}var x=Image(1)\nscope {{ let a=spawn write(mut x)\nawait a\nread(x) }}"
+    ));
+    accepts(
+        "class C { construct(a:Nat,b:Nat) {} }\nfn change(mut n:Nat) { n=3 }\nlet c=C(1,2)\nscope { let a=spawn change(mut c.a)\nlet b=spawn change(mut c.b) }",
+    );
+    rejects("fn f() {}\nlet a=spawn f()", "P205");
+    rejects(
+        "fn f() {}\nfn escape() { scope { return spawn f() } }",
+        "P206",
+    );
+}
+
+#[test]
+fn effect_inference_is_transitive_and_exported_contracts_are_checked() {
+    let result = accepts(
+        "class E {}\neffect Store { fn read() -> Nat fails E }\nfn inner() -> Nat { try Store.read() }\nfn outer() -> Nat { try inner() }\nexport fn api() -> Nat uses Store fails E { try outer() }",
+    );
+    let outer = &result.functions["__main__.outer"];
+    assert!(outer.uses.contains("__main__.Store"));
+    assert_eq!(outer.fails, vec![Type::named("__main__.E")]);
+    rejects(
+        "effect Store { fn read() -> Nat }\nexport fn bad() -> Nat { Store.read() }",
+        "P301",
+    );
+    rejects(
+        "class E {}\neffect Store { fn read() -> Nat fails E }\nexport fn bad() -> Nat uses Store { try Store.read() }",
+        "P302",
+    );
+    rejects("fn bad() uses Missing {}", "P300");
+}
+
+#[test]
+fn provider_operations_follow_canonical_contracts_not_names() {
+    accepts(
+        "effect E { fn read(n:Int)->Int }\nclass Memory { fn read(n:Int)->Int {n} }\nprovide E=Memory() { log(E.read(7)) }",
+    );
+    accepts(
+        "effect E { fn id[T](take x:T)->T }\nclass Memory { fn id[U](take x:U)->U {x} }\nprovide E=Memory() {log(E.id(take 7))}",
+    );
+    accepts(
+        "class Problem {}\neffect E { fn read()->Int fails Problem }\nclass Memory { fn read()->Int {7} }\nprovide E=Memory() {log(try E.read())}",
+    );
+    accepts("effect E { fn read()->Int }\nprovide E=Replay(\"fixture.json\") {log(E.read())}");
+    for provider in [
+        "class FakeProvider {}",
+        "class FakeProvider { fn read()->String {\"wrong\"} }",
+        "class FakeProvider { fn read(x:Int)->Int {x} }",
+        "class FakeProvider { fn read()->Int fails Problem {7} }",
+        "class Replay {}",
+    ] {
+        let name = if provider.starts_with("class Replay") {
+            "Replay"
+        } else {
+            "FakeProvider"
+        };
+        rejects(
+            &format!(
+                "class Problem {{}}\neffect E {{ fn read()->Int }}\n{provider}\nprovide E={name}() {{log(E.read())}}"
+            ),
+            "P300",
+        );
+    }
+    rejects(
+        "effect E { fn read(mut x:Int)->Int }\nclass Memory { fn read(x:Int)->Int {x} }\nprovide E=Memory() {}",
+        "P300",
+    );
+    rejects(
+        "effect E { fn read(x:Int)->Int }\nclass Memory { fn read(mut x:Int)->Int {x} }\nprovide E=Memory() {}",
+        "P300",
+    );
+    rejects("effect E { fn read()->Int }\nprovide E=1 {}", "P300");
+    rejects("effect E { fn read()->Int }\nprovide E=[] {}", "P300");
+    rejects(
+        "effect E { fn id[T](take x:T)->T }\nclass Memory { fn id[U](take x:U)->String {\"wrong\"} }\nprovide E=Memory() {}",
+        "P300",
+    );
+}
+
+#[test]
+fn root_effect_capabilities_are_lexical_and_transitive() {
+    let declarations = "effect E { fn read()->Int }\nclass Memory {fn read()->Int {7}}\nfn read()->Int {E.read()}\nfn indirect()->Int {read()}\n";
+    rejects(&format!("{declarations}log(E.read())"), "P301");
+    rejects(&format!("{declarations}log(indirect())"), "P301");
+    rejects(
+        &format!("{declarations}provide E=Memory() {{log(read())}}\nlog(read())"),
+        "P301",
+    );
+    accepts(&format!(
+        "{declarations}provide E=Memory() {{provide E=Memory() {{log(indirect())}}\nlog(read())}}"
+    ));
+    let result = accepts(&format!(
+        "{declarations}fn handled()->Int {{provide E=Memory() {{return read()}}}}\nlog(handled())"
+    ));
+    assert!(result.functions["__main__.handled"].uses.is_empty());
+    assert!(
+        result.functions["__main__.indirect"]
+            .uses
+            .contains("__main__.E")
+    );
+    accepts("import std.files.{read}\nlog(try read(\"default-provider\"))");
+    rejects(
+        "effect E {fn read()->Int}\neffect Other {fn read()->Int}\nclass Memory {fn read()->Int {Other.read()}}\nprovide E=Memory() {log(E.read())}",
+        "P301",
+    );
+    rejects(
+        &format!(
+            "{declarations}provide E=Memory() {{let callback=fn()->Int {{read()}}\n}}\nlet callback=fn()->Int {{read()}}\nlog(callback())"
+        ),
+        "P301",
+    );
+}
+
+#[test]
+fn refined_mutable_places_and_compound_results_preserve_invariants() {
+    let score = "type Score=Int{0<=self<=100}\n";
+    rejects(
+        &format!("{score}fn overwrite(mut n:Int) {{n=200}}\nvar s:Score=90\noverwrite(mut s)"),
+        "P101",
+    );
+    rejects(
+        &format!(
+            "{score}fn overwrite(mut n:List[Int]) {{n[0]=200}}\nvar s:List[Score]=[90]\noverwrite(mut s)"
+        ),
+        "P101",
+    );
+    accepts(&format!(
+        "{score}fn overwrite(mut n:Score) {{n=50}}\nvar s:Score=90\noverwrite(mut s)\nfn read(n:Int)->Int {{n}}\nlog(read(s))"
+    ));
+    accepts(&format!(
+        "{score}var s:Score=90\ns+=0\ns*=0\ns=try Score.check(s+50)"
+    ));
+    rejects(&format!("{score}var s:Score=90\ns+=50"), "P104");
+    rejects(&format!("{score}var s:Score=90\ns-=10"), "P104");
+    rejects("type Positive=Int{self>0}\nvar n:Positive=1\nn*=0", "P104");
+    rejects(
+        "type Large=Int{0<=self<=10000}\nvar n:Large=1\nn+=1",
+        "P104",
+    );
+    rejects(
+        &format!("{score}fn update(mut s:Score, amount:Int) {{s+=amount}}"),
+        "P104",
+    );
+    let diagnostics = checked(&format!(
+        "{score}fn update(mut s:Score) fails std.data.RefinementError {{s+=50}}"
+    ))
+    .diagnostics;
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "P104")
+        .unwrap();
+    assert_eq!(
+        diagnostic.edit.as_deref(),
+        Some("s = try Score.check(s + (50))")
+    );
+}
+
+#[test]
+fn higher_order_thread_inference_and_lifetimes() {
+    let imports = "import std.concurrency.{thread,join}\n";
+    let result = accepts(&format!(
+        "{imports}fn seven()->Int {{7}}\nscope {{let t=try thread(seven)\nlog(try join(t))\nlet u=try thread(fn()->String {{\"hello\"}})\nlog(try join(u))}}"
+    ));
+    for statement in &result.entry.program.statements {
+        if let StmtKind::Scope(block) = &statement.kind
+            && let StmtKind::Binding { value, .. } = &block.statements[0].kind
+            && let ExprKind::Try(call) = &value.kind
+            && let ExprKind::Call { callee, .. } = &call.kind
+            && let Type::Function(signature) = &result.types[&callee.id]
+        {
+            assert_eq!(signature.returns, Type::Task(Box::new(Type::Int)));
+            assert!(
+                matches!(&signature.parameters[0].ty, Type::Function(callback) if callback.returns == Type::Int)
+            );
+        }
+    }
+    rejects(
+        &format!("{imports}let t=try thread(fn()->Int {{7}})"),
+        "P205",
+    );
+    rejects(
+        &format!("{imports}scope {{let t=try thread(fn(x:Int)->Int {{x}})}}"),
+        "P101",
+    );
+    rejects(
+        &format!(
+            "{imports}class Problem {{}}\nfn failing()->Int fails Problem {{7}}\nscope {{let t=try thread(failing)}}"
+        ),
+        "P101",
+    );
+    let label = "class Label {construct(text:String) {}\ndestruct() {log(text)}}\nfn consume(take label:Label) {}\n";
+    accepts(&format!(
+        "{imports}{label}fn run() {{scope {{let label=Label(\"one\")\nlet t=try thread(fn()->Nat {{len(label.text)}})\nlog(try join(t))\nconsume(take label)}}}}\nrun()"
+    ));
+    accepts(&format!(
+        "{imports}{label}fn run() {{scope {{let label=Label(\"one\")\nlet callback=fn()->Nat {{len(label.text)}}\nlet t=try thread(callback)\nlog(try join(t))\nconsume(take label)}}}}\nrun()"
+    ));
+    rejects(
+        &format!(
+            "{imports}{label}scope {{if true {{let label=Label(\"one\")\nlet t=try thread(fn()->Nat {{len(label.text)}})}}}}"
+        ),
+        "P203",
+    );
+    rejects(
+        &format!(
+            "{imports}{label}scope {{let label=Label(\"one\")\nlet t=try thread(fn()->Nat {{len(label.text)}})\nconsume(take label)\nlog(try join(t))}}"
+        ),
+        "P204",
+    );
+    accepts(&format!(
+        "{imports}{label}fn make()->Label {{Label(\"one\")}}\nscope {{let t=try thread(make)\nlet label=try join(t)\nconsume(take label)}}"
+    ));
+    rejects(
+        &format!(
+            "{imports}{label}fn make()->Label {{Label(\"one\")}}\nscope {{let t=try thread(make)\nlet label=try join(t)\nlet second=try join(t)}}"
+        ),
+        "P201",
+    );
+}
+
+#[test]
+fn builtin_bounds_reject_unsupported_values_and_linear_clones() {
+    accepts(
+        "import std.maths.{abs,min,max}\nimport std.data.{sort,contains}\nlog(abs(-7))\nlog(min(\"a\",\"b\"))\nlog(max(1.0,2.0))\nlog(sort([2,1]))\nlog(contains([1,2],1))\nlog(contains(\"ab\",\"a\"))\nlog(len((1,2)))",
+    );
+    let result = accepts(
+        "import std.maths.{abs}\ntype Negative=Int{self<0}\nlet n:Negative=-7\nlet positive=abs(n)",
+    );
+    let StmtKind::Binding { value, .. } = &result.entry.program.statements[3].kind else {
+        panic!()
+    };
+    assert_eq!(result.types[&value.id], Type::Int);
+    for code in [
+        "import std.maths.{abs}\nlog(abs(\"bad\"))",
+        "import std.maths.{min}\nlog(min(true,false))",
+        "import std.maths.{max}\nlog(max([1],[2]))",
+        "import std.data.{sort}\nlog(sort([true,false]))",
+        "import std.data.{contains}\nlog(contains(1,2))",
+        "import std.data.{contains}\nlog(contains([1],\"wrong\"))",
+        "log(len(1))",
+    ] {
+        rejects(code, "P101");
+    }
+    let label = "class Label {construct(text:String) {}\ndestruct() {log(text)}}\n";
+    for operation in [
+        "let xs=[Label(\"one\")]\nlog(data.sort(xs))",
+        "let xs=[Label(\"one\")]\nlet it=data.iterator(xs)",
+        "let items={\"one\":Label(\"one\")}\nlet item=try data.get(items,\"one\")",
+        "var items:Map[String,Label]=data.map[String,Label]()\ndata.put(mut items,\"one\",Label(\"one\"))",
+        "let items={Label(\"one\"):1}\nlog(data.keys(items))",
+        "let items={\"one\":Label(\"one\")}\nlog(data.values(items))",
+        "fn next(mut it:data.Iterator[Label]) {let item=try data.next(mut it)}",
+    ] {
+        rejects(
+            &format!("import std.data as data\n{label}{operation}"),
+            "P101",
+        );
+    }
+    accepts(
+        "import std.data as data\nvar items={\"one\":1}\ndata.put(mut items,\"two\",2)\nlog(try data.get(items,\"one\"))\nlog(data.keys(items))\nlog(data.values(items))\nvar it=data.iterator([1,2])\nlog(try data.next(mut it))\nlog(data.contains(key:1,items:[1,2]))",
+    );
+}
+
+#[test]
+fn first_class_builtin_contracts_survive_aliases_fields_and_branches() {
+    accepts(
+        "import std.maths.{abs}\nlet f=abs\nlog(f(-7))\nclass Holder[T] {construct(f:T) {}}\nlet holder=Holder(abs)\nlog(holder.f(-7))",
+    );
+    for code in [
+        "import std.maths.{abs}\nlet f=abs\nlog(f(\"bad\"))",
+        "import std.maths.{abs}\nclass Holder[T] {construct(f:T) {}}\nlet holder=Holder(abs)\nlog(holder.f(\"bad\"))",
+        "import std.maths.{abs}\nlet factory=fn() {abs}\nlet f=factory()\nlog(f(\"bad\"))",
+        "let count=len\nlog(count(7))",
+        "import std.data.{contains}\nlet search=contains\nlog(search([1],\"wrong\"))",
+        "import std.maths.{min,max}\nlet f=if true {min} else {max}\nlog(f(true,false))",
+        "import std.concurrency.{thread}\nlet launch_thread=thread\nlet t=try launch_thread(fn()->Int {7})",
+    ] {
+        rejects(
+            code,
+            if code.contains("thread") {
+                "P205"
+            } else {
+                "P101"
+            },
+        );
+    }
+    accepts(
+        "import std.concurrency.{thread,join}\nlet launch_thread=thread\nlet join_thread=join\nscope {let t=try launch_thread(fn()->Int {7})\nlog(try join_thread(t))}",
+    );
+    rejects(
+        "import std.data.{sort}\nclass Label {destruct() {}}\nlet sort_alias=sort\nlog(sort_alias([Label()]))",
+        "P101",
+    );
+    accepts("import std.maths.{min,max}\nlet f=if true {min} else {max}\nlog(f(2,1))");
+}
+
+#[test]
+fn thread_capture_contracts_survive_callable_storage() {
+    let imports = "import std.concurrency.{thread,join}\n";
+    let label = "class Label {construct(text:String) {}\ndestruct() {log(text)}}\nfn consume(take label:Label) {}\n";
+    accepts(&format!(
+        "{imports}{label}fn replace(n:Nat,mut label:Label) {{label.text=\"updated\"}}\nscope {{let owner=Label(\"one\")\nlet t=try thread(fn()->Nat {{len(owner.text)}})\nreplace(try join(t),mut owner)\nconsume(take owner)}}"
+    ));
+    rejects(
+        &format!(
+            "{imports}{label}scope {{let owner=Label(\"one\")\nlog(thread(fn()->Nat {{len(owner.text)}}))\nconsume(take owner)}}"
+        ),
+        "P204",
+    );
+    let global = "let owner=Label(\"global\")\nfn read_owner()->Nat {len(owner.text)}\nlet callback=read_owner\n";
+    accepts(&format!(
+        "{imports}{label}{global}scope {{let t=try thread(callback)\nlog(try join(t))\nconsume(take owner)}}"
+    ));
+    rejects(
+        &format!(
+            "{imports}{label}{global}scope {{let t=try thread(callback)\nconsume(take owner)\nlog(try join(t))}}"
+        ),
+        "P204",
+    );
+    rejects(
+        &format!(
+            "{imports}{label}{global}scope {{let t=try thread(fn()->Nat {{read_owner()}})\nconsume(take owner)\nlog(try join(t))}}"
+        ),
+        "P204",
+    );
+    let stored = "class Holder[T] {construct(take callback:T) {}}\n";
+    accepts(&format!(
+        "{imports}{label}{stored}fn run() {{scope {{let owner=Label(\"one\")\nlet holder=Holder(take fn()->Nat {{len(owner.text)}})\nlet t=try thread(holder.callback)\nlog(try join(t))\nconsume(take owner)}}}}\nrun()"
+    ));
+    rejects(
+        &format!(
+            "{imports}{label}{stored}fn run() {{scope {{let owner=Label(\"one\")\nlet holder=Holder(take fn()->Nat {{len(owner.text)}})\nlet t=try thread(holder.callback)\nconsume(take owner)\nlog(try join(t))}}}}"
+        ),
+        "P204",
+    );
+    rejects(
+        &format!(
+            "{imports}{label}scope {{let owner=Label(\"one\")\nif true {{let callback=fn()->Nat {{len(owner.text)}}\nlet t=try thread(callback)}}}}"
+        ),
+        "P203",
+    );
+    rejects(
+        &format!(
+            "{label}{stored}fn escape() {{let owner=Label(\"one\")\nreturn Holder(take fn()->Nat {{len(owner.text)}})}}"
+        ),
+        "P203",
+    );
+    rejects(
+        &format!("{imports}fn escape() {{scope {{return thread(fn()->Int {{7}})}}}}"),
+        "P206",
+    );
+    accepts(&format!(
+        "{imports}{label}scope {{let owner=Label(\"one\")\nmatch thread(fn()->Label {{log(owner.text)\nLabel(\"new\")}}) {{Ok(t)=>{{let result=try join(t)\nconsume(take owner)\nconsume(take result)}}\nErr(e)=>log(e)}}}}"
+    ));
+}
+
+#[test]
+fn stale_call_contract_policy_cannot_authorize_reuse() {
+    let source = "class Label {construct(text:String) {}\ndestruct() {log(text)}}\nfn value()->Nat {7}\nlog(value())";
+    let mut previous = accepts(source);
+    previous.dependencies.remove("checker:contracts");
+    previous.fields.clear();
+    previous.linear_types.clear();
+    let current = check_reusing(
+        unit(source),
+        BTreeMap::new(),
+        &previous,
+        &BTreeSet::from(["body:__main__.value".into()]),
+    );
+    assert!(current.is_ok(), "{:?}", current.diagnostics);
+    assert!(!current.dependencies.contains_key("cache:reused"));
+    assert_eq!(current.fields["__main__.Label"]["text"], Type::String);
+    assert!(
+        current
+            .linear_types
+            .contains(&Type::named("__main__.Label"))
+    );
+}
+
+#[test]
+fn refinement_proofs_ranges_and_permission_sensitive_edits() {
+    accepts(
+        "type Score=Int{0 <= self <= 100}\nfn passed(s:Score) -> Bool { s>=80 }\nlog(passed(0))\nlog(passed(100))",
+    );
+    rejects(
+        "type Score=Int{0 <= self <= 100}\nfn passed(s:Score) -> Bool { s>=80 }\npassed(101)",
+        "P104",
+    );
+    let result = checked(
+        "import std.data.{RefinementError}\ntype Score=Int{0 <= self <= 100}\nfn use(s:Score) {}\nexport fn api(raw:Int) fails RefinementError { use(raw) }",
+    );
+    let diagnostic = result
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "P104")
+        .unwrap();
+    assert_eq!(diagnostic.edit.as_deref(), Some("try Score.check(raw)"));
+    assert!(diagnostic.review);
+    let result = checked(
+        "type Score=Int{0 <= self <= 100}\nfn use(s:Score) {}\nfn api(raw:Int) { use(raw) }",
+    );
+    let diagnostic = result
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "P104")
+        .unwrap();
+    assert!(
+        diagnostic
+            .edit
+            .as_ref()
+            .unwrap()
+            .starts_with("match Score.check(raw)")
+    );
+    assert_eq!(
+        diagnostic.to_json()["range"],
+        serde_json::json!(diagnostic.span.range())
+    );
+}
+
+#[test]
+fn results_match_all_outcomes_and_arm_scope() {
+    accepts(
+        "fn f() -> Nat { match Ok(1) { Ok(n)=>n\nErr(e)=>0 } }\nlog(f())\nlog(match true { true=>1\nfalse=>0 })",
+    );
+    rejects("match Ok(1) { Ok(n)=>n }", "P103");
+    rejects("match true { true if false=>1\nfalse=>0 }", "P103");
+    rejects("match Ok(1) { Ok(n)=>n\nErr(e)=>0 }\nlog(n)", "P100");
+    rejects("log(try 1)", "P101");
+    rejects("log(await 1)", "P101");
+}
+
+#[test]
+fn typestate_guarded_error_payload_retains_exact_stage() {
+    let result = accepts(
+        "state Flow { start New\nNew on Start(n:Nat) -> Active(n)\nActive(n) on Finish if n>0 -> Done(n) }\nlet f=Flow()\nlet a=Start(take f,1)\nmatch Finish(take a) { Ok(done)=>log(\"ok\")\nErr(active)=>{ match Finish(take active) { Ok(done)=>log(\"ok\")\nErr(a)=>log(\"again\") } } }",
+    );
+    let event = &result.functions["__main__.Flow.Finish"];
+    assert!(
+        matches!(event.returns, Type::State { ref stage, .. } if stage.as_deref()==Some("Done"))
+    );
+    assert!(
+        matches!(event.fails[0], Type::State { ref stage, .. } if stage.as_deref()==Some("Active"))
+    );
+    rejects(
+        "state Flow { start New\nNew on Start -> Active\nActive on Finish -> Done }\nlet f=Flow()\nFinish(take f)",
+        "P401",
+    );
+}
+
+#[test]
+fn concrete_stage_effect_signatures_publish_resolved_payloads() {
+    let state = "state Flow {start New\nNew on Start(n:Nat)->Active(n)\nActive(n) on Finish if n==7 -> Done(n)}\n";
+    let result = accepts(&format!(
+        "{state}effect E {{fn read()->Flow.Active}}\nclass Memory {{fn read()->Flow.Active {{let f=Flow()\nStart(take f,7)}}}}\nprovide E=Memory() {{let value=E.read()\nmatch Finish(take value) {{Ok(done)=>log(\"done\")\nErr(active)=>log(\"refused\")}}}}"
+    ));
+    assert_eq!(
+        result.state_fields["__main__.Flow"]["Active"],
+        vec![Type::Nat]
+    );
+    assert_eq!(result.state_fields["__main__.Flow"]["New"], vec![]);
+    assert!(
+        matches!(&result.functions["__main__.E.read"].returns, Type::State {stage:Some(stage),..} if stage == "Active")
+    );
+    rejects(&format!("{state}fn bad(value:Flow.Missing) {{}}"), "P401");
+    rejects(
+        &format!("{state}fn bad(value:Flow.Active[Nat]) {{}}"),
+        "P101",
+    );
+    rejects(
+        &format!(
+            "{state}effect E {{fn read()->Flow.Active}}\nclass Memory {{fn read()->Flow.New {{Flow()}}}}\nprovide E=Memory() {{}}"
+        ),
+        "P300",
+    );
+}
+
+#[test]
+fn module_privacy_named_aliases_and_dependencies() {
+    let module = unit(
+        "module library\nexport type Number=Nat\nexport fn twice(n:Number) -> Number { n+n }\nfn hidden() {}",
+    );
+    let modules = BTreeMap::from([("library".into(), module.clone())]);
+    let result = check(
+        unit(
+            "import library as lib\nimport library.{Number,twice}\nfn caller(n:Number) -> Number { lib.twice(n) }\nlog(twice(2))",
+        ),
+        modules.clone(),
+    );
+    assert!(result.is_ok(), "{:#?}", result.diagnostics);
+    assert!(result.dependencies["body:__main__.caller"].contains("type:library.twice"));
+    let rejected = check(unit("import library as lib\nlib.hidden()"), modules);
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P111")
+    );
+}
+
+#[test]
+fn loader_errors_are_user_diagnostics() {
+    let entry = unit("import cannot.find");
+    assert!(
+        load_modules(&entry, &[])
+            .unwrap_err()
+            .iter()
+            .all(|diagnostic| diagnostic.code == "P110")
+    );
+    let mut entry = unit("");
+    entry.program.statements.push(Stmt::new(
+        StmtKind::Import(Import {
+            module: "../escape".into(),
+            alias: None,
+            names: vec![],
+        }),
+        Default::default(),
+    ));
+    assert_eq!(load_modules(&entry, &[]).unwrap_err()[0].code, "P110");
+}
+
+#[test]
+fn verified_incremental_body_reuse_and_effect_invalidation() {
+    let entry = unit("fn answer() -> Nat { 42 }\nfn caller() -> Nat { answer() }\nlog(caller())");
+    let previous = check(entry.clone(), BTreeMap::new());
+    assert!(previous.is_ok());
+    let keys = BTreeSet::from(["body:__main__.caller".into()]);
+    let result = check_reusing(entry, BTreeMap::new(), &previous, &keys);
+    assert!(result.is_ok());
+    assert!(result.dependencies["cache:reused"].contains("type:__main__.caller"));
+
+    let warm = check_reusing(
+        result.entry.clone(),
+        BTreeMap::new(),
+        &result,
+        &BTreeSet::from(["body:__main__.answer".into(), "body:__main__.caller".into()]),
+    );
+    let mut edited = warm.entry.clone();
+    if let StmtKind::Function(function) = &mut edited.program.statements[0].kind
+        && let Some(body) = &mut function.body
+        && let StmtKind::Expression(value) = &mut body.statements[0].kind
+    {
+        value.kind = ExprKind::Literal(Literal::Int(43));
+    } else {
+        panic!("expected the answer function's literal body");
+    }
+    let changed = check_reusing(edited, BTreeMap::new(), &warm, &keys);
+    assert!(changed.is_ok());
+    assert_eq!(
+        changed.dependencies["cache:reused"],
+        BTreeSet::from(["body:__main__.caller".into(), "type:__main__.caller".into(),])
+    );
+}
+
+#[test]
+fn declarations_report_invalid_contracts_and_type_arity() {
+    for (source, code) in [
+        ("fn f() {}\nfn f() {}", "P112"),
+        ("fn f(x:Nat,x:Nat) {}", "P112"),
+        ("fn f(x:Nat=1,y:Nat) {}", "P101"),
+        ("fn f(x) {}", "P101"),
+        ("fn f()", "P101"),
+        ("let x=1\nlet x=2", "P112"),
+        ("class C { var x:Nat=1\nvar x:Nat=2 }", "P112"),
+        ("fn f[T](x:T[Nat]) {}", "P101"),
+        ("let x:Nat[Int]=1", "P101"),
+        ("type A[T]=List[T]\nlet x:A=[]", "P101"),
+        ("class C[T] { construct(x:T) {} }\nfn f(x:C) {}", "P101"),
+        ("fn f() {}\nlet x:f=1", "P101"),
+        ("class C { destruct(x:Nat) {} }", "P101"),
+        ("fn f() -> Nat { return }", "P101"),
+        ("import missing\nlog(1)", "P110"),
+        ("import std.files.{Missing}", "P100"),
+        ("import std.files as f\nimport std.files as f", "P112"),
+        ("import std.files.{Files}\nimport std.files.{Files}", "P112"),
+    ] {
+        rejects(source, code);
+    }
+    accepts("class C { var n:Nat }\nlet c=C(2)\nlog(c.n)\nimport std.maths\nlog(maths.abs(-1))");
+}
+
+#[test]
+fn expression_forms_and_shape_errors() {
+    accepts(
+        "let u=()\nlet x=if true { 1 } else { 2 }\nlet y=fn(n:Nat) { n+1 }\nlog(y(x))\nlet pair:Tuple[Nat,String]=(1,\"x\")\nlog(pair[1])\nlog(\"pear\"[0])\nlog(\"pear\".replace(\"p\",\"b\"))\nlog(\"a\" in \"pear\")",
+    );
+    for source in [
+        "log(-true)",
+        "log(1==\"x\")",
+        "log(true<false)",
+        "log((1,2)[3])",
+        "log(1[0])",
+        "log(Ok())",
+        "1(2)",
+        "log(1 with {})",
+        "class C { construct(n:Nat) {} }\nlog(C(1) with { z:2 })",
+        "fn f(a:Nat) {}\nf(a:1,a:2)",
+        "fn f[T]() {}\nf()",
+    ] {
+        rejects(
+            source,
+            if source.contains("z:2") {
+                "P100"
+            } else {
+                "P101"
+            },
+        );
+    }
+    rejects(
+        "class C { construct(n:Nat) {} }\nlog(C(1) with { n:2,n:3 })",
+        "P112",
+    );
+    rejects("scope { spawn 1 }", "P205");
+    rejects("for x in 1 { log(x) }", "P101");
+    accepts(
+        "for (key,value) in {\"a\":1} { log(key)\nlog(value) }\nfor char in \"ab\" { log(char) }",
+    );
+}
+
+#[test]
+fn constant_refinement_solver_checks_arithmetic_and_boolean_predicates() {
+    for (base, predicate, accepted, rejected) in [
+        ("Int", "self > 0 and self < 10", "2 * 3", "0"),
+        ("Int", "self >= 0 and self <= 10", "9 - 3", "11"),
+        ("Int", "0 < self and 10 > self", "8 / 2", "0"),
+        ("Int", "10 >= self and self != 0", "9 % 4", "0"),
+        ("Int", "self == 8", "2 ** 3", "7"),
+        ("Int", "self == 2 and self <= 5 and self >= 1", "+2", "3"),
+        ("Bool", "not self or self", "true", "0"),
+        ("Bool", "false implies self", "false", "1"),
+        ("Bool", "self and true", "true", "false"),
+        ("Bool", "self or false", "true", "false"),
+        ("String", "self == \"pear\"", "\"pe\" + \"ar\"", "\"apple\""),
+        ("Float", "self >= -2.0 and self < 3.0", "-1.0", "4.0"),
+        ("Float", "self <= 4.0 and self > 0.0", "1.0 + 2.0", "5.0"),
+        ("Float", "self == 3.0", "4.0 - 1.0", "4.0"),
+        ("Float", "self == 6.0", "2.0 * 3.0", "0.0"),
+        ("Float", "self == 2.0", "6.0 / 3.0", "0.0"),
+    ] {
+        accepts(&format!(
+            "type R={base}{{{predicate}}}\nfn use(r:R) {{}}\nuse({accepted})"
+        ));
+        rejects(
+            &format!("type R={base}{{{predicate}}}\nfn use(r:R) {{}}\nuse({rejected})"),
+            "P104",
+        );
+    }
+    let result = accepts(
+        "type Bounded=Int{self>0 and self<10 and self>=3 and self<=7}\nfn f(x:Bounded) -> Int { x }",
+    );
+    assert_eq!(result.refinements["__main__.Bounded"].lower, Some(3));
+    assert_eq!(result.refinements["__main__.Bounded"].upper, Some(7));
+    rejects("type R=Int{self==8}\nfn use(r:R) {}\nuse(2**1000)", "P104");
+    accepts("let f:Float=2\nlog(2.0+1)\nlog(1.0>=0.0)");
+}
+
+#[test]
+fn methods_alias_modes_and_scope_end_release() {
+    accepts(
+        "class C { construct(n:Nat) {}\nfn increment() { if true { repeat 1 { n+=1 } } else { n=0 } }\nfn read() -> Nat { n } }\nlet c=C(1)\nc.increment()\nlog(c.read())",
+    );
+    rejects(
+        "class C { construct(n:Nat) {}\nfn increment() { self.n+=1 } }\nprototype c=C(1)\nc.increment()",
+        "P202",
+    );
+    accepts(&format!(
+        "{IMAGE}let x=Image(1)\nscope {{ let alias=x\nread(alias) }}\nwrite(mut x)"
+    ));
+    for (mode, calls) in [
+        ("ref", "read(alias)\nwrite(mut x)"),
+        ("mut", "write(mut alias)\nwrite(mut x)"),
+        ("take", "consume(take alias)"),
+    ] {
+        let mut entry = unit(&format!("{IMAGE}let x=Image(1)\nlet alias=x\n{calls}"));
+        for statement in &mut entry.program.statements {
+            if let StmtKind::Binding {
+                pattern:
+                    Pattern {
+                        kind: PatternKind::Name(name),
+                        ..
+                    },
+                value,
+                ..
+            } = &mut statement.kind
+                && name == "alias"
+            {
+                *value = Expr::new(
+                    ExprKind::Unary {
+                        operator: mode.into(),
+                        operand: Box::new(value.clone()),
+                    },
+                    value.span.clone(),
+                );
+            }
+        }
+        let result = check(entry, BTreeMap::new());
+        assert!(result.is_ok(), "{mode}: {:#?}", result.diagnostics);
+    }
+    rejects(&format!("{IMAGE}write(mut Image(1))"), "P202");
+    rejects(
+        &format!("{IMAGE}var x=Image(1)\nvar y=Image(2)\nlet alias=x\ny=alias"),
+        "P203",
+    );
+}
+
+#[test]
+fn global_and_closure_captures_participate_in_task_race_checks() {
+    rejects(
+        "var n:Nat=0\nfn increment() { n+=1 }\nscope { let a=spawn increment()\nlet b=spawn increment() }",
+        "P204",
+    );
+    rejects(
+        "var n:Nat=0\nfn read() -> Nat { n }\nfn increment() { n+=1 }\nscope { let a=spawn increment()\nlet b=spawn read() }",
+        "P204",
+    );
+    accepts(
+        "var n:Nat=0\nfn increment() { n+=1 }\nscope { let a=spawn increment()\nawait a\nlet b=spawn increment() }",
+    );
+    rejects(
+        &format!(
+            "{IMAGE}let x=Image(1)\nlet alias=x\nfn later() -> Nat {{ read(alias) }}\nwrite(mut x)\nlog(later())"
+        ),
+        "P204",
+    );
+    rejects(
+        &format!(
+            "{IMAGE}let x=Image(1)\nlet f=fn() -> Nat {{ x.width }}\nscope {{ let task=spawn write(mut x)\nf() }}"
+        ),
+        "P204",
+    );
+    rejects(
+        &format!("{IMAGE}let x=Image(1)\nlet f=fn() {{ consume(take x) }}"),
+        "P203",
+    );
+    rejects("var x=0\nlet f=fn() { x=1 }", "P202");
+}
+
+#[test]
+fn projected_aliases_partial_moves_and_unknown_indices() {
+    accepts(
+        "class C { construct(a:Nat,b:Nat) {} }\nfn write(mut n:Nat) { n=2 }\nlet c=C(1,2)\nscope { let a=spawn write(mut c.a)\nlog(c.b) }",
+    );
+    rejects(
+        "fn write(mut n:Nat) { n=2 }\nvar xs=[1,2]\nlet i=0\nscope { let a=spawn write(mut xs[i])\nlet b=spawn write(mut xs[1]) }",
+        "P204",
+    );
+    accepts(
+        "fn write(mut n:Nat) { n=2 }\nvar xs=[1,2]\nscope { let a=spawn write(mut xs[0])\nlet b=spawn write(mut xs[1]) }",
+    );
+    rejects(
+        &format!(
+            "{IMAGE}class Pair {{ construct(a:Image,b:Image) {{}} }}\nlet p=Pair(Image(1),Image(2))\nconsume(take p.a)\nlog(p)"
+        ),
+        "P201",
+    );
+    accepts(&format!(
+        "{IMAGE}class Pair {{ construct(a:Image,b:Image) {{}} }}\nlet p=Pair(Image(1),Image(2))\nconsume(take p.a)\nread(p.b)\np.a=Image(3)\nlog(p)"
+    ));
+    rejects(
+        &format!("{IMAGE}let pair=(Image(1),Image(2))\nlet(a,b)=pair\nconsume(take a)"),
+        "P203",
+    );
+}
+
+#[test]
+fn typed_results_annotations_multi_error_inference_and_patterns() {
+    accepts(
+        "fn f() -> Result[Nat,String] { if true { return Ok(1) }\nErr(\"bad\") }\nlet value:Result[Nat,String]=f()\nmatch value { Ok(n)=>log(n)\nErr(e)=>log(e) }",
+    );
+    accepts(
+        "class A {}\nclass B {}\nfn a() -> Nat fails A { Err(A()) }\nfn b() -> Nat fails B { Err(B()) }\nfn both(flag:Bool) -> Nat { if flag { return try a() }\ntry b() }\nexport fn api() -> Nat fails A,B { try both(false) }",
+    );
+    accepts("match 2 { 1=>log(1)\n_=>log(2) }\nmatch false { any=>log(any) }");
+    rejects("let(a,b)=1", "P101");
+    rejects("let(a,b,c)=(1,2)", "P101");
+    rejects("match Ok(1) { Ok(a,b)=>log(a)\nErr(e)=>log(e) }", "P101");
+    rejects("match 1 { Ok(a)=>a\n_=>0 }", "P101");
+    rejects("var a=true\na+=true", "P101");
+    rejects("var(a,b)=(1,2)\n(a,b)=3", "P101");
+    let mut invalid_assignment = unit("var x=1\nx=2");
+    if let StmtKind::Assignment { target, .. } = &mut invalid_assignment.program.statements[1].kind
+    {
+        target.kind = ExprKind::Literal(Literal::Nat(1));
+    }
+    assert!(
+        check(invalid_assignment, BTreeMap::new())
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "P200")
+    );
+}
+
+#[test]
+fn state_declaration_validation_and_forward_stage_inference() {
+    accepts(
+        "state S { start A\nB(n) on End if n>0 -> C(n)\nA on Begin(n:Nat) -> B(n) }\nlet s=S()\nlet b=Begin(take s,1)\nmatch End(take b) { Ok(c)=>log(1)\nErr(b)=>log(0) }",
+    );
+    for source in [
+        "state S { start A\nMissing on Go -> B }",
+        "state S { start A\nA(n) on Go -> B }",
+        "state S { start A(1)\nA on Go -> B }",
+        "state S { start A\nA on One(n:Nat) -> B(n)\nA on Two(s:String) -> B(s) }",
+        "effect E { fn read() -> Bool }\nfn allowed() -> Bool uses E { E.read() }\nstate S { start A\nA on Go if allowed() -> B }",
+    ] {
+        rejects(source, "P401");
+    }
+    rejects("model M for Missing { always true }", "P400");
+    rejects("class C {}\nmodel M for C { always true }", "P400");
+    rejects(
+        "state A { start New\nNew on Go -> End }\nstate B { start New\nNew on Go -> End }",
+        "P112",
+    );
+}
+
+#[test]
+fn effect_providers_and_reused_signatures_invalidate_safely() {
+    rejects("effect E { fn f() }\nprovide E=1 { log(1) }", "P300");
+    let before = unit(
+        "class E {}\neffect Store { fn read() -> Nat fails E }\nfn inner() -> Nat { 1 }\nfn caller() -> Nat { inner() }",
+    );
+    let previous = check(before, BTreeMap::new());
+    assert!(previous.is_ok());
+    let after = unit(
+        "class E {}\neffect Store { fn read() -> Nat fails E }\nfn inner() -> Nat { try Store.read() }\nfn caller() -> Nat { inner() }",
+    );
+    let result = check_reusing(
+        after,
+        BTreeMap::new(),
+        &previous,
+        &BTreeSet::from(["body:__main__.caller".into()]),
+    );
+    assert!(
+        result.functions["__main__.caller"]
+            .uses
+            .contains("__main__.Store")
+    );
+    assert!(!result.dependencies.contains_key("cache:reused"));
+    let duplicated = check(
+        unit("module example\nlog(1)"),
+        BTreeMap::from([("example".into(), unit("module example\nlog(2)"))]),
+    );
+    assert!(
+        duplicated
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "P110")
+    );
+}
+
+#[test]
+fn structural_generic_inference_and_callable_branch_contracts() {
+    accepts("fn first[T](take pair:Tuple[T,T]) -> T { pair[0] }\nlog(first(take (1,2)))");
+    accepts("fn read[T](values:List[T]) -> Nat { len(values) }\nlog(read([1,2]))");
+    accepts(
+        "fn pass[T](take value:Result[T,String]) -> Result[T,String] { value }\nlog(pass(take Ok(2)))",
+    );
+    accepts("fn id[T](take value:T) -> T { value }\nlog(id[Nat](take 1))");
+    rejects(
+        "fn id[T](take value:T) -> T { value }\nid[Nat,String](take 1)",
+        "P101",
+    );
+    accepts(
+        "effect E { fn read() -> Nat }\nlet f=if true { fn() -> Nat { E.read() } } else { fn() -> Nat { 1 } }\nprovide E=Replay(\"fixture.json\") {log(f())}",
+    );
+    accepts(
+        "class E {}\nfn failing() -> Nat fails E { Err(E()) }\nlet f=if true { fn() -> Nat { try failing() } } else { fn() -> Nat { 1 } }\nmatch f() { Ok(n)=>log(n)\nErr(e)=>log(e) }",
+    );
+    accepts(
+        "fn work() -> Nat { 1 }\nfn inspect[T](task:Task[T]) -> Nat { 1 }\nscope { let task=spawn work()\nlog(inspect(task)) }",
+    );
+    accepts(
+        "let value=if true { Ok(1) } else { Err(\"bad\") }\nmatch value { Ok(n)=>log(n)\nErr(e)=>log(e) }",
+    );
+    accepts(
+        "state S { start A\nA on Go -> B }\nfn name(s:S) -> String { \"state\" }\nlet s=if true { S() } else { Go(take S()) }\nlog(name(s))",
+    );
+}
+
+#[test]
+fn imported_values_and_cross_module_task_captures() {
+    let modules = BTreeMap::from([(
+        "library".into(),
+        unit(
+            "module library\nclass C { construct(n:Nat) {} }\nexport prototype example=C(1)\nvar count:Nat=0\nexport fn increment() { count+=1 }\nexport fn read() -> Nat { count }",
+        ),
+    )]);
+    let accepted = check(
+        unit("import library as lib\nimport library.{example}\nlog(example.n)\nlog(lib.example.n)"),
+        modules.clone(),
+    );
+    assert!(accepted.is_ok(), "{:#?}", accepted.diagnostics);
+    let rejected = check(
+        unit(
+            "import library as lib\nscope { let a=spawn lib.increment()\nlet b=spawn lib.read() }",
+        ),
+        modules,
+    );
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P204"),
+        "{:#?}",
+        rejected.diagnostics
+    );
+    for source in [
+        "import std.files.{Files}\nlog(Files)",
+        "type Number=Nat\nlog(Number)",
+        "import std.maths as maths\nlog(maths)",
+        "import std.files as files\nlog(files.Files)",
+        "import std.data as data\nlog(data.RefinementError)",
+    ] {
+        rejects(source, "P101");
+    }
+    accepts("log(\"a\".bytes()[0])");
+}
+
+#[test]
+fn module_loader_handles_cycles_declaration_mismatches_and_bad_sources() {
+    let relative = PathBuf::from(format!("tests/loader-fixture-{}", std::process::id()));
+    fs::create_dir_all(relative.join("cycle")).unwrap();
+    fs::write(
+        relative.join("cycle/a.pr"),
+        "module cycle.a\nimport cycle.b\nexport fn a() {}",
+    )
+    .unwrap();
+    fs::write(
+        relative.join("cycle/b.pr"),
+        "module cycle.b\nimport cycle.a\nexport fn b() {}",
+    )
+    .unwrap();
+    fs::write(relative.join("wrong.pr"), "module not_wrong\nlog(1)").unwrap();
+    fs::write(relative.join("syntax.pr"), "fn {").unwrap();
+    fs::write(relative.join("encoding.pr"), [0xff, 0xfe]).unwrap();
+    let modules = load_modules(&unit("import cycle.a"), std::slice::from_ref(&relative)).unwrap();
+    assert_eq!(modules.len(), 2);
+    assert!(
+        load_modules(&unit("import wrong"), std::slice::from_ref(&relative))
+            .unwrap_err()
+            .iter()
+            .any(|error| error.message.contains("must declare"))
+    );
+    assert!(
+        load_modules(&unit("import syntax"), std::slice::from_ref(&relative))
+            .unwrap_err()
+            .iter()
+            .any(|error| error.code.starts_with("P0"))
+    );
+    assert!(
+        load_modules(&unit("import encoding"), std::slice::from_ref(&relative))
+            .unwrap_err()
+            .iter()
+            .any(|error| error.message.contains("Cannot read"))
+    );
+    fs::remove_dir_all(relative).unwrap();
+}
+
+#[test]
+fn explicit_ast_invalid_contracts_never_succeed_silently() {
+    let mut input = unit("effect E { fn read() -> Nat }");
+    if let StmtKind::Effect(effect) = &mut input.program.statements[0].kind {
+        effect.operations[0].body = Some(Block::default());
+    }
+    assert!(
+        check(input, BTreeMap::new())
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "P300")
+    );
+    let mut input = unit("log(1.0)");
+    if let StmtKind::Expression(Expr {
+        kind: ExprKind::Call { arguments, .. },
+        ..
+    }) = &mut input.program.statements[0].kind
+    {
+        arguments[0].value.kind = ExprKind::Literal(Literal::Float(f64::INFINITY));
+    }
+    assert!(
+        check(input, BTreeMap::new())
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "P101")
+    );
+    let mut input = unit("log(1<2)");
+    if let StmtKind::Expression(Expr {
+        kind: ExprKind::Call { arguments, .. },
+        ..
+    }) = &mut input.program.statements[0].kind
+    {
+        arguments[0].value.kind = ExprKind::CompareChain {
+            operands: vec![],
+            operators: vec![],
+        };
+    }
+    assert!(
+        check(input, BTreeMap::new())
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "P101")
+    );
+    let mut input = unit("state S { start A\nA on Go -> B }\nmodel M for S { always true }");
+    if let StmtKind::Model(model) = &mut input.program.statements[1].kind {
+        model.properties[0].kind = "unknown".into();
+    }
+    assert!(
+        check(input, BTreeMap::new())
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "P400")
+    );
+}
+
+#[test]
+fn capture_contract_changes_invalidate_cached_caller_ownership_work() {
+    let previous = checked(
+        "var n:Nat=0\nfn changed() {}\nfn caller() { changed() }\nscope { let a=spawn caller()\nlet b=spawn caller() }",
+    );
+    assert!(previous.is_ok());
+    let after = unit(
+        "var n:Nat=0\nfn changed() { n+=1 }\nfn caller() { changed() }\nscope { let a=spawn caller()\nlet b=spawn caller() }",
+    );
+    let result = check_reusing(
+        after,
+        BTreeMap::new(),
+        &previous,
+        &BTreeSet::from(["body:__main__.caller".into()]),
+    );
+    assert!(
+        result.diagnostics.iter().any(|error| error.code == "P204"),
+        "{:#?}",
+        result.diagnostics
+    );
+    assert!(!result.dependencies.contains_key("cache:reused"));
+    let previous = checked("var n:Nat=0\nfn read() -> Nat { n }\nlog(read())");
+    let result = check_reusing(
+        previous.entry.clone(),
+        BTreeMap::new(),
+        &previous,
+        &BTreeSet::from(["body:__main__.read".into()]),
+    );
+    assert!(result.is_ok());
+    assert!(result.dependencies["cache:reused"].contains("body:__main__.read"));
+}
+
+const LINEAR: &str = "class Label { construct(name:String) {}\ndestruct() { log(name) } }\nclass Problem {}\nfn make() -> Label fails Problem { Label(\"Anjou\") }\nfn inspect(label:Label) { log(label.name) }\nfn consume(take label:Label) {}\n";
+
+#[test]
+fn linear_results_are_moved_once_and_explicit_copies_are_distinct() {
+    accepts(&format!(
+        "{LINEAR}let label=try make()\nlog(\"before\")\nconsume(take label)\nlog(\"after\")"
+    ));
+    rejects(
+        &format!("{LINEAR}let result=make()\nlet label=try result\nlet again=try result"),
+        "P201",
+    );
+    rejects(
+        &format!(
+            "{LINEAR}let result=make()\nmatch result {{ Ok(label)=>consume(take label)\nErr(error)=>log(error) }}\nlog(result)"
+        ),
+        "P201",
+    );
+    accepts(&format!(
+        "{LINEAR}let label=Label(\"first\")\nlet second=label with {{name:\"second\"}}\nconsume(take label)\nconsume(take second)"
+    ));
+    rejects(
+        &format!("{LINEAR}let label=Label(\"x\")\nlet values=[label]"),
+        "P203",
+    );
+    rejects(
+        &format!("{LINEAR}let label=Label(\"x\")\nlet result=Ok(label)"),
+        "P203",
+    );
+    accepts(&format!(
+        "{LINEAR}let label=Label(\"x\")\nlet result=Ok(take label)"
+    ));
+    rejects(
+        &format!("{LINEAR}class Shelf {{ construct(label:Label) {{}} }}"),
+        "P203",
+    );
+    accepts(&format!(
+        "{LINEAR}class Shelf {{ construct(take label:Label) {{}} }}\nlet label=Label(\"x\")\nlet shelf=Shelf(take label)\nlog(shelf.label.name)"
+    ));
+}
+
+#[test]
+fn task_result_moves_and_borrow_owner_lifetimes_are_enforced() {
+    rejects(
+        &format!(
+            "{LINEAR}scope {{ let task=spawn make()\nlet result=await task\nlet repeated=await task }}"
+        ),
+        "P201",
+    );
+    accepts(
+        "fn text() -> String { \"pear\" }\nscope { let task=spawn text()\nlog(await task)\nlog(await task) }",
+    );
+    rejects(
+        &format!(
+            "{LINEAR}scope {{ if true {{ let label=Label(\"x\")\nlet task=spawn inspect(label) }} }}"
+        ),
+        "P203",
+    );
+    accepts(&format!(
+        "{LINEAR}scope {{ let label=Label(\"x\")\nlet task=spawn inspect(label) }}"
+    ));
+    accepts(&format!(
+        "{LINEAR}scope {{ if true {{ let label=Label(\"x\")\nlet task=spawn inspect(label)\nawait task }} }}"
+    ));
+    rejects(
+        "fn write(mut n:Nat) { n=2 }\nscope { if true { var n=1\nlet task=spawn write(mut n) } }",
+        "P203",
+    );
+    accepts(
+        "fn read(s:String) { log(s) }\nscope { if true { let s=\"pear\"\nlet task=spawn read(s) } }",
+    );
+}
+
+#[test]
+fn linear_metadata_tracks_nested_classes_states_and_generic_instances() {
+    let result = accepts(&format!(
+        "{LINEAR}class Box[T] {{ construct(take value:T) {{}} }}\nlet plain=Box(take 1)\nlet owner=Box(take Label(\"x\"))\nstate S {{ start Empty\nEmpty on Set(take label:Label) -> Full(label) }}\nlet empty=S()\nlet full=Set(take empty,take Label(\"state\"))"
+    ));
+    assert!(pear_checker::is_linear(
+        &result,
+        &Type::named("__main__.Label")
+    ));
+    assert!(!pear_checker::is_linear(&result, &Type::String));
+    assert!(pear_checker::is_linear(
+        &result,
+        &Type::Named("__main__.Box".into(), vec![Type::named("__main__.Label")])
+    ));
+    assert!(!pear_checker::is_linear(
+        &result,
+        &Type::Named("__main__.Box".into(), vec![Type::Nat])
+    ));
+    assert!(pear_checker::is_linear(
+        &result,
+        &Type::State {
+            machine: "__main__.S".into(),
+            stage: Some("Full".into())
+        }
+    ));
+    assert!(!pear_checker::is_linear(
+        &result,
+        &Type::State {
+            machine: "__main__.S".into(),
+            stage: Some("Empty".into())
+        }
+    ));
+    let result = checked(
+        "import std.net.{Socket}\nclass Holder { construct(take socket:Socket) {} }\nfn duplicate(ref value:Holder) -> Holder { value with {} }",
+    );
+    assert!(result.diagnostics.iter().any(|error| error.code == "P203"));
+    assert!(pear_checker::is_linear(
+        &result,
+        &Type::named("__main__.Holder")
+    ));
+}
+
+#[test]
+fn canonical_statement_symbols_disambiguate_providers_and_prototypes() {
+    let result = accepts(
+        "effect Files { fn read() -> String }\nprovide Files=Replay(\"fixture\") { log(Files.read()) }\nprototype String { fn size() -> Nat { len(self) } }",
+    );
+    assert_eq!(
+        result.symbols[&result.entry.program.statements[1].id],
+        "__main__.Files"
+    );
+    assert_eq!(
+        result.symbols[&result.entry.program.statements[2].id],
+        "String"
+    );
+    let result =
+        accepts("class Union {}\nclass Other {}\nfn f() -> Nat fails Union,Other { Err(Union()) }");
+    assert_eq!(
+        result.functions["__main__.f"].fails,
+        vec![Type::named("__main__.Other"), Type::named("__main__.Union")]
+    );
+}
+
+#[test]
+fn closures_preserve_capture_aliases_and_infer_explicit_returns() {
+    accepts("let f=fn(n:Nat) { if n>0 { return n }\nreturn 0 }\nlog(f(1))");
+    accepts("let f=fn() { return Ok(1) }\nmatch f() { Ok(n)=>log(n)\nErr(e)=>log(e) }");
+    rejects(
+        "let f=fn(n:Nat) { if n>0 { return n }\nreturn \"bad\" }",
+        "P101",
+    );
+    rejects(
+        &format!(
+            "{LINEAR}let owner=Label(\"x\")\nlet f=fn() {{ inspect(owner) }}\nlet alias=f\nconsume(take owner)\nalias()"
+        ),
+        "P204",
+    );
+    rejects(
+        &format!(
+            "{LINEAR}let factory=fn() {{ let owner=Label(\"x\")\nfn() {{ inspect(owner) }} }}"
+        ),
+        "P203",
+    );
+    rejects(
+        "let global=fn() {}\nscope { let local=fn() {}\nglobal=local }",
+        "P200",
+    );
+}
+
+#[test]
+fn exported_constructors_and_methods_obey_effect_contracts() {
+    rejects(
+        "effect E { fn read() -> Nat }\nexport class C { construct() { E.read() } }",
+        "P301",
+    );
+    rejects(
+        "effect E { fn read() -> Nat }\nexport class C { fn read() -> Nat { E.read() } }",
+        "P301",
+    );
+    let result = accepts(
+        "effect E { fn read() -> Nat }\nclass C { construct() { E.read() } }\nfn make() -> C { C() }",
+    );
+    assert!(result.functions["__main__.C"].uses.contains("__main__.E"));
+}
+
+#[test]
+fn ambiguous_events_and_unsupported_local_declarations_are_diagnosed() {
+    rejects("state S { start A\nA on Go -> B\nA on Go -> C }", "P401");
+    rejects(
+        "state S { start A\nA on Go(n:Nat) -> B\nB on Go(s:String) -> C }",
+        "P401",
+    );
+    rejects("fn outer() { fn inner() {} }", "P102");
+    rejects("scope { class Local {} }", "P102");
+}
+
+#[test]
+fn loop_exit_edges_keep_moves_and_reinitializations_separate() {
+    accepts(&format!(
+        "{IMAGE}let image=Image(1)\nrepeat 10 {{ consume(take image)\nbreak }}"
+    ));
+    rejects(
+        &format!(
+            "{IMAGE}let image=Image(1)\nrepeat 10 {{ if true {{ consume(take image)\nbreak }} }}\nread(image)"
+        ),
+        "P201",
+    );
+    rejects(
+        &format!("{IMAGE}let image=Image(1)\nrepeat 10 {{ consume(take image)\ncontinue }}"),
+        "P201",
+    );
+    accepts(&format!(
+        "{IMAGE}var image=Image(1)\nrepeat 10 {{ consume(take image)\nimage=Image(2)\ncontinue }}\nread(image)"
+    ));
+    accepts(&format!(
+        "{IMAGE}let image=Image(1)\nrepeat 0 {{ consume(take image) }}\nread(image)"
+    ));
+    rejects("repeat 1 { let f=fn() { break } }", "P102");
+    rejects("let f=fn(n:Nat) { if n>0 { return n } }", "P101");
+    rejects("let f=fn() -> Nat { let x=1 }", "P101");
+}
+
+#[test]
+fn typestate_assignments_merge_paths_and_check_loop_back_edges() {
+    let state = "state S { start A\nA on Go -> B\nB on Finish -> C }\n";
+    accepts(&format!(
+        "{state}var current=S()\ncurrent=Go(take current)\nlet done=Finish(take current)"
+    ));
+    accepts(&format!(
+        "{state}var current=S()\nif true {{ current=Go(take current) }} else {{ current=Go(take current) }}\nlet done=Finish(take current)"
+    ));
+    rejects(
+        &format!(
+            "{state}var current=S()\nif true {{ current=Go(take current) }}\nlet done=Finish(take current)"
+        ),
+        "P401",
+    );
+    rejects(
+        &format!("{state}var current=S()\nrepeat 2 {{ current=Go(take current) }}"),
+        "P401",
+    );
+    accepts(&format!(
+        "{state}var current=S()\nrepeat 2 {{ current=Go(take current)\nbreak }}"
+    ));
+}
+
+#[test]
+fn state_payloads_do_not_duplicate_linear_owners_or_hide_effects() {
+    rejects(
+        &format!("{LINEAR}state S {{ start Empty\nEmpty on Set(label:Label) -> Full(label) }}"),
+        "P203",
+    );
+    rejects(
+        &format!(
+            "{LINEAR}state S {{ start Empty\nEmpty on Set(take label:Label) -> Full(label,label) }}"
+        ),
+        "P201",
+    );
+    rejects(
+        "effect E { fn read() -> Nat }\nstate S { start Empty\nEmpty on Set -> Full(E.read()) }",
+        "P401",
+    );
+}

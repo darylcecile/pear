@@ -1,0 +1,1413 @@
+use crate::*;
+use declarations::{substitute, type_name};
+use ownership::Loan;
+
+impl Checker {
+    pub(crate) fn expression(&mut self, expression: &Expr) -> Type {
+        let ty = match &expression.kind {
+            ExprKind::Literal(literal) => match literal {
+                Literal::Unit => Type::Unit,
+                Literal::Bool(_) => Type::Bool,
+                Literal::Int(value) if *value < 0 => Type::Int,
+                Literal::Int(_) | Literal::Nat(_) => Type::Nat,
+                Literal::Float(value) => {
+                    if !value.is_finite() {
+                        self.error("P101", "Float literals must be finite.", &expression.span);
+                    }
+                    Type::Float
+                }
+                Literal::String(_) => Type::String,
+            },
+            ExprKind::Name(name) => self.name(expression, name),
+            ExprKind::Tuple(items) => Type::Tuple(
+                items
+                    .iter()
+                    .map(|item| {
+                        let ty = self.expression(item);
+                        self.check_owned_input(item, &ty);
+                        ty
+                    })
+                    .collect(),
+            ),
+            ExprKind::List(items) | ExprKind::Set(items) => {
+                let name = if matches!(expression.kind, ExprKind::List(_)) {
+                    "List"
+                } else {
+                    "Set"
+                };
+                let ty = self.collection_element(items, expression.id);
+                Type::Named(name.into(), vec![ty])
+            }
+            ExprKind::Map(items) => {
+                let keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+                let values = items
+                    .iter()
+                    .map(|(_, value)| value.clone())
+                    .collect::<Vec<_>>();
+                Type::Named(
+                    "Map".into(),
+                    vec![
+                        self.collection_element(&keys, expression.id),
+                        self.collection_element(&values, expression.id),
+                    ],
+                )
+            }
+            ExprKind::Unary { operator, operand } => self.unary(expression, operator, operand),
+            ExprKind::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                let left_ty = self.expression(left);
+                let before = self.environment.clone();
+                let right_ty = self.expression(right);
+                if ["and", "or", "implies"].contains(&operator.as_str()) {
+                    let after = self.environment.clone();
+                    self.environment = before.clone();
+                    self.environment.join(&[before, after]);
+                }
+                self.binary(expression, left, &left_ty, operator, right, &right_ty)
+            }
+            ExprKind::CompareChain {
+                operands,
+                operators,
+            } => {
+                if operands.len() != operators.len() + 1 || operators.is_empty() {
+                    self.error("P101", "Malformed comparison chain.", &expression.span);
+                }
+                let types = operands
+                    .iter()
+                    .map(|operand| self.expression(operand))
+                    .collect::<Vec<_>>();
+                for (index, operator) in operators.iter().enumerate() {
+                    if let (Some(left), Some(right)) =
+                        (operands.get(index), operands.get(index + 1))
+                    {
+                        self.binary(
+                            expression,
+                            left,
+                            &types[index],
+                            operator,
+                            right,
+                            &types[index + 1],
+                        );
+                    }
+                }
+                Type::Bool
+            }
+            ExprKind::Call {
+                callee,
+                arguments,
+                type_arguments,
+            } => self.call(expression, callee, arguments, type_arguments),
+            ExprKind::Member { value, name } => self.member(expression, value, name, true),
+            ExprKind::Index { value, index } => self.index(expression, value, index, true),
+            ExprKind::With { value, fields } => {
+                let ty = self.expression(value);
+                if self.ownership_type(&ty, false) {
+                    self.error(
+                        "P203",
+                        "With cannot make an independent copy of a resource field.",
+                        &value.span,
+                    );
+                }
+                let known = self.fields.get(&type_name(&ty)).cloned();
+                let mut seen = BTreeSet::new();
+                for (name, value) in fields {
+                    let actual = self.expression(value);
+                    if !seen.insert(name) {
+                        self.error(
+                            "P112",
+                            format!("Duplicate with field `{name}`."),
+                            &value.span,
+                        );
+                    }
+                    match known.as_ref().and_then(|fields| fields.get(name)) {
+                        Some((expected, _)) => {
+                            self.expect(expected, &actual, value);
+                        }
+                        None => {
+                            self.error("P100", format!("No field `{name}` on {ty}."), &value.span)
+                        }
+                    }
+                }
+                if known.is_none() {
+                    self.error("P101", "With requires a class object.", &expression.span);
+                }
+                ty
+            }
+            ExprKind::Try(value) => {
+                let ty = self.expression(value);
+                if let Type::Result(ok, errors) = ty {
+                    if self.linear_type(&ok) || self.linear_type(&errors) {
+                        self.access(value, Ownership::Take);
+                    }
+                    self.propagate_errors(&errors, &expression.span);
+                    *ok
+                } else {
+                    self.error("P101", "Try requires a Result value.", &expression.span);
+                    Type::Unknown
+                }
+            }
+            ExprKind::Spawn(value) => {
+                if self.task_scopes.is_empty() {
+                    self.error(
+                        "P205",
+                        "Spawn requires an active task scope.",
+                        &expression.span,
+                    );
+                }
+                if !matches!(value.kind, ExprKind::Call { .. }) {
+                    self.error("P205", "Spawn requires a function call.", &value.span);
+                }
+                let old = self.spawning.replace(expression.id.0);
+                if let Some(group) = self.task_scopes.last() {
+                    self.task_groups.insert(expression.id.0, *group);
+                }
+                let result = self.expression(value);
+                self.spawning = old;
+                Type::Task(Box::new(result))
+            }
+            ExprKind::Await(value) => {
+                let ty = self.expression(value);
+                self.finish_task(value);
+                match ty {
+                    Type::Task(result) => {
+                        if self.linear_type(&result) {
+                            self.access(value, Ownership::Take);
+                        }
+                        *result
+                    }
+                    _ => {
+                        self.error("P101", "Await requires a task handle.", &expression.span);
+                        Type::Unknown
+                    }
+                }
+            }
+            ExprKind::Match { value, arms } => self.match_expression(value, arms),
+            ExprKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => self.branch(condition, then_block, else_block.as_ref()).ty,
+            ExprKind::Lambda {
+                parameters,
+                body,
+                return_type,
+            } => self.lambda(expression, parameters, body, return_type.as_ref()),
+        };
+        self.result.types.insert(expression.id, ty.clone());
+        ty
+    }
+
+    fn name(&mut self, expression: &Expr, name: &str) -> Type {
+        if let Some(binding) = self.environment.get(name).cloned() {
+            self.access(expression, Ownership::Ref);
+            let resolved = if self
+                .environment
+                .get("self")
+                .is_some_and(|receiver| receiver.place.root == binding.place.root)
+                && name != "self"
+                && !binding.place.projections.is_empty()
+            {
+                format!("self.{}", binding.place.projections.join("."))
+            } else {
+                binding.global.clone().unwrap_or_else(|| name.into())
+            };
+            self.symbol(expression, resolved);
+            return binding.ty;
+        }
+        if let Some(canonical) = self.canonical(name) {
+            self.visible(&canonical, &expression.span);
+            self.symbol(expression, canonical.clone());
+            self.dependency(&canonical);
+            if let Some(function) = self.result.functions.get(&canonical) {
+                return Type::Function(Box::new(function.clone()));
+            }
+            if self.effects.contains_key(&canonical) {
+                self.error(
+                    "P101",
+                    "An effect namespace is not a value.",
+                    &expression.span,
+                );
+                return Type::Unknown;
+            }
+            if matches!(
+                self.definitions
+                    .get(&canonical)
+                    .map(|definition| &definition.kind),
+                Some(DefinitionKind::Alias(_))
+            ) {
+                self.error("P101", "A type alias is not a value.", &expression.span);
+                return Type::Unknown;
+            }
+            if let Some(Definition { module, .. }) = self.definitions.get(&canonical)
+                && let Some(binding) = self.globals.get(module).and_then(|environment| {
+                    environment.get(canonical.rsplit('.').next().unwrap_or(name))
+                })
+            {
+                let ty = binding.ty.clone();
+                self.access(expression, Ownership::Ref);
+                return ty;
+            }
+        }
+        if let Some(module) = self
+            .namespaces
+            .get(&self.module)
+            .and_then(|namespace| namespace.aliases.get(name))
+            .cloned()
+        {
+            self.symbol(expression, module.clone());
+            self.error(
+                "P101",
+                "A module namespace is not a value.",
+                &expression.span,
+            );
+            return Type::Unknown;
+        }
+        self.error("P100", format!("Unknown name `{name}`."), &expression.span);
+        Type::Unknown
+    }
+
+    fn collection_element(&mut self, items: &[Expr], literal: NodeId) -> Type {
+        let mut element = Type::Never;
+        for item in items {
+            let ty = self.expression(item);
+            self.check_owned_input(item, &ty);
+            let diagnostics = self.result.diagnostics.len();
+            element = self.join_types(&element, &ty, &item.span);
+            // A later expected type can validate fresh literal members individually.
+            let errors = self.result.diagnostics.split_off(diagnostics);
+            if !errors.is_empty() {
+                self.literal_inference_errors
+                    .entry(literal)
+                    .or_default()
+                    .extend(errors);
+            }
+        }
+        element
+    }
+
+    pub(crate) fn join_types(&mut self, a: &Type, b: &Type, span: &Span) -> Type {
+        if a == &Type::Never {
+            return b.clone();
+        }
+        if b == &Type::Never {
+            return a.clone();
+        }
+        if let (Type::Function(a), Type::Function(b)) = (a, b) {
+            let contracts = a.call_contracts.union(&b.call_contracts).cloned().collect();
+            let mut a = a.clone();
+            let mut b = b.clone();
+            a.call_contracts = contracts;
+            b.call_contracts = a.call_contracts.clone();
+            let (a, b) = (Type::Function(a), Type::Function(b));
+            if self.compatible(&a, &b) {
+                return a;
+            }
+            if self.compatible(&b, &a) {
+                return b;
+            }
+        }
+        if self.compatible(a, b) {
+            return a.clone();
+        }
+        if self.compatible(b, a) {
+            return b.clone();
+        }
+        if let (Type::Result(a, b), Type::Result(c, d)) = (a, b) {
+            return Type::Result(
+                Box::new(self.join_types(a, c, span)),
+                Box::new(self.join_types(b, d, span)),
+            );
+        }
+        if let (Type::State { machine: a, .. }, Type::State { machine: b, .. }) = (a, b)
+            && a == b
+        {
+            return Type::State {
+                machine: a.clone(),
+                stage: None,
+            };
+        }
+        self.error(
+            "P101",
+            format!("Incompatible branch or collection types: {a} and {b}."),
+            span,
+        );
+        Type::Unknown
+    }
+
+    fn unary(&mut self, expression: &Expr, operator: &str, operand: &Expr) -> Type {
+        if ["take", "mut", "ref"].contains(&operator) {
+            let ty = self.place_type(operand);
+            let mode = match operator {
+                "take" => Ownership::Take,
+                "mut" => Ownership::Mut,
+                _ => Ownership::Ref,
+            };
+            self.access(operand, mode);
+            return ty;
+        }
+        let ty = self.expression(operand);
+        let base = self.base_type(&ty);
+        match operator {
+            "not" | "!" => {
+                self.expect(&Type::Bool, &ty, operand);
+                Type::Bool
+            }
+            "-" | "+" if base.is_numeric() => {
+                let result = if operator == "-" && base == Type::Nat {
+                    Type::Int
+                } else {
+                    base
+                };
+                self.check_constant_arithmetic(expression, &result);
+                result
+            }
+            _ => {
+                self.error(
+                    "P101",
+                    format!("Operator `{operator}` is not defined for {ty}."),
+                    &expression.span,
+                );
+                Type::Unknown
+            }
+        }
+    }
+
+    fn binary(
+        &mut self,
+        expression: &Expr,
+        left: &Expr,
+        left_ty: &Type,
+        operator: &str,
+        right: &Expr,
+        right_ty: &Type,
+    ) -> Type {
+        let mut a = self.base_type(left_ty);
+        let mut b = self.base_type(right_ty);
+        if a.is_numeric() && b.is_numeric() && a != b {
+            if self.expect_without_error(&a, right) {
+                b = a.clone();
+            } else if self.expect_without_error(&b, left) {
+                a = b.clone();
+            }
+        }
+        match operator {
+            "and" | "or" | "implies" => {
+                self.expect(&Type::Bool, left_ty, left);
+                self.expect(&Type::Bool, right_ty, right);
+                Type::Bool
+            }
+            "==" | "!=" => {
+                if !self.compatible(&a, &b) && !self.compatible(&b, &a) {
+                    self.error(
+                        "P101",
+                        "Equality operands have incompatible types.",
+                        &expression.span,
+                    );
+                }
+                Type::Bool
+            }
+            "<" | "<=" | ">" | ">=" => {
+                if a != b || !a.is_numeric() && a != Type::String && a != Type::Unknown {
+                    self.error(
+                        "P101",
+                        "Ordered comparison needs compatible numbers or strings.",
+                        &expression.span,
+                    );
+                }
+                Type::Bool
+            }
+            "in" => {
+                match &b {
+                    Type::Named(name, arguments)
+                        if ["List", "Set", "Map"].contains(&name.as_str())
+                            && !arguments.is_empty() =>
+                    {
+                        self.expect(&arguments[0], &a, left);
+                    }
+                    Type::String => {
+                        self.expect(&Type::String, &a, left);
+                    }
+                    _ => self.error(
+                        "P101",
+                        "Membership requires a collection or string.",
+                        &right.span,
+                    ),
+                }
+                Type::Bool
+            }
+            "+" if a == Type::String && b == Type::String => Type::String,
+            "+" | "-" | "*" | "/" | "%" | "**" if a.is_numeric() && a == b => {
+                self.check_constant_arithmetic(expression, &a);
+                a
+            }
+            _ => {
+                self.error(
+                    "P101",
+                    format!("Operator `{operator}` is not defined for {left_ty} and {right_ty}."),
+                    &expression.span,
+                );
+                Type::Unknown
+            }
+        }
+    }
+
+    fn expect_without_error(&mut self, expected: &Type, expression: &Expr) -> bool {
+        let fits = match (expected, refinement::evaluate(expression, None)) {
+            (Type::Int, Some(refinement::Constant::Integer(value))) => i64::try_from(value).is_ok(),
+            (Type::Nat, Some(refinement::Constant::Integer(value))) => u64::try_from(value).is_ok(),
+            (Type::Float, Some(refinement::Constant::Integer(_))) => true,
+            _ => false,
+        };
+        if fits {
+            self.result.types.insert(expression.id, expected.clone());
+        }
+        fits
+    }
+
+    fn check_constant_arithmetic(&mut self, expression: &Expr, ty: &Type) {
+        if let Some(refinement::Constant::Integer(value)) = refinement::evaluate(expression, None) {
+            if *ty == Type::Int && i64::try_from(value).is_err()
+                || *ty == Type::Nat && u64::try_from(value).is_err()
+            {
+                self.error(
+                    "P105",
+                    "Constant arithmetic is outside the checked integer range.",
+                    &expression.span,
+                );
+            }
+        } else if let ExprKind::Binary {
+            operator, right, ..
+        } = &expression.kind
+            && ["/", "%"].contains(&operator.as_str())
+            && matches!(
+                refinement::evaluate(right, None),
+                Some(refinement::Constant::Integer(0))
+            )
+        {
+            self.error("P105", "Division by zero.", &expression.span);
+        }
+    }
+
+    fn check_owned_input(&mut self, expression: &Expr, ty: &Type) {
+        if self.linear_type(ty)
+            && self.place(expression).is_some()
+            && !matches!(&expression.kind, ExprKind::Unary { operator, .. } if operator == "take")
+        {
+            self.error(
+                "P203",
+                "An owned container cannot copy this linear value. Transfer it with take.",
+                &expression.span,
+            );
+        }
+    }
+
+    pub(crate) fn place_type(&mut self, expression: &Expr) -> Type {
+        let ty = match &expression.kind {
+            ExprKind::Name(name) => {
+                if let Some(binding) = self.environment.get(name) {
+                    let ty = binding.ty.clone();
+                    let canonical = if self
+                        .environment
+                        .get("self")
+                        .is_some_and(|receiver| receiver.place.root == binding.place.root)
+                        && name != "self"
+                        && !binding.place.projections.is_empty()
+                    {
+                        format!("self.{}", binding.place.projections.join("."))
+                    } else {
+                        binding.global.clone().unwrap_or_else(|| name.clone())
+                    };
+                    self.symbol(expression, canonical);
+                    ty
+                } else {
+                    self.expression(expression)
+                }
+            }
+            ExprKind::Member { value, name } => self.member(expression, value, name, false),
+            ExprKind::Index { value, index } => self.index(expression, value, index, false),
+            _ => self.expression(expression),
+        };
+        self.result.types.insert(expression.id, ty.clone());
+        ty
+    }
+
+    fn member(&mut self, expression: &Expr, value: &Expr, name: &str, read: bool) -> Type {
+        if let Some(path) = expression_path(expression)
+            && let Some(canonical) = self.canonical(&path)
+            && self.known_symbol(&canonical)
+        {
+            self.visible(&canonical, &expression.span);
+            self.symbol(expression, canonical.clone());
+            self.dependency(&canonical);
+            if let Some(function) = self.result.functions.get(&canonical) {
+                return Type::Function(Box::new(function.clone()));
+            }
+            if self.effects.contains_key(&canonical) {
+                self.error(
+                    "P101",
+                    "An effect namespace is not a value.",
+                    &expression.span,
+                );
+                return Type::Unknown;
+            }
+            if let Some((_, binding)) = self.place(expression) {
+                if read {
+                    self.access(expression, Ownership::Ref);
+                }
+                return binding.ty;
+            }
+            self.error("P101", "A type namespace is not a value.", &expression.span);
+            return Type::Unknown;
+        }
+        let ty = self.place_type(value);
+        if read {
+            self.access(expression, Ownership::Ref);
+        }
+        let base = type_name(&ty);
+        if let Some((field, _)) = self
+            .fields
+            .get(&base)
+            .and_then(|fields| fields.get(name))
+            .cloned()
+        {
+            self.symbol(expression, format!("{base}.{name}"));
+            if let Type::Named(_, arguments) = &ty
+                && let Some(Definition {
+                    kind: DefinitionKind::Class(class),
+                    ..
+                }) = self.definitions.get(&base)
+            {
+                return substitute(
+                    &field,
+                    &class
+                        .type_parameters
+                        .iter()
+                        .cloned()
+                        .zip(arguments.iter().cloned())
+                        .collect(),
+                );
+            }
+            return field;
+        }
+        let canonical = format!("{base}.{name}");
+        if let Some(function) = self.result.functions.get(&canonical).cloned() {
+            self.symbol(expression, canonical.clone());
+            self.dependency(&canonical);
+            return Type::Function(Box::new(function));
+        }
+        if name == "message"
+            && matches!(&ty, Type::Named(name, _) if name.starts_with("std.") && name.ends_with("Error"))
+        {
+            self.symbol(expression, format!("{base}.message"));
+            return Type::String;
+        }
+        self.error(
+            "P100",
+            format!("No member `{name}` on {ty}."),
+            &expression.span,
+        );
+        Type::Unknown
+    }
+
+    fn index(&mut self, expression: &Expr, value: &Expr, index: &Expr, read: bool) -> Type {
+        let ty = self.place_type(value);
+        let index_ty = self.expression(index);
+        if read {
+            self.access(expression, Ownership::Ref);
+        }
+        match ty {
+            Type::Named(name, arguments) if name == "List" && arguments.len() == 1 => {
+                self.expect(&Type::Nat, &index_ty, index);
+                arguments[0].clone()
+            }
+            Type::Named(name, arguments) if name == "Map" && arguments.len() == 2 => {
+                self.expect(&arguments[0], &index_ty, index);
+                arguments[1].clone()
+            }
+            Type::String | Type::Bytes => {
+                self.expect(&Type::Nat, &index_ty, index);
+                if ty == Type::Bytes {
+                    Type::Nat
+                } else {
+                    Type::String
+                }
+            }
+            Type::Tuple(items) => {
+                if let Some(refinement::Constant::Integer(index)) =
+                    refinement::evaluate(index, None)
+                    && let Ok(index) = usize::try_from(index)
+                    && let Some(ty) = items.get(index)
+                {
+                    return ty.clone();
+                }
+                self.error(
+                    "P101",
+                    "Tuple indices must be in-range integer constants.",
+                    &expression.span,
+                );
+                Type::Unknown
+            }
+            _ => {
+                self.error("P101", "This value cannot be indexed.", &expression.span);
+                Type::Unknown
+            }
+        }
+    }
+
+    fn call(
+        &mut self,
+        expression: &Expr,
+        callee: &Expr,
+        arguments: &[Argument],
+        type_arguments: &[TypeExpr],
+    ) -> Type {
+        if let ExprKind::Name(name) = &callee.kind
+            && ["Ok", "Err"].contains(&name.as_str())
+            && self.environment.get(name).is_none()
+        {
+            self.symbol(callee, name.clone());
+            self.symbol(expression, name.clone());
+            if arguments.len() != 1 {
+                self.error(
+                    "P101",
+                    "A Result constructor needs one value.",
+                    &expression.span,
+                );
+            }
+            let ty = arguments
+                .first()
+                .map(|argument| {
+                    let ty = self.expression(&argument.value);
+                    if argument.mode != Ownership::Ref {
+                        self.access(&argument.value, argument.mode);
+                    } else {
+                        self.check_owned_input(&argument.value, &ty);
+                    }
+                    ty
+                })
+                .unwrap_or(Type::Unknown);
+            return if name == "Ok" {
+                Type::Result(Box::new(ty), Box::new(Type::Never))
+            } else {
+                Type::Result(Box::new(Type::Never), Box::new(ty))
+            };
+        }
+        let callee_ty = self.expression(callee);
+        let canonical = self.result.symbols.get(&callee.id).cloned();
+        if let Some(name) = &canonical {
+            self.symbol(expression, name.clone());
+        }
+        let Type::Function(function) = callee_ty else {
+            for argument in arguments {
+                self.expression(&argument.value);
+            }
+            if callee_ty != Type::Unknown {
+                self.error("P101", "This value is not callable.", &callee.span);
+            }
+            return Type::Unknown;
+        };
+        let mut function = *function;
+        let starts_thread = function.call_contracts.contains("std.concurrency.thread");
+        let joins_thread = function.call_contracts.contains("std.concurrency.join");
+        let previous_spawning = self.spawning;
+        if starts_thread {
+            if let Some(group) = self.task_scopes.last() {
+                self.task_groups.insert(expression.id.0, *group);
+            } else {
+                self.error(
+                    "P205",
+                    "Thread requires an active task scope.",
+                    &expression.span,
+                );
+            }
+            self.spawning = Some(expression.id.0);
+        }
+        if let Some(Definition {
+            kind:
+                DefinitionKind::Event {
+                    machine,
+                    transitions,
+                },
+            ..
+        }) = canonical
+            .as_ref()
+            .and_then(|name| self.definitions.get(name))
+            .cloned()
+        {
+            if let Some(argument) = arguments.first() {
+                let state = self.place_type(&argument.value);
+                let transition = transitions.iter().find(|transition| matches!(&state, Type::State { machine: actual, stage: Some(stage) } if *actual == machine && *stage == transition.source.name));
+                if let Some(transition) = transition {
+                    function.parameters[0].ty = state.clone();
+                    function.returns = Type::State {
+                        machine,
+                        stage: Some(transition.target.name.clone()),
+                    };
+                    function.fails = if transition.guard.is_some() {
+                        vec![state]
+                    } else {
+                        vec![]
+                    };
+                } else {
+                    self.error(
+                        "P401",
+                        format!(
+                            "Event `{}` is not available from {state}.",
+                            canonical.as_deref().unwrap_or("<unknown>")
+                        ),
+                        &argument.value.span,
+                    );
+                }
+            }
+        }
+        let mut parameters = function.parameters.clone();
+        let mut substitutions = BTreeMap::new();
+        if !type_arguments.is_empty() {
+            if type_arguments.len() != function.type_parameters.len() {
+                self.error(
+                    "P101",
+                    "Wrong number of function type arguments.",
+                    &expression.span,
+                );
+            }
+            for (parameter, argument) in function.type_parameters.iter().zip(type_arguments) {
+                substitutions.insert(parameter.clone(), self.resolve_type(argument));
+            }
+        }
+        let call_identity = self.identity();
+        if let Some((_, binding)) = self.place(callee) {
+            for capture in binding.captures {
+                if self
+                    .environment
+                    .loans
+                    .iter()
+                    .any(|loan| loan.place.overlaps(&capture) && loan.mode != Ownership::Ref)
+                {
+                    self.error(
+                        "P204",
+                        "A closure capture overlaps an exclusive borrow.",
+                        &callee.span,
+                    );
+                }
+                self.environment.loans.push(Loan {
+                    place: capture,
+                    mode: Ownership::Ref,
+                    borrower: call_identity,
+                    task: self.spawning,
+                });
+            }
+        }
+        self.borrow_function_globals(callee, call_identity);
+        if let ExprKind::Member { value, .. } = &callee.kind
+            && parameters
+                .first()
+                .is_some_and(|parameter| parameter.name == "self")
+            && !matches!(&value.kind, ExprKind::Name(name) if self.environment.get(name).is_none()
+                && (name == "String" || self.canonical(name).is_some()))
+        {
+            let receiver = parameters.remove(0);
+            let actual = self.place_type(value);
+            self.infer_arguments(&receiver.ty, &actual, &mut substitutions);
+            self.borrow_argument(value, receiver.mode, call_identity);
+        }
+        let defaults = canonical
+            .as_ref()
+            .and_then(|name| self.definitions.get(name))
+            .map(|definition| match &definition.kind {
+                DefinitionKind::Function(function) => function
+                    .parameters
+                    .iter()
+                    .filter(|parameter| parameter.default.is_some())
+                    .count(),
+                DefinitionKind::Class(class) => class
+                    .constructor
+                    .as_ref()
+                    .map(|constructor| {
+                        constructor
+                            .parameters
+                            .iter()
+                            .filter(|parameter| parameter.default.is_some())
+                            .count()
+                    })
+                    .unwrap_or(0),
+                _ => 0,
+            })
+            .unwrap_or(0);
+        if arguments.len() > parameters.len()
+            || arguments.len() < parameters.len().saturating_sub(defaults)
+        {
+            self.error(
+                "P101",
+                format!(
+                    "Expected {} arguments; found {}.",
+                    parameters.len(),
+                    arguments.len()
+                ),
+                &expression.span,
+            );
+        }
+        let mut assigned = BTreeSet::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            let parameter_index = if let Some(label) = &argument.label {
+                parameters
+                    .iter()
+                    .position(|parameter| parameter.name == *label)
+            } else {
+                Some(index)
+            };
+            let parameter = parameter_index.and_then(|index| parameters.get(index));
+            if let Some(index) = parameter_index
+                && !assigned.insert(index)
+            {
+                self.error(
+                    "P101",
+                    "A parameter was passed more than once.",
+                    &argument.value.span,
+                );
+            }
+            let actual = if argument.mode == Ownership::Ref {
+                self.expression(&argument.value)
+            } else {
+                self.place_type(&argument.value)
+            };
+            if let Some(parameter) = parameter {
+                if parameter.mode != argument.mode {
+                    self.error(
+                        "P202",
+                        format!(
+                            "Parameter `{}` requires {:?}, not {:?}.",
+                            parameter.name, parameter.mode, argument.mode
+                        ),
+                        &argument.value.span,
+                    );
+                }
+                self.infer_arguments(&parameter.ty, &actual, &mut substitutions);
+                for contract in &function.call_contracts {
+                    self.widen_numeric_arguments(Some(contract), &mut substitutions);
+                }
+                let mut expected = substitute(&parameter.ty, &substitutions);
+                if starts_thread
+                    && let (Type::Function(expected), Type::Function(actual)) =
+                        (&mut expected, &actual)
+                {
+                    expected.call_contracts.extend(
+                        actual
+                            .call_contracts
+                            .iter()
+                            .filter(|contract| {
+                                self.function_captures.contains_key(*contract)
+                                    || self.closure_captures.contains_key(*contract)
+                            })
+                            .cloned(),
+                    );
+                }
+                if parameter.mode == Ownership::Mut && expected != actual {
+                    self.error("P101", format!("Mutable parameter `{}` requires invariant type {expected}; found {actual}.", parameter.name), &argument.value.span);
+                } else {
+                    self.expect(&expected, &actual, &argument.value);
+                }
+                if canonical
+                    .as_ref()
+                    .and_then(|name| self.definitions.get(name))
+                    .is_some_and(|definition| matches!(definition.kind, DefinitionKind::Class(_)))
+                    && parameter.mode != Ownership::Take
+                    && self.linear_type(&expected)
+                {
+                    self.error("P203", "This constructor field cannot copy a linear argument; declare a take parameter.", &argument.value.span);
+                }
+                self.borrow_argument(&argument.value, argument.mode, call_identity);
+                if starts_thread {
+                    self.borrow_function_globals(&argument.value, call_identity);
+                }
+            } else {
+                self.error(
+                    "P101",
+                    "No parameter matches this argument.",
+                    &argument.value.span,
+                );
+            }
+        }
+        for parameter in &function.type_parameters {
+            if !substitutions.contains_key(parameter) {
+                self.error(
+                    "P101",
+                    format!("Cannot infer type parameter `{parameter}`."),
+                    &expression.span,
+                );
+            }
+        }
+        for contract in &function.call_contracts {
+            self.check_builtin_bounds(Some(contract), &substitutions, arguments, &expression.span);
+        }
+        if self.spawning.is_none() {
+            self.environment
+                .loans
+                .retain(|loan| loan.borrower != call_identity);
+        }
+        if joins_thread && let Some(argument) = arguments.first() {
+            self.finish_task(&argument.value);
+            if self.linear_type(&substitute(&function.returns, &substitutions)) {
+                let loans = self
+                    .environment
+                    .loans
+                    .iter()
+                    .filter(|loan| loan.borrower == call_identity)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.environment
+                    .loans
+                    .retain(|loan| loan.borrower != call_identity);
+                self.access(&argument.value, Ownership::Take);
+                if self.spawning.is_some() {
+                    self.environment.loans.extend(loans);
+                }
+            }
+        }
+        self.observe_effects(&function.uses, &expression.span);
+        if let Some(name) = canonical {
+            if let Some(context) = &mut self.context {
+                context.dependencies.insert(format!("body:{name}"));
+            }
+        }
+        let result = substitute(&result_type(&function), &substitutions);
+        self.result.types.insert(
+            callee.id,
+            substitute(&Type::Function(Box::new(function)), &substitutions),
+        );
+        self.spawning = previous_spawning;
+        result
+    }
+
+    pub(crate) fn borrow_function_globals(&mut self, expression: &Expr, borrower: u64) {
+        let ty = self
+            .result
+            .types
+            .get(&expression.id)
+            .cloned()
+            .unwrap_or(Type::Unknown);
+        let mut targets = BTreeSet::new();
+        if let Some(name) = self.result.symbols.get(&expression.id) {
+            targets.insert(name.clone());
+        }
+        if let Type::Function(function) = &ty {
+            targets.extend(function.call_contracts.iter().cloned());
+        }
+        let mut captures = BTreeMap::<String, Ownership>::new();
+        for target in targets {
+            for (global, mode) in self.function_captures.get(&target).into_iter().flatten() {
+                captures
+                    .entry(global.clone())
+                    .and_modify(|old| *old = (*old).max(*mode))
+                    .or_insert(*mode);
+            }
+        }
+        for place in self.callable_local_captures(&ty) {
+            if self
+                .environment
+                .moved
+                .iter()
+                .any(|moved| moved.overlaps(&place))
+            {
+                self.error(
+                    "P201",
+                    "A callable capture has already been taken.",
+                    &expression.span,
+                );
+            }
+            if self
+                .environment
+                .loans
+                .iter()
+                .any(|loan| loan.place.overlaps(&place) && loan.mode != Ownership::Ref)
+            {
+                self.error(
+                    "P204",
+                    "A callable capture overlaps an exclusive borrow.",
+                    &expression.span,
+                );
+            }
+            self.environment.loans.push(Loan {
+                place,
+                mode: Ownership::Ref,
+                borrower,
+                task: self.spawning,
+            });
+        }
+        for (global, mode) in captures {
+            let local = self
+                .environment
+                .scopes
+                .iter()
+                .rev()
+                .flat_map(|scope| scope.iter())
+                .find(|(_, binding)| binding.global.as_deref() == Some(global.as_str()))
+                .map(|(name, _)| name.clone());
+            if let Some(local) = local {
+                let synthetic = Expr::new(ExprKind::Name(local), expression.span.clone());
+                self.borrow_argument(&synthetic, mode, borrower);
+            } else if let Some((module, local)) = global.rsplit_once('.')
+                && let Some(binding) = self
+                    .globals
+                    .get(module)
+                    .and_then(|environment| environment.get(local))
+                    .cloned()
+            {
+                if self.environment.loans.iter().any(|loan| {
+                    loan.place.overlaps(&binding.place)
+                        && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
+                }) {
+                    self.error(
+                        "P204",
+                        format!("Global capture `{global}` overlaps an active task."),
+                        &expression.span,
+                    );
+                }
+                self.environment.loans.push(Loan {
+                    place: binding.place,
+                    mode,
+                    borrower,
+                    task: self.spawning,
+                });
+            }
+            if let Some(context) = &mut self.context {
+                context
+                    .captures
+                    .entry(global)
+                    .and_modify(|old| *old = (*old).max(mode))
+                    .or_insert(mode);
+            }
+        }
+    }
+
+    fn borrow_argument(&mut self, expression: &Expr, mode: Ownership, borrower: u64) {
+        self.access(expression, mode);
+        if let Some((place, binding)) = self.place(expression) {
+            let _ = binding;
+            self.environment.loans.push(Loan {
+                place,
+                mode,
+                borrower,
+                task: self.spawning,
+            });
+        }
+    }
+
+    fn infer_arguments(
+        &self,
+        expected: &Type,
+        actual: &Type,
+        substitutions: &mut BTreeMap<String, Type>,
+    ) {
+        match (expected, actual) {
+            (Type::Variable(name), actual) => {
+                substitutions
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone());
+            }
+            (Type::Named(a, args), Type::Named(b, values)) if a == b => {
+                for (argument, value) in args.iter().zip(values) {
+                    self.infer_arguments(argument, value, substitutions);
+                }
+            }
+            (Type::Tuple(args), Type::Tuple(values)) => {
+                for (argument, value) in args.iter().zip(values) {
+                    self.infer_arguments(argument, value, substitutions);
+                }
+            }
+            (Type::Result(a, b), Type::Result(c, d)) => {
+                self.infer_arguments(a, c, substitutions);
+                self.infer_arguments(b, d, substitutions);
+            }
+            (Type::Task(a), Type::Task(b)) => self.infer_arguments(a, b, substitutions),
+            (Type::Function(a), Type::Function(b)) => {
+                for (parameter, value) in a.parameters.iter().zip(&b.parameters) {
+                    self.infer_arguments(&parameter.ty, &value.ty, substitutions);
+                }
+                self.infer_arguments(&a.returns, &b.returns, substitutions);
+                for (error, actual) in a.fails.iter().zip(&b.fails) {
+                    self.infer_arguments(error, actual, substitutions);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn observe_effects(&mut self, effects: &BTreeSet<String>, span: &Span) {
+        let effects = effects
+            .difference(&self.provided_effects)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let Some(context) = &mut self.context else {
+            for effect in effects {
+                if effect != "std.files.Files" {
+                    self.error(
+                        "P301",
+                        format!("Root call requires a provider for effect `{effect}`."),
+                        span,
+                    );
+                }
+            }
+            return;
+        };
+        context.observed_uses.extend(effects.iter().cloned());
+        let forbidden = if context.exported {
+            effects
+                .difference(&context.signature.uses)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        for effect in forbidden {
+            self.error(
+                "P301",
+                format!("Exported function must declare `uses {effect}`."),
+                span,
+            );
+        }
+    }
+
+    pub(crate) fn propagate_errors(&mut self, errors: &Type, span: &Span) {
+        let Some(context) = self.context.clone() else {
+            return;
+        };
+        for error in error_members(errors) {
+            if !context
+                .signature
+                .fails
+                .iter()
+                .any(|allowed| self.compatible(allowed, &error))
+            {
+                if context.exported || !context.signature.fails.is_empty() {
+                    self.error("P302", format!("The caller does not permit error {error}; handle it with match or declare fails."), span);
+                }
+            }
+            self.context.as_mut().unwrap().observed_fails.insert(error);
+        }
+    }
+
+    fn match_expression(&mut self, value: &Expr, arms: &[MatchArm]) -> Type {
+        let ty = self.expression(value);
+        let task = self.task_identity(value);
+        let consuming = self.linear_type(&ty);
+        if consuming {
+            self.access(value, Ownership::Take);
+        }
+        let before = self.environment.clone();
+        let mut after = vec![];
+        let mut result = Type::Never;
+        let mut covered = BTreeSet::new();
+        let mut wildcard = false;
+        for arm in arms {
+            self.environment = before.clone();
+            self.environment.scopes.push(BTreeMap::new());
+            self.bind_pattern(
+                &arm.pattern,
+                &ty,
+                false,
+                if consuming { None } else { Some(value) },
+            );
+            if let Some(task) = task {
+                for binding in self.environment.scopes.last_mut().unwrap().values_mut() {
+                    if contains_task(&binding.ty) {
+                        binding.task = Some(task);
+                    }
+                }
+            }
+            if let Some(guard) = &arm.guard {
+                let guard_ty = self.expression(guard);
+                self.expect(&Type::Bool, &guard_ty, guard);
+            } else {
+                match &arm.pattern.kind {
+                    PatternKind::Variant { name, .. } => {
+                        covered.insert(name.clone());
+                    }
+                    PatternKind::Literal(Literal::Bool(value)) => {
+                        covered.insert(value.to_string());
+                    }
+                    PatternKind::Name(_) | PatternKind::Wildcard => wildcard = true,
+                    _ => {}
+                }
+            }
+            let outcome = self.check_block(&arm.body, false);
+            result = self.join_types(&result, &outcome.ty, &arm.span);
+            self.environment.pop();
+            if outcome.falls_through {
+                after.push(self.environment.clone());
+            }
+        }
+        let exhaustive = wildcard
+            || match ty {
+                Type::Result(_, _) => covered.contains("Ok") && covered.contains("Err"),
+                Type::Bool => covered.contains("true") && covered.contains("false"),
+                _ => false,
+            };
+        if !exhaustive {
+            let missing = match &ty {
+                Type::Result(_, _) => ["Ok", "Err"]
+                    .into_iter()
+                    .filter(|variant| !covered.contains(*variant))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                Type::Bool => ["true", "false"]
+                    .into_iter()
+                    .filter(|variant| !covered.contains(*variant))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => "wildcard".into(),
+            };
+            self.error(
+                "P103",
+                format!("Match is not exhaustive; missing {missing}."),
+                &value.span,
+            );
+        }
+        self.environment = before;
+        self.environment.join(&after);
+        result
+    }
+
+    fn lambda(
+        &mut self,
+        expression: &Expr,
+        parameters: &[Parameter],
+        body: &Block,
+        return_type: Option<&TypeExpr>,
+    ) -> Type {
+        let before = self.environment.clone();
+        let old_context = self.context.take();
+        let old_providers = std::mem::take(&mut self.provided_effects);
+        let old_spawning = self.spawning.take();
+        let old_tasks = std::mem::take(&mut self.task_scopes);
+        let old_loops = std::mem::take(&mut self.loop_frames);
+        let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        for scope in &mut self.environment.scopes {
+            for binding in scope.values_mut() {
+                binding.permission = Ownership::Ref;
+                binding.borrowed = !is_copy(&binding.ty, &self.result.refinements);
+                binding.mutable = false;
+            }
+        }
+        self.environment.scopes.push(BTreeMap::new());
+        let mut function = signature(
+            return_type
+                .map(|ty| self.resolve_type(ty))
+                .unwrap_or(Type::Unknown),
+        );
+        for parameter in parameters {
+            let parameter = self.parameter_type(parameter);
+            let mut binding =
+                self.make_binding(parameter.ty.clone(), parameter.mode == Ownership::Mut);
+            binding.permission = parameter.mode;
+            binding.borrowed = parameter.mode != Ownership::Take
+                && !is_copy(&parameter.ty, &self.result.refinements);
+            self.environment.insert(parameter.name.clone(), binding);
+            function.parameters.push(parameter);
+        }
+        self.context = Some(FunctionContext {
+            signature: function.clone(),
+            exported: false,
+            observed_uses: BTreeSet::new(),
+            observed_fails: BTreeSet::new(),
+            dependencies: BTreeSet::new(),
+            captures: BTreeMap::new(),
+            inferred_return: None,
+        });
+        let outcome = self.check_block(body, false);
+        if outcome.falls_through
+            && let Some(Stmt {
+                kind: StmtKind::Expression(value),
+                ..
+            }) = body.statements.last()
+        {
+            self.check_return(value, &outcome.ty);
+        }
+        let context = self.context.take().unwrap();
+        if function.returns == Type::Unknown {
+            function.returns = context.inferred_return.unwrap_or(outcome.ty);
+        }
+        if outcome.falls_through
+            && !matches!(
+                body.statements.last().map(|statement| &statement.kind),
+                Some(StmtKind::Expression(_))
+            )
+        {
+            self.join_types(&function.returns, &Type::Unit, &body.span);
+        }
+        function.uses = context.observed_uses;
+        function.fails = context.observed_fails.into_iter().collect();
+        let parameters = parameters
+            .iter()
+            .map(|parameter| &parameter.name)
+            .collect::<BTreeSet<_>>();
+        let captures = flow::names(&body.statements)
+            .into_iter()
+            .filter(|name| !parameters.contains(name))
+            .filter_map(|name| before.get(&name))
+            .filter(|binding| !is_copy(&binding.ty, &self.result.refinements))
+            .flat_map(|binding| {
+                std::iter::once(binding.place.clone()).chain(binding.captures.iter().cloned())
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if !captures.is_empty() || !context.captures.is_empty() {
+            let kind = if captures.is_empty() {
+                "callback"
+            } else {
+                "closure"
+            };
+            let contract = format!("${kind}:{}", expression.id.0);
+            function.call_contracts.insert(contract.clone());
+            self.closure_captures.insert(contract.clone(), captures);
+            self.function_captures
+                .insert(contract.clone(), context.captures.clone());
+            for (tag, mode) in [
+                ("ref", Ownership::Ref),
+                ("mut", Ownership::Mut),
+                ("take", Ownership::Take),
+            ] {
+                self.result.dependencies.insert(
+                    format!("capture:{tag}:{contract}"),
+                    context
+                        .captures
+                        .iter()
+                        .filter(|(_, actual)| **actual == mode)
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                );
+            }
+        }
+        for scope in &before.scopes {
+            for binding in scope.values() {
+                if self
+                    .environment
+                    .moved
+                    .iter()
+                    .any(|place| place.root == binding.place.root)
+                    && !before
+                        .moved
+                        .iter()
+                        .any(|place| place.root == binding.place.root)
+                {
+                    self.error(
+                        "P203",
+                        "A closure cannot take a borrowed capture; pass an owned value explicitly.",
+                        &expression.span,
+                    );
+                }
+            }
+        }
+        self.environment = before;
+        self.context = old_context;
+        self.provided_effects = old_providers;
+        self.spawning = old_spawning;
+        self.task_scopes = old_tasks;
+        self.loop_frames = old_loops;
+        self.loop_depth = old_loop_depth;
+        Type::Function(Box::new(function))
+    }
+}

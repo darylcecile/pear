@@ -1,0 +1,27 @@
+{
+  "checks": {
+    "parser-tests": {
+      "command": "cargo test -p pear-parser",
+      "expect": "Proposal and fixture syntax parses into the shared AST. Invalid syntax reports errors. Formatting preserves AST structure, comments, and strings and is idempotent.",
+      "paths": ["crates/pear-parser/**", "crates/pear-core/src/ast.rs", "crates/pear-core/src/source.rs", "README.md", "examples/**"],
+      "covers": ["pear-syntax"],
+      "kind": "constraint"
+    },
+    "parser-style": {
+      "command": "cargo fmt -p pear-parser -- --check",
+      "expect": "All Rust source in the parser crate uses the workspace Rust style.",
+      "paths": ["crates/pear-parser/**"],
+      "covers": ["pear-syntax"],
+      "kind": "constraint"
+    }
+  },
+  "behaviours": {
+    "pear-syntax": {
+      "description": "Parse Pear source and format it without changing its syntax tree, strings, or comments.",
+      "paths": ["crates/pear-parser/**"],
+      "entry": "pear_parser::parse and pear_parser::format",
+      "guide": ".groundwork/guides/parser.md",
+      "dependsOn": ["compiler-foundation"]
+    }
+  }
+}

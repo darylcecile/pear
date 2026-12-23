@@ -1,0 +1,5 @@
+import learning.quiz as quiz
+
+export fn inspect() -> Bool uses quiz {
+  return true
+}

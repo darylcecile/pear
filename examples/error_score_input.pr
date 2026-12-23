@@ -1,0 +1,8 @@
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
+export fn inspect(raw: Int) -> Bool {
+  return passed(raw)
+}
+
+log(inspect(42))

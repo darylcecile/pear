@@ -1,0 +1,110 @@
+# Semantic checker
+
+## Entry points
+
+`pear_checker::load_modules` resolves declared module paths below the entry
+directory and caller search paths. It parses each dependency once. The loader
+preserves module declarations and source spans. Standard names use the runtime
+signature catalogue, not fabricated source modules.
+
+`pear_checker::check` preserves the input AST and its node IDs. It builds
+canonical declarations, resolves types and imports, computes private effect and
+error signatures to a fixed point, and checks bodies and script statements.
+The result contains diagnostics, expression types, canonical symbols,
+refinement predicates and bounds, and dependency edges.
+Each call's callee type contains the instantiated selected signature.
+`CheckedProgram.fields` contains resolved canonical class field types.
+Declaration signatures and generic class fields remain generic.
+`CheckedProgram.state_fields` maps canonical machine names and stages to
+resolved payload element types. `Machine.Stage` names a declared concrete stage.
+
+## Ownership and flow
+
+Bindings identify storage, not only source names. A place identifies a storage
+root and its field or index projections. Aliases keep the original root.
+Distinct fields and known indices are disjoint. An unknown index can overlap
+any index. Loans record permission, borrower, and optional task identity.
+
+A block retains loans through the last future use of an alias. Branch joins
+combine possible moves, typestates, and active loans. Loop break and continue
+edges remain separate. A continuing loop cannot carry a consumed outer owner or
+an assumed obsolete typestate into the next iteration. Assignment can reinitialize an
+owned place. Read-only parameters cannot write through nested projections.
+Frozen prototypes remain frozen through aliases. `with` creates an independent
+owner. A task retains its loans until await or group exit. Function global
+captures propagate through calls and participate in the same conflict checks.
+Capture changes invalidate cached caller checks, even when function types do
+not change.
+
+Destructor-bearing classes and resource fields are linear. The checker records
+the resolved concrete types in `CheckedProgram.linear_types`.
+`pear_checker::is_linear` exposes this decision to code generation.
+Linear result extraction, matching, and task outcomes consume their owners.
+A ref task capture of a linear value must end before that owner's block ends.
+Explicit `with` creates an independent destructor-bearing object, but cannot
+copy a nested resource. Constructors and state payloads require `take` for
+linear fields. Generic constructor calls check this rule after substitution.
+
+## Type and effect contracts
+
+Int uses checked i64 arithmetic. Nat uses checked u64 arithmetic. An unsuffixed
+nonnegative literal is initially inferred as Nat; a fitting constant can be
+contextually typed as Int. Dynamic signed-to-unsigned conversion is not implicit.
+Numeric refinement predicates can prove constant arguments. Dynamic arguments
+need a check. P104 uses the original argument span. It suggests `try` only when
+the caller explicitly permits `std.data.RefinementError`.
+Fresh list, set, map and tuple literals use a concrete expected member type.
+For example, `let xs: List[Int] = [1, 2]` types both literal elements as Int.
+Nested and mixed-sign literals follow the same rule. Existing `List[Nat]`
+storage does not become `List[Int]`, and a dynamic Nat element does not gain an
+implicit signed conversion. Without a concrete expected type, incompatible
+collection elements remain an error.
+
+String copyability does not erase borrow lifetimes. A default or `ref` String
+parameter is a borrow. `fn echo(s: String) -> String { s }` receives P203.
+Use `fn echo(s: String) -> String { s + "" }` for an explicit independent copy.
+Alternatively, `fn own(take s: String) -> String { s }` transfers ownership.
+The checker does not insert a deep copy to make a borrowed return legal.
+
+Exported functions must state all used effects and propagated errors. Private
+functions infer both. Effect names must name declared effects, not modules.
+Lexical providers discharge handled effects. Root calls need providers for
+custom effects; the builtin Files default remains available. Providers must
+implement each canonical operation with compatible parameters, ownership modes,
+results and errors. Names ending in `Provider` do not establish conformance.
+Only the actual Replay descriptor uses the runtime validation path.
+
+Mutable parameters require invariant place types. A compound assignment must
+prove its complete result satisfies the refinement, or explicitly check it.
+Runtime-owned builtin bounds reject unsupported numeric and ordered domains
+and implicit copies of linear collection elements. Callable types preserve
+these contracts through aliases and branches. `abs` widens refined numeric
+input to its base numeric result.
+
+`std.concurrency.thread` infers the result of a pure, nonfailing zero-argument
+callback. It requires an active scope and retains capture loans until join.
+`join` consumes a linear outcome once and releases completed task loans.
+Stored callable values retain their capture contracts through aliases and
+generic class fields. Nested calls release only their own temporary loans.
+They do not discard a nested thread's active loans. Wrapped task handles cannot
+escape their scope through tuples, objects or results.
+Result matches must cover both variants. A guarded state event returns the next
+stage on success and the unchanged current stage on refusal.
+Module declarations stay at module scope. A local function uses a lambda.
+Unsupported local declarations produce a diagnostic instead of being ignored.
+
+## Verification
+
+Run `cargo test -p pear-checker` for semantic tests and the README conformance
+sources. Run `cargo fmt -p pear-checker -- --check` for formatting.
+The `checker-tests` and `checker-format` Groundwork checks execute these commands.
+`checker-coverage` executes `.groundwork/scripts/check-checker-coverage.sh` with
+`LLVM_COV` and `LLVM_PROFDATA` set to Rust-version-matched LLVM tools. It measures
+every checker implementation file and enforces 95% line and region coverage.
+The required workspace coverage harness measures all crates independently.
+Passing semantic tests do not establish backend execution or runtime memory
+safety. The shared architecture and language decisions remain authoritative:
+
+- [Architecture](architecture.md)
+- [Language gaps](../decisions/language-gaps.md)
+- [Checked call contracts](../decisions/checker-call-contracts.md)

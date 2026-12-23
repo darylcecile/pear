@@ -1,0 +1,21 @@
+[package]
+name = "pear-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pear-core.workspace = true
+pear-parser = { path = "../pear-parser" }
+pear-checker = { path = "../pear-checker" }
+pear-verifier = { path = "../pear-verifier" }
+pear-backend = { path = "../pear-backend" }
+serde_json.workspace = true
+
+[[bin]]
+name = "pear"
+path = "src/main.rs"
+
+[[example]]
+name = "pear-bench"
+path = "../../benchmarks/harness.rs"

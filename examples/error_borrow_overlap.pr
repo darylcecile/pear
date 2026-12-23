@@ -1,0 +1,10 @@
+class Image {
+  construct(width: Nat) { }
+}
+
+fn copyWidth(mut target: Image, ref source: Image) {
+  target.width = source.width
+}
+
+var photo = Image(20)
+copyWidth(mut photo, ref photo)

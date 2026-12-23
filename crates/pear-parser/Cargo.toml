@@ -1,0 +1,11 @@
+[package]
+name = "pear-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pear-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

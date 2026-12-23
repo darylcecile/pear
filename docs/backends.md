@@ -1,0 +1,155 @@
+# LLVM backends
+
+Pear uses one checked syntax tree for all targets. The backend rejects semantic
+errors and required proofs that are not proved. It does not parse the source
+again. It does not interpret user functions.
+
+The Rust backend lowers each function to C with the Pear runtime ABI. Clang 20
+converts that C to LLVM IR. Native output contains all compiled functions.
+WebAssembly output contains wasm32 objects linked by `wasm-ld`.
+
+## Run
+
+```sh
+pear run fibonacci.pr
+```
+
+`run` creates an LLVM ORC LLJIT engine. It compiles the runtime and script entry
+first. The runtime resolver compiles each user function on its first call.
+Unused functions do not enter LLVM. A mutex protects materialization. The
+engine retains code until all task groups join and the runtime context closes.
+Output streams belong to that context. The JIT does not redirect the host
+process's stdout or stderr.
+
+Callable builtin values use the exact runtime signature table. The ORC resolver
+does not report an error before their native builtin fallback. User definitions
+take precedence. Effect callable values use compiled dispatch functions, so
+aliases keep their provider and typed-result checks.
+
+Startup time includes tool discovery, lowering, runtime compilation and entry
+compilation. Execution time starts at the generated entry call. It includes
+lazy function compilation and final cleanup. It is not process startup time.
+
+## Compile
+
+```sh
+pear compile fibonacci.pr -o fibonacci
+./fibonacci
+pear compile fibonacci.pr --target wasm -o fibonacci.wasm
+wasmtime fibonacci.wasm
+```
+
+Wasm output is a WASI Preview 1 command. WASI provides console output. The
+backend invokes `wasm-ld` directly. A successful link is not an execution test.
+Use a real WASI host to test the command.
+
+Native runtime linking needs pthreads, libm, libcurl and OpenSSL libcrypto.
+Wasm runtime capability errors report services that its host cannot provide.
+They must not return simulated success.
+
+## Tools
+
+Use LLVM 20 tools and the `llvm-sys` 201 build configuration. Set
+`LLVM_SYS_201_PREFIX` before building the Rust compiler when LLVM is not on
+`PATH`. A dynamic LLVM installation must also be visible to the host loader.
+
+| Variable | Meaning |
+| --- | --- |
+| `PEAR_CLANG` | Clang 20 executable. The default is `clang-20` or `clang` on `PATH`. |
+| `PEAR_LLVM_LIBRARY` | LLVM 20 shared library. The default comes from `llvm-config --link-shared --libfiles`. |
+| `PEAR_LLVM_CONFIG` | Optional `llvm-config` executable override. |
+| `PEAR_WASM_LD` | Wasm linker. The default is `wasm-ld-20` or `wasm-ld` on `PATH`. |
+| `PEAR_WASI_SYSROOT` | WASI SDK sysroot with `lib/wasm32-wasi/libc.a`. |
+| `PEAR_WASI_BUILTINS` | Optional wasm32 compiler-rt archive. By default, put `libclang_rt.builtins-wasm32.a` beside the WASI libc archive. |
+| `PEAR_WASM_HOST` | Real WASI host used by backend tests. The default is `wasmtime`. |
+
+Use a complete WASI SDK or install its sysroot and compiler-rt release
+archives together. Check each archive against its release SHA-256 digest.
+Do not use host C libraries for wasm32 output.
+
+## Ownership and cleanup
+
+Each generated lexical block has an ownership frame. Values leave that frame
+only when ownership transfers. Loop bodies release their temporary values on
+each iteration. Return, error, break and continue paths release active frames.
+Task groups join before their borrowed values are released. Provider scopes
+restore the previous provider after their owned values are released.
+
+The runtime implements checked integer arithmetic. The backend does not emit
+C signed arithmetic for Pear integer operations. Tuple assignment evaluates
+all right-hand values before it changes a target. Methods use checker-selected
+symbols. Closures call compiled functions with captured values.
+
+An implicit copy cannot duplicate an object with an observable destructor.
+Result extraction, owned constructor fields and task outcomes move the original
+owner. Tasks borrow noncopyable read-only arguments until join. Closures keep
+the same checked loans. The first recorded group failure wins. A body error
+requests cancellation before the group joins.
+
+## Persistent artifacts
+
+Pear stores per-function artifacts under `CACHE/llvm-artifacts`. ORC reuses
+Clang-generated LLVM IR. It still materializes machine code on demand in each
+engine. Native and Wasm builds reuse object files. A cache hit skips Clang.
+It does not skip the shared semantic or required-proof gate.
+
+Cache keys include generated checked code, transitive code-query fingerprints,
+target, optimization, debug settings, compiler and LLVM-library bytes, and
+runtime source and ABI bytes. Changing a body or an ABI invalidates the affected
+artifact. Compiler-byte changes invalidate even when its path and version stay
+the same.
+Lambda names use stable source spans, not process-local NodeIds.
+
+## Record live effects
+
+```sh
+pear run application.pr --record session.json
+```
+
+Recording starts before the script. It records actual effect calls and results
+in the version 1 Replay format. Task calls share the recorder. Finalization
+joins tasks and runs global destructors before it saves the file. A capture
+or save error fails the run. The backend rejects a recording path that would
+overwrite a checked source file.
+
+## Typed Replay boundaries
+
+Recorded results are untrusted data. Each custom effect call supplies an
+immutable descriptor from the checked result type. Descriptors include exact
+canonical errors, class fields, generic field substitutions, and nested
+containers. Replay decodes numbers and containers to the declared runtime
+representation. Live providers use the same checks without copying their owners.
+Refinements call compiled predicates. Decoded objects receive their destructor
+only after validation succeeds.
+
+Known typestate stages use the canonical machine object with `__stage` and
+`__payload` fields. The payload descriptor comes from checked stage metadata.
+A native predicate checks the exact stage label. A different stage or payload
+type fails before user code can use the result.
+
+Open stages and unresolved type variables fail closed. Replay cannot construct
+opaque task, function, or resource handles. Missing calls, missing providers,
+and invalid results are context failures, not fabricated domain errors.
+Recorded canonical domain errors remain catchable.
+
+WASI can read a Replay file from an explicitly preopened directory:
+
+```sh
+wasmtime --dir . application.wasm
+```
+
+This does not enable live Files operations or live effect capture on WASI.
+
+## Verification
+
+```sh
+cargo test -p pear-backend
+```
+
+The tests require real Clang, LLVM, WASI and Wasmtime tools. Missing tools fail
+the tests. They do not skip target tests. The Groundwork `backend-tests` check
+runs this suite. The workspace coverage check measures this crate without
+source exclusions and enforces line and region thresholds.
+
+Source support does not establish runtime conformance. Use the saved
+Groundwork report for observed results and remaining gaps.

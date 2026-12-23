@@ -1,0 +1,6 @@
+type Score = Int{ 0 <= self <= 100 }
+
+let raw: Int = 42
+match Score.check(raw) {
+  Ok(score) => log(score)
+}

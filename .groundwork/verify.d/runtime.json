@@ -1,0 +1,48 @@
+{
+  "checks": {
+    "runtime-native": {
+      "command": "bash .groundwork/scripts/check-runtime.sh",
+      "expect": "Native runtime exercises ownership, real concurrent tasks, typed Replay and live effect boundaries, actual recording, all standard libraries, and allocation failures under ASan, UBSan, LSan, and TSan; every C implementation file has at least 95 percent line coverage.",
+      "paths": ["runtime/**", ".groundwork/scripts/check-runtime.sh", ".groundwork/scripts/runtime-coverage.mjs"],
+      "covers": ["runtime-ownership", "runtime-libraries", "runtime-recording"],
+      "artifacts": ["build.log", "sanitizer.log", "tsan.log", "tests.log", "abi.log", "gcov.log", "coverage.json", "report.txt", "pear_runtime.gcov.json.gz"],
+      "kind": "constraint"
+    },
+    "runtime-wasm": {
+      "command": "bash .groundwork/scripts/check-runtime-wasm.sh",
+      "expect": "Clang and wasm-ld produce executable wasm32; a real Wasmtime host observes working pure runtime operations, typed live effect validation, and explicit OS capability failures.",
+      "paths": ["runtime/**", ".groundwork/scripts/check-runtime-wasm.sh"],
+      "covers": ["runtime-libraries"],
+      "artifacts": ["build.log", "tests.log", "runtime.wasm"],
+      "kind": "constraint"
+    },
+    "runtime-metadata": {
+      "command": "bash .groundwork/scripts/check-runtime-metadata.sh",
+      "expect": "Rust runtime metadata is typed, preserves builtin generic constraints through call-contract identities, is consistent with effect aliases, and has at least 95 percent implementation line coverage.",
+      "paths": ["crates/pear-runtime/**", ".groundwork/scripts/check-runtime-metadata.sh"],
+      "covers": ["runtime-libraries"],
+      "artifacts": ["report.txt", "coverage.json", "build.log", "cargo.jsonl"],
+      "kind": "constraint"
+    }
+  },
+  "behaviours": {
+    "runtime-ownership": {
+      "description": "Deterministic ownership, true transfers, independent explicit copies, task joins, fatal child context propagation, cancellation and first-domain-error identity.",
+      "paths": ["runtime/**"],
+      "entry": "bash .groundwork/scripts/check-runtime.sh",
+      "guide": ".groundwork/guides/runtime.md#ownership-and-tasks"
+    },
+    "runtime-libraries": {
+      "description": "Typed builtins execute real filesystem, network, mathematics, data, temporal, lock and cryptographic operations.",
+      "paths": ["runtime/**", "crates/pear-runtime/**", "stdlib/**"],
+      "entry": "pear_runtime::signatures and pear_builtin",
+      "guide": ".groundwork/guides/runtime.md#libraries-and-platforms"
+    },
+    "runtime-recording": {
+      "description": "Live effect outcomes produce typed Replay version 1 JSON, including joined task and global destructor calls. Canonical result schemas reject forged data and infrastructure failures before user error handling.",
+      "paths": ["runtime/**"],
+      "entry": "pear_record_begin, pear_effect_call_typed, pear_effect_call, pear_record_end",
+      "guide": ".groundwork/guides/runtime.md#record-and-replay"
+    }
+  }
+}

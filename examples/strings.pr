@@ -1,0 +1,11 @@
+prototype String {
+  fn replace(search: String, replacement: String) -> String {
+    return string_replace_first(self, search, replacement)
+  }
+}
+
+let name: String = "green pear green"
+log(name.replace("green", "ripe"))
+log(name)
+log(name.replace("blue", "ripe"))
+log(name.replace("", "ripe "))

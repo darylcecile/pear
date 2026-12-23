@@ -1,0 +1,10 @@
+class Image {
+  construct(width: Nat) { }
+}
+
+fn store(take pic: Image) { }
+fn inspect(ref pic: Image) -> Nat { pic.width }
+
+let photo = Image(20)
+store(take photo)
+log(inspect(ref photo))

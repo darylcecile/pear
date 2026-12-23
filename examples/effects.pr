@@ -1,0 +1,9 @@
+import std.files.{Files, FileError}
+
+export fn readConfig(path: String) -> String uses Files fails FileError {
+  return try Files.read(path)
+}
+
+provide Files = Replay("examples/expected.json") {
+  log(try readConfig("app.conf"))
+}

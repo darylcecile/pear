@@ -1,0 +1,8 @@
+fn child() {
+  log("child")
+}
+
+scope {
+  let task = spawn child()
+}
+log("joined")

@@ -1,0 +1,4 @@
+import learning.quiz.{Score, passed}
+
+let score: Score = 86
+log(passed(score))

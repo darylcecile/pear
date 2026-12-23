@@ -1,0 +1,10 @@
+var (a, b) = (1, 2)
+(a, b) = (b, a)
+log(a)
+log(b)
+
+var count: Nat = 0
+repeat 0 {
+  count = count + 1
+}
+log(count)

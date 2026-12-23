@@ -1,0 +1,13 @@
+class Image {
+  construct(width: Nat) { }
+}
+
+fn inspect(ref pic: Image) -> Nat { pic.width }
+fn crop(mut pic: Image) { pic.width = 10 }
+fn store(take pic: Image) { log(pic.width) }
+
+var photo = Image(20)
+log(inspect(photo))
+crop(mut photo)
+log(inspect(ref photo))
+store(take photo)

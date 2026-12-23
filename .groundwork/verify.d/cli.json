@@ -1,0 +1,55 @@
+{
+  "checks": {
+    "cli-acceptance": {
+      "command": "bash .groundwork/scripts/check-cli.sh",
+      "expect": "Every manifest case has the required CLI output, diagnostics and proof result. LLVM ORC, native and Wasm each print 55. Required proofs stop all execution modes. Actual Files calls record and replay values, errors, concurrent calls and destructor effects. Child context faults stay fatal; valid recorded domain errors remain catchable.",
+      "kind": "workflow",
+      "paths": ["crates/**", "runtime/**", "stdlib/**", "examples/**", ".groundwork/scripts/check-cli.sh"],
+      "covers": ["pear-cli", "proposal-conformance", "effect-recording"],
+      "artifacts": ["cli-build.log", "cli-tests.log", "acceptance.json", "backends.json", "incremental-execution.json", "recording-read.json", "recording-files.json", "recording-tasks.json", "recording-destructor.json", "replay-boundaries.json", "task-replay-boundaries.json"]
+    },
+    "cli-benchmarks": {
+      "command": "bash .groundwork/scripts/check-benchmarks.sh",
+      "expect": "Five samples retain separate startup, generated execution, clean check and one-line-edit measurements with output and real query-reuse assertions.",
+      "kind": "performance",
+      "paths": ["crates/**", "runtime/**", "benchmarks/**", ".groundwork/scripts/check-benchmarks.sh"],
+      "covers": ["pear-benchmarks"],
+      "artifacts": ["build.log", "benchmark.log", "measurements.json", "workload.pr", "model-before.pr", "model-after.pr"],
+      "result": "benchmark-result.json",
+      "metrics": {
+        "process-startup": {"unit": "ms"},
+        "orc-startup": {"unit": "ms"},
+        "generated-execution": {"unit": "ms"},
+        "clean-check": {"unit": "ms"},
+        "unchanged-check": {"unit": "ms"},
+        "one-line-edit-check": {"unit": "ms"}
+      }
+    }
+  },
+  "behaviours": {
+    "pear-cli": {
+      "description": "Use one checked pipeline for check, lint, run and compile, with text and JSON diagnostics and required-proof gates.",
+      "paths": ["crates/pear-cli/**"],
+      "entry": "pear check, run, compile, lint, fmt",
+      "guide": ".groundwork/guides/cli.md#commands"
+    },
+    "proposal-conformance": {
+      "description": "Run every examples/expected.json case through the actual CLI and exercise all three execution targets.",
+      "paths": ["crates/pear-cli/tests/acceptance.rs", "examples/**"],
+      "entry": "cargo test -p pear-cli --test acceptance",
+      "guide": ".groundwork/guides/cli.md#acceptance"
+    },
+    "pear-benchmarks": {
+      "description": "Measure repeated startup, generated execution and incremental checks with correctness assertions.",
+      "paths": ["benchmarks/**"],
+      "entry": "bash .groundwork/scripts/check-benchmarks.sh",
+      "guide": ".groundwork/guides/cli.md#benchmarks"
+    },
+    "effect-recording": {
+      "description": "Capture real effect calls and replay saved Files values and errors without live I/O.",
+      "paths": ["crates/pear-cli/**", "crates/pear-backend/**", "runtime/**"],
+      "entry": "pear run source.pr --record recording.json",
+      "guide": ".groundwork/guides/cli.md#recording"
+    }
+  }
+}

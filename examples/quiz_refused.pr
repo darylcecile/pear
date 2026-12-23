@@ -1,0 +1,20 @@
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
+state QuizAttempt {
+  start Answering
+  Answering on Submit(s: Score) -> Scored(s)
+  Scored(s) on Continue if passed(s) -> Completed(s)
+}
+
+let attempt = QuizAttempt()
+let scored = Submit(take attempt, 42)
+match Continue(take scored) {
+  Ok(completed) => log("unexpected completion")
+  Err(unchanged) => {
+    match Continue(take unchanged) {
+      Ok(completed) => log("unexpected completion")
+      Err(stillScored) => log("refused twice")
+    }
+  }
+}

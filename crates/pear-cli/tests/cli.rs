@@ -1,0 +1,592 @@
+mod support;
+
+use pear_core::contracts::CheckOptions;
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    process::Command,
+};
+use support::{Fixture, cli, json, root};
+
+fn invoke(arguments: &[&str]) -> (i32, String, String) {
+    let mut stdout = vec![];
+    let mut stderr = vec![];
+    let arguments = arguments
+        .iter()
+        .map(|arg| (*arg).into())
+        .collect::<Vec<_>>();
+    let code = pear_cli::run_with_io(&arguments, &mut stdout, &mut stderr);
+    (
+        code,
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    )
+}
+
+#[test]
+fn help_and_version_have_no_compilation_side_effects() {
+    for arguments in [
+        vec![],
+        vec!["--help"],
+        vec!["-h"],
+        vec!["help"],
+        vec!["check", "--help"],
+    ] {
+        let (code, stdout, stderr) = invoke(&arguments);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("Usage: pear"));
+        assert!(stderr.is_empty());
+    }
+    for arguments in [vec!["--version"], vec!["-V"]] {
+        let (code, stdout, stderr) = invoke(&arguments);
+        assert_eq!(code, 0);
+        assert!(stdout.starts_with("pear "));
+        assert!(stderr.is_empty());
+    }
+    assert_eq!(pear_cli::run_cli(&["--version".into()]), 0);
+}
+
+#[test]
+fn invalid_arguments_are_usage_errors_in_text_and_json() {
+    for (arguments, expected) in [
+        (vec!["unknown"], "Unknown command"),
+        (vec!["check", "--unknown"], "Unknown option"),
+        (vec!["check", "--proof-limit"], "Missing value"),
+        (vec!["check", "--cache-dir"], "Missing value"),
+        (vec!["check", "--search-path"], "Missing value"),
+        (vec!["compile", "--target"], "Missing value"),
+        (vec!["compile", "--output"], "Missing value"),
+        (vec!["run", "--record"], "Missing value"),
+        (vec!["check", "--record", "recording.json"], "requires run"),
+        (vec!["compile", "--optimize"], "Missing value"),
+        (vec!["check", "--proof-limit", "bad"], "Invalid number"),
+        (vec!["check", "--proof-limit", "0"], "positive"),
+        (vec!["compile", "--optimize", "4"], "zero through three"),
+        (vec!["compile", "--optimize", "999"], "Invalid number"),
+        (vec!["compile", "--target", "other"], "Unknown target"),
+        (vec!["check", "--target", "wasm"], "requires compile"),
+        (vec!["run", "--output", "out"], "requires compile"),
+        (vec!["check", "--optimize", "1"], "requires run or compile"),
+        (vec!["check", "--debug"], "requires run or compile"),
+        (vec!["check", "--check"], "requires fmt"),
+        (vec!["check", "--stdout"], "requires fmt"),
+        (vec!["fmt", "--check", "--stdout"], "cannot be combined"),
+        (vec!["run", "one.pr", "two.pr"], "exactly one"),
+    ] {
+        let (code, _, stderr) = invoke(&arguments);
+        assert_eq!(code, 2, "{arguments:?}: {stderr}");
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+        let mut arguments = arguments;
+        arguments.push("--json");
+        let (code, stdout, stderr) = invoke(&arguments);
+        assert_eq!(code, 2);
+        assert!(stderr.is_empty());
+        let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(result["exit_code"], 2);
+        assert!(
+            result["error"].as_str().unwrap().contains(expected),
+            "{arguments:?}: {result}"
+        );
+    }
+}
+
+#[test]
+fn check_pipeline_reports_io_syntax_module_and_type_errors() {
+    let fixture = Fixture::new();
+    let missing = fixture.0.join("missing.pr");
+    let invalid_utf8 = fixture.0.join("invalid-utf8.pr");
+    fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+    let syntax = fixture.write("syntax.pr", "fn {\n");
+    let module = fixture.write("module.pr", "import missing.module as missing\n");
+    let types = fixture.write("types.pr", "let value: Int = \"text\"\n");
+    for (path, expected_code) in [
+        (&missing, 3),
+        (&invalid_utf8, 3),
+        (&syntax, 1),
+        (&module, 1),
+        (&types, 1),
+    ] {
+        let output = cli(&["check", path.to_str().unwrap(), "--json", "--no-cache"]);
+        let result = json(&output);
+        assert_eq!(output.status.code(), Some(expected_code), "{result}");
+        assert!(
+            !result["diagnostics"].as_array().unwrap().is_empty(),
+            "{result}"
+        );
+        assert!(result["proofs"].as_array().unwrap().is_empty());
+    }
+    let errors = pear_cli::check_file(
+        Path::new("unused.pr"),
+        &CheckOptions {
+            proof_limit: 0,
+            ..CheckOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(errors[0].message.contains("positive"));
+}
+
+#[test]
+fn default_and_directory_source_selection_are_deterministic() {
+    let fixture = Fixture::new();
+    let command = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pear"))
+            .args(arguments)
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap()
+    };
+    let empty = command(&["check", "--json"]);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(json(&empty)["error"].as_str().unwrap().contains("No .pr"));
+    let first = fixture.write("z.pr", "log(7)\n");
+    fixture.write("ignored.txt", "not pear");
+    fs::create_dir(fixture.0.join("folder.pr")).unwrap();
+    let one = command(&["check", "--json", "--no-cache"]);
+    assert!(one.status.success(), "{}", json(&one));
+    assert_eq!(json(&one)["files"].as_array().unwrap().len(), 1);
+    let one_run = command(&["run", "--json", "--no-cache"]);
+    assert!(one_run.status.success(), "{}", json(&one_run));
+    assert_eq!(json(&one_run)["stdout"], "7\n");
+    fixture.write("a.pr", "log(8)\n");
+    let many = command(&["check", ".", "z.pr", "--json", "--no-cache"]);
+    assert!(many.status.success(), "{}", json(&many));
+    let files = json(&many)["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 2);
+    assert!(files[0]["file"].as_str().unwrap().ends_with("a.pr"));
+    assert_eq!(command(&["run", "--json"]).status.code(), Some(2));
+    fixture.write("main.pr", "log(9)\n");
+    let main = command(&["run", "--json", "--no-cache"]);
+    assert!(main.status.success(), "{}", json(&main));
+    assert_eq!(json(&main)["stdout"], "9\n");
+    let explicit = command(&[
+        "check",
+        "--no-cache",
+        "--json",
+        "--",
+        first.to_str().unwrap(),
+    ]);
+    assert!(explicit.status.success(), "{}", json(&explicit));
+}
+
+#[test]
+fn formatting_writes_checks_and_reports_parse_errors() {
+    let fixture = Fixture::new();
+    let path = fixture.write(
+        "format.pr",
+        "fn value() -> Int {\nreturn 7\n}\nlog(value())\n",
+    );
+    let path = path.to_str().unwrap();
+    let check = cli(&["fmt", path, "--check", "--json"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert_eq!(json(&check)["files"][0]["changed"], true);
+    let preview = cli(&["fmt", path, "--stdout", "--json"]);
+    assert!(preview.status.success());
+    let formatted = json(&preview)["stdout"].as_str().unwrap().to_owned();
+    assert!(formatted.contains("\n  return 7\n"));
+    let write = cli(&["fmt", path, "--json"]);
+    assert!(write.status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), formatted);
+    let check = cli(&["fmt", path, "--check", "--json"]);
+    assert!(check.status.success());
+    assert_eq!(json(&check)["files"][0]["changed"], false);
+    assert!(cli(&["fmt", path]).status.success());
+    let syntax = fixture.write("syntax.pr", "fn {\n");
+    assert_eq!(
+        cli(&["fmt", syntax.to_str().unwrap(), "--json"])
+            .status
+            .code(),
+        Some(1)
+    );
+    let missing = fixture.0.join("missing.pr");
+    assert_eq!(
+        cli(&["fmt", missing.to_str().unwrap(), "--json"])
+            .status
+            .code(),
+        Some(3)
+    );
+}
+
+#[test]
+fn proof_messages_include_status_trace_and_vacuity() {
+    for (source, expected) in [
+        ("examples/model_guarded.pr", "proved"),
+        ("examples/model_unreachable.pr", "0 Completed (unreachable)"),
+        ("examples/error_model_unguarded.pr", " → "),
+        ("examples/error_model_unbounded.pr", "incomplete"),
+    ] {
+        let output = cli(&["check", source, "--no-cache"]);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{source}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn module_search_paths_lint_and_cache_failures_are_exposed() {
+    let fixture = Fixture::new();
+    let modules = fixture.0.join("modules");
+    fs::create_dir(&modules).unwrap();
+    fs::write(
+        modules.join("numbers.pr"),
+        "module numbers\nexport fn number() -> Int { 7 }\n",
+    )
+    .unwrap();
+    let path = fixture.write(
+        "main.pr",
+        "import numbers as numbers\nlog(numbers.number())\n",
+    );
+    let check = cli(&[
+        "check",
+        path.to_str().unwrap(),
+        "-I",
+        modules.to_str().unwrap(),
+        "--json",
+        "--no-cache",
+    ]);
+    assert!(check.status.success(), "{}", json(&check));
+    let lint = cli(&[
+        "lint",
+        "examples/modules/lint_unused.pr",
+        "--json",
+        "--no-cache",
+    ]);
+    assert!(lint.status.success(), "{}", json(&lint));
+    assert!(
+        json(&lint)["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["severity"] == "warning")
+    );
+    let not_directory = fixture.write("cache-file", "");
+    let check = cli(&[
+        "check",
+        "examples/model_guarded.pr",
+        "--json",
+        "--cache-dir",
+        not_directory.to_str().unwrap(),
+    ]);
+    assert_eq!(check.status.code(), Some(3), "{}", json(&check));
+}
+
+#[test]
+fn backend_output_paths_options_arguments_and_failures() {
+    let fixture = Fixture::new();
+    let source = fixture.write("main.pr", "log(7)\n");
+    let binary = fixture.0.join("native");
+    let compiled = cli(&[
+        "compile",
+        source.to_str().unwrap(),
+        "-o",
+        binary.to_str().unwrap(),
+        "-O",
+        "1",
+        "--debug",
+        "--json",
+        "--no-cache",
+    ]);
+    assert!(compiled.status.success(), "{}", json(&compiled));
+    let output = Command::new(&binary).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"7\n");
+    let run = cli(&[
+        "run",
+        source.to_str().unwrap(),
+        "-O",
+        "0",
+        "--debug",
+        "--json",
+        "--no-cache",
+    ]);
+    assert!(run.status.success(), "{}", json(&run));
+    assert_eq!(json(&run)["stdout"], "7\n");
+    let arguments = cli(&[
+        "run",
+        source.to_str().unwrap(),
+        "--json",
+        "--no-cache",
+        "--",
+        "--json",
+    ]);
+    assert_eq!(arguments.status.code(), Some(3), "{}", json(&arguments));
+    assert!(
+        json(&arguments)["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("arguments")
+    );
+    let output = cli(&[
+        "compile",
+        source.to_str().unwrap(),
+        "--output",
+        fixture.0.to_str().unwrap(),
+        "--json",
+        "--no-cache",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", json(&output));
+    let same_source = cli(&[
+        "compile",
+        source.to_str().unwrap(),
+        "--output",
+        source.to_str().unwrap(),
+        "--json",
+        "--no-cache",
+    ]);
+    assert_eq!(same_source.status.code(), Some(3), "{}", json(&same_source));
+    assert_eq!(fs::read_to_string(&source).unwrap(), "log(7)\n");
+    let failed_tool = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .args(["run", source.to_str().unwrap(), "--json", "--no-cache"])
+        .env("PEAR_CLANG", fixture.0.join("absent-clang"))
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert_eq!(failed_tool.status.code(), Some(3), "{}", json(&failed_tool));
+}
+
+#[test]
+fn check_does_not_discover_or_invoke_backend_tools() {
+    let result = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .args(["check", "examples/hello.pr", "--json", "--no-cache"])
+        .env("PEAR_CLANG", "unavailable-tool")
+        .env("PEAR_LLVM_LIBRARY", "unavailable-library")
+        .current_dir(root())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", json(&result));
+    assert!(json(&result)["artifact"].is_null());
+    assert!(json(&result)["execution"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_return_usage_error() {
+    use std::os::unix::ffi::OsStringExt;
+    let result = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .arg(std::ffi::OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("UTF-8"));
+    let fixture = Fixture::new();
+    let invalid_name = std::ffi::OsString::from_vec(vec![0xff, b'.', b'p', b'r']);
+    fs::write(fixture.0.join(invalid_name), "log(7)\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .args(["check", "--json", "--no-cache"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(json(&result)["error"].as_str().unwrap().contains("UTF-8"));
+}
+
+struct BrokenOutput;
+impl Write for BrokenOutput {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed output"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn closed_output_streams_return_tool_failure() {
+    for arguments in [
+        vec!["--help"],
+        vec!["--version"],
+        vec!["unknown"],
+        vec!["unknown", "--json"],
+        vec!["check", "examples/hello.pr", "--json", "--no-cache"],
+        vec!["check", "examples/error_score_literal.pr", "--no-cache"],
+    ] {
+        let arguments = arguments
+            .iter()
+            .map(|arg| (*arg).into())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pear_cli::run_with_io(&arguments, &mut BrokenOutput, &mut BrokenOutput),
+            3
+        );
+    }
+}
+
+fn benchmark_executable() -> std::path::PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_pear"))
+        .parent()
+        .unwrap()
+        .join("examples/pear-bench")
+}
+
+fn benchmark(arguments: &[&str], directory: &Path, pear: &Path) -> std::process::Output {
+    Command::new(benchmark_executable())
+        .args(arguments)
+        .env("PEAR_BIN", pear)
+        .current_dir(directory)
+        .output()
+        .expect("Build the pear-bench example before the CLI tests.")
+}
+
+#[test]
+fn benchmark_tool_measures_real_execution_and_preserves_failed_observations() {
+    let fixture = Fixture::new();
+    let evidence = fixture.0.join("measurements");
+    let pear = Path::new(env!("CARGO_BIN_EXE_pear"));
+    for sample_count in ["3", "4"] {
+        let result = benchmark(
+            &[
+                "--samples",
+                sample_count,
+                "--output",
+                evidence.to_str().unwrap(),
+            ],
+            &root(),
+            pear,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let measurements: serde_json::Value =
+            serde_json::from_slice(&fs::read(evidence.join("measurements.json")).unwrap()).unwrap();
+        let samples = measurements["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), sample_count.parse::<usize>().unwrap());
+        let mut execution = vec![];
+        for sample in samples {
+            assert_eq!(sample["stdout"], "550000\n");
+            let seconds = sample["generated_execution_seconds"].as_f64().unwrap();
+            assert!(seconds > 0.0);
+            execution.push(seconds * 1000.0);
+            assert!(sample["orc_startup_seconds"].as_f64().unwrap() > 0.0);
+            assert_eq!(sample["one_line_edit"]["proofs"][0]["status"], "violation");
+        }
+        execution.sort_by(f64::total_cmp);
+        let expected_median = if samples.len() == 3 {
+            execution[1]
+        } else {
+            (execution[1] + execution[2]) / 2.0
+        };
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(evidence.join("benchmark-result.json")).unwrap())
+                .unwrap();
+        assert_eq!(result["observations"][0]["status"], "passed");
+        let measurements = result["measurements"].as_array().unwrap();
+        assert_eq!(measurements.len(), 6);
+        let median = measurements
+            .iter()
+            .find(|value| value["name"] == "generated-execution")
+            .unwrap();
+        let actual_median = median["value"].as_f64().unwrap();
+        // JSON round trips and unit conversion can change the last few bits.
+        let rounding_tolerance = 8.0 * f64::EPSILON * expected_median.abs().max(1.0);
+        assert!(
+            (actual_median - expected_median).abs() <= rounding_tolerance,
+            "median {actual_median} differs from {expected_median}"
+        );
+    }
+
+    for samples in ["0", "not-a-number"] {
+        let result = benchmark(
+            &["--samples", samples, "--output", evidence.to_str().unwrap()],
+            &root(),
+            pear,
+        );
+        assert_eq!(result.status.code(), Some(1));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(evidence.join("benchmark-result.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["observations"][0]["status"], "failed");
+    }
+    for arguments in [
+        vec!["--output", evidence.to_str().unwrap(), "--samples"],
+        vec!["--output", evidence.to_str().unwrap(), "--unknown", "3"],
+    ] {
+        let result = benchmark(&arguments, &root(), pear);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("benchmark"));
+    }
+    let result = benchmark(
+        &["--samples", "3", "--output", evidence.to_str().unwrap()],
+        &root(),
+        &fixture.0.join("missing-pear"),
+    );
+    assert_eq!(result.status.code(), Some(1));
+    let failure: serde_json::Value =
+        serde_json::from_slice(&fs::read(evidence.join("benchmark-failure.json")).unwrap())
+            .unwrap();
+    assert!(!failure["error"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn benchmark_tool_rejects_wrong_workloads_and_incremental_results() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("benchmarks")).unwrap();
+    fs::create_dir(fixture.0.join("examples")).unwrap();
+    let workload = fixture.0.join("benchmarks/workload.pr");
+    let model = fixture.0.join("examples/model_guarded.pr");
+    let evidence = fixture.0.join("evidence");
+    let original = fs::read_to_string(root().join("examples/model_guarded.pr")).unwrap();
+    fs::write(&model, &original).unwrap();
+    let pear = Path::new(env!("CARGO_BIN_EXE_pear"));
+    let arguments = ["--samples", "3", "--output", evidence.to_str().unwrap()];
+
+    fs::write(&workload, "let value: Int = \"wrong\"\n").unwrap();
+    let result = benchmark(&arguments, &fixture.0, pear);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("did not check"));
+
+    fs::write(&workload, "fn {\n").unwrap();
+    let result = benchmark(&arguments, &fixture.0, pear);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("P0"));
+
+    fs::write(&workload, "log(1)\n").unwrap();
+    let result = benchmark(&arguments, &fixture.0, pear);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("workload failed"));
+    let actual: serde_json::Value =
+        serde_json::from_slice(&fs::read(evidence.join("measurements.json")).unwrap()).unwrap();
+    assert_eq!(actual["samples"][0]["stdout"], "1\n");
+
+    fs::write(
+        &workload,
+        fs::read_to_string(root().join("benchmarks/workload.pr")).unwrap(),
+    )
+    .unwrap();
+    let result = benchmark(&arguments, &fixture.0, Path::new("/bin/false"));
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("startup workload failed"));
+    fs::write(&model, "fn {\n").unwrap();
+    let result = benchmark(&arguments, &fixture.0, pear);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("P0"));
+    fs::write(&model, original.replacen("s >= 80", "s >= 81", 1)).unwrap();
+    let result = benchmark(&arguments, &fixture.0, pear);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Incremental correctness failed"));
+
+    fs::remove_file(&workload).unwrap();
+    let result = benchmark(&arguments, &fixture.0, pear);
+    assert_eq!(result.status.code(), Some(1));
+
+    for output_from_environment in [true, false] {
+        let mut command = Command::new(benchmark_executable());
+        command
+            .args(["--samples", "3"])
+            .env_remove("PEAR_BIN")
+            .current_dir(&fixture.0);
+        let expected_directory = if output_from_environment {
+            command.env("GROUNDWORK_EVIDENCE_DIR", &evidence);
+            evidence.clone()
+        } else {
+            command.env_remove("GROUNDWORK_EVIDENCE_DIR");
+            fixture.0.join(".groundwork/tmp/benchmarks")
+        };
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(expected_directory.join("benchmark-failure.json").is_file());
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "pear-backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pear-core.workspace = true
+llvm-sys.workspace = true
+sha2.workspace = true
+pear-verifier = { path = "../pear-verifier" }
+pear-runtime = { path = "../pear-runtime" }
+
+[dev-dependencies]
+pear-parser = { path = "../pear-parser" }
+pear-checker = { path = "../pear-checker" }
+serde_json.workspace = true

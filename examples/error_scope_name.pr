@@ -1,0 +1,5 @@
+scope {
+  let inner: Int = 1
+  log(inner)
+}
+log(inner)

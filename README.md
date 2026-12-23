@@ -1,5 +1,27 @@
 # Pear language proposals / draft
 
+## Build and documentation
+
+Pear uses a Rust compiler and LLVM backends.
+Install the toolchain described in [Getting started](docs/getting-started.md).
+Then build and run the command:
+
+```sh
+cargo build -p pear-cli --bin pear
+target/debug/pear run examples/fibonacci.pr
+```
+
+- [Language reference](docs/language.md)
+- [Command-line tools](docs/tools.md)
+- [LLVM backends](docs/backends.md)
+- [Standard library](docs/standard-library.md)
+- [Finite verification](docs/verification.md)
+- [Proposal coverage and limits](docs/proposal-coverage.md)
+- [Benchmark method](benchmarks/README.md)
+
+The original proposal follows unchanged.
+The coverage reference separates observed local tests from final acceptance.
+
 ## Language
 
 ### 01 · A script in one file

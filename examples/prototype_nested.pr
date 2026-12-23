@@ -1,0 +1,13 @@
+class Label {
+  construct(grams: Nat) { }
+}
+
+class Box {
+  construct(label: Label) { }
+}
+
+prototype small = Box(Label(250))
+var large = small with { }
+large.label.grams = 750
+log(large.label.grams)
+log(small.label.grams)

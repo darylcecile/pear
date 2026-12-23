@@ -1,0 +1,3 @@
+# Ubuntu's libp11-kit constructor retains a 29-byte locale before main.
+# Do not suppress allocations in Pear or its test driver.
+leak:libp11-kit.so.0

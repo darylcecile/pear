@@ -1,0 +1,12 @@
+import std.files.{Files, FileError}
+
+fn readConfig(path: String) -> String {
+  return try Files.read(path)
+}
+
+provide Files = Replay("examples/expected.json") {
+  match readConfig("missing.conf") {
+    Ok(config) => log(config)
+    Err(reason) => log(reason.message)
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "checks": {
+    "formal-models": {
+      "command": "bash .groundwork/scripts/check-tla.sh",
+      "expect": "Finite quiz, ownership, and task models pass safety checks; the missing guard yields its named counterexample; reachability and fair task termination are checked separately.",
+      "kind": "constraint",
+      "paths": [
+        "verification/tla/**",
+        ".groundwork/scripts/check-tla.sh",
+        ".groundwork/guides/formal-models.md",
+        ".groundwork/verify.d/formal-models.json"
+      ],
+      "covers": ["finite-proposal-models"],
+      "artifacts": [
+        "summary.txt",
+        "commands.txt",
+        "tooling.txt",
+        "quiz.log",
+        "quiz.dump",
+        "quiz-blocked.log",
+        "quiz-blocked.dump",
+        "quiz-missing-guard.log",
+        "quiz-missing-guard.dump",
+        "ownership.log",
+        "ownership.dump",
+        "tasks.log",
+        "tasks.dump",
+        "tasks-live.log",
+        "tasks-live.dump"
+      ]
+    }
+  },
+  "behaviours": {
+    "finite-proposal-models": {
+      "description": "Independently check finite abstractions of quiz completion, ownership permissions, and structured task lifetime.",
+      "paths": ["verification/tla/**", ".groundwork/scripts/check-tla.sh"],
+      "entry": "bash .groundwork/scripts/check-tla.sh",
+      "guide": ".groundwork/guides/formal-models.md#journey"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "checks": {
+    "backend-tests": {
+      "command": "bash .groundwork/scripts/check-backends.sh",
+      "expect": "Real LLVM ORC, native and wasm-ld/WASI execution prints Fibonacci 55. The same semantic and proof gates reject invalid programs. The ORC resolver does not compile unused functions.",
+      "paths": ["crates/pear-backend/**", "runtime/**", "docs/backends.md"],
+      "covers": ["llvm-backends"],
+      "artifacts": ["execution.txt", "fibonacci.c", "fibonacci.ll", "fibonacci.wasm"],
+      "kind": "constraint"
+    }
+  },
+  "behaviours": {
+    "llvm-backends": {
+      "description": "Compile checked Pear syntax to actual native code, function-granular LLVM ORC code, and wasm32 WASI commands.",
+      "paths": ["crates/pear-backend/**"],
+      "entry": "cargo test -p pear-backend",
+      "guide": ".groundwork/guides/backends.md"
+    }
+  }
+}

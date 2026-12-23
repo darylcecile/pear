@@ -1,0 +1,20 @@
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
+let raw: Int = 42
+match Score.check(raw) {
+  Ok(score) => log(passed(score))
+  Err(reason) => log(false)
+}
+match Score.check(0) {
+  Ok(score) => log(score)
+  Err(reason) => log("invalid")
+}
+match Score.check(100) {
+  Ok(score) => log(score)
+  Err(reason) => log("invalid")
+}
+match Score.check(104) {
+  Ok(score) => log(score)
+  Err(reason) => log("invalid")
+}

@@ -1,0 +1,15 @@
+class Image {
+  construct(width: Nat) { }
+}
+
+fn crop(mut pic: Image) {
+  pic.width = 10
+}
+
+var photo = Image(20)
+scope {
+  let a = spawn crop(mut photo)
+  let b = spawn crop(mut photo)
+  await a
+  await b
+}

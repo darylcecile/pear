@@ -1,0 +1,9 @@
+fn fib(n: Nat) -> Nat {
+  var (a, b) = (0, 1)
+  repeat n {
+    (a, b) = (b, a + b)
+  }
+  return a
+}
+
+log(fib(10))

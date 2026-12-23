@@ -1,0 +1,50 @@
+{
+  "checks": {
+    "workspace-coverage": {
+      "command": "bash .groundwork/scripts/check-coverage.sh",
+      "expect": "All Rust workspace tests pass, every product crate is measured, and each crate and the workspace have at least 95% line and region coverage.",
+      "required": true,
+      "kind": "constraint",
+      "paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**",
+        "benchmarks/**",
+        ".cargo/**",
+        ".groundwork/scripts/check-coverage.sh",
+        ".groundwork/scripts/coverage-report.*",
+        ".groundwork/guides/coverage.md",
+        ".groundwork/verify.d/coverage.json"
+      ],
+      "covers": ["rust-workspace-coverage"],
+      "artifacts": [
+        "summary.txt",
+        "coverage-summary.json",
+        "coverage.json",
+        "report.txt",
+        "annotated.txt",
+        "coverage.profdata",
+        "metadata.json",
+        "source-inventory.json",
+        "file-mappings.json",
+        "objects.json",
+        "profiles.txt",
+        "tooling.txt",
+        "instrumentation.txt",
+        "commands.json",
+        "commands.stderr.log",
+        "cargo-build.jsonl",
+        "cargo-test.jsonl",
+        "cargo-doctest.log"
+      ]
+    }
+  },
+  "behaviours": {
+    "rust-workspace-coverage": {
+      "description": "Measure all product Rust crates and enforce at least 95% line and region coverage without hiding untested product files.",
+      "paths": ["crates/**", "benchmarks/**", "Cargo.toml", "Cargo.lock", ".groundwork/scripts/coverage-report.*"],
+      "entry": "bash .groundwork/scripts/check-coverage.sh",
+      "guide": ".groundwork/guides/coverage.md#journey"
+    }
+  }
+}

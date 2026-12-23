@@ -1,0 +1,48 @@
+# Backend verification
+
+Read `docs/backends.md` for tool configuration and ABI behavior. The bounded
+decision is `.groundwork/decisions/llvm-backends.md`.
+
+## Check
+
+Run `cargo test -p pear-backend`. Tests exercise the actual public APIs with
+parser/checker/verifier output. They compare JIT and native behavior and execute
+the Fibonacci wasm32 command with a real WASI host. The ORC test checks the
+materialized function set; a declared unused function must not enter LLVM.
+
+Set `PEAR_BACKEND_EVIDENCE` to retain Fibonacci generated C, LLVM IR, WebAssembly
+and measured output. The Groundwork driver sets it for the run's evidence.
+Tool failure tests run in child processes so their environment overrides cannot
+race another test.
+
+## Tools
+
+Use LLVM20/Clang20 and native curl/OpenSSL development libraries. Set
+`PEAR_WASI_SYSROOT`, `PEAR_WASI_BUILTINS` when needed, and `PEAR_WASM_HOST`.
+The provisioned SDK is WASI SDK 27.0; the provisioned host is Wasmtime 52.0.1.
+These release archives were obtained from their authoritative GitHub releases:
+
+| Archive | SHA-256 |
+| --- | --- |
+| wasi-sysroot-27.0.tar.gz | 7110ac48f5d0b1f6ab67d57aecf52450540dddd790cafdc45f0fdfb429bdab84 |
+| libclang_rt-27.0.tar.gz | 9e0f382110a3cf9196f02432c8f2e54d151515de36f9311c8c16073f6e6b16d3 |
+| wasmtime-v52.0.1-x86_64-linux.tar.xz | d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b |
+
+The ignored `.groundwork/backend-tools` directory contains this session's
+tools. It is not a portable product dependency. The product has no session
+absolute paths.
+
+## Coverage and limits
+
+The workspace `workspace-coverage` check includes all backend implementation
+files. It enforces at least 95 percent lines and regions. Do not turn an
+unmeasured result into a coverage claim. The Rust LLVM coverage tools need to
+match rustc's LLVM version, not the execution backend LLVM version.
+For a backend-only diagnosis, run
+`bash .groundwork/scripts/check-backend-coverage.sh` with `LLVM_COV` and
+`LLVM_PROFDATA`. This keeps `coverage.json`, `annotated.txt` and `tests.jsonl`
+under `.groundwork/backend-tools/coverage`. It does not replace the final
+workspace coverage check.
+
+Inspect saved output and generated artifacts. Record failures or missing
+observations in task 008 until all requirements have evidence.
