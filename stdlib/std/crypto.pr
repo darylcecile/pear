@@ -1,0 +1,23 @@
+module std.crypto
+import pear.runtime.crypto as runtime
+
+export class CryptoError {
+  construct(message: String) {}
+}
+
+// Cryptographic operations delegate to the established native library.
+export fn sha256(data: Bytes) -> Bytes fails CryptoError {
+  try runtime.sha256(data)
+}
+
+export fn hmac_sha256(key: Bytes, data: Bytes) -> Bytes fails CryptoError {
+  try runtime.hmac_sha256(key, data)
+}
+
+export fn random_bytes(count: Nat) -> Bytes fails CryptoError {
+  try runtime.random_bytes(count)
+}
+
+export fn constant_time_equal(left: Bytes, right: Bytes) -> Bool {
+  runtime.constant_time_equal(left, right)
+}

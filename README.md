@@ -12,6 +12,7 @@ target/debug/pear run examples/fibonacci.pr
 ```
 
 - [Language reference](docs/language.md)
+- [Install a main snapshot](docs/releases.md)
 - [Command-line tools](docs/tools.md)
 - [LLVM backends](docs/backends.md)
 - [Standard library](docs/standard-library.md)

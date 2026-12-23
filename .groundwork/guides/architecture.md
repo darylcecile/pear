@@ -92,7 +92,7 @@ pub fn load_modules(entry: &ModuleUnit, search_paths: &[PathBuf])
 pub fn check(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>)
     -> CheckedProgram;
 
-// pear_runtime: Rust signature metadata and C runtime location, not an interpreter
+// pear_runtime: embedded Pear library sources, internal signatures and C runtime location
 pub fn signatures() -> BTreeMap<String, FunctionType>;
 pub fn effects() -> BTreeMap<String, BTreeMap<String, FunctionType>>;
 pub fn source_dir() -> PathBuf;
@@ -183,13 +183,14 @@ Calls to failing functions have `Type::Result`; `.uses` contains canonical
 effect names. A successful return in a failing function wraps `Ok` once;
 an explicit `Ok` or `Err` return is not double-wrapped. An ordinary class can
 be an error payload; no separate error declaration syntax is required.
-`FunctionType.call_contracts` carries canonical builtin callable identities
-whose bounds, shape restrictions, or task-lifecycle obligations apply to the
-value. These obligations survive aliases, class function fields, callable
+`FunctionType.call_contracts` carries typed primitive obligations and inferred
+generic bounds or shape restrictions on ordinary Pear wrappers.
+These obligations survive aliases, class function fields, callable
 joins, and generic substitution. Joins preserve the union of obligations;
-function coercion must not silently erase them. This set describes possible
-origins of the callable value, not ordinary functions called inside its body.
-Only constrained builtins need tags. Legacy serialized signatures load an
+function coercion must not silently erase them.
+Task-lifecycle identities propagate only through validated whole-body parameter
+forwarding. A call somewhere inside a function does not make that function a
+task entry or join operation. Legacy serialized signatures load an
 empty set for compatibility, but old body/type caches must be invalidated or
 rechecked before reuse; that default is not evidence of an unconstrained value.
 Resolved `Type::Named` nominal and error identifiers are module-qualified:
@@ -417,9 +418,13 @@ threads, sockets, or crypto must report capability errors, not fake success.
 
 ## Standard libraries and Replay
 
-`pear_runtime::signatures()` is the authoritative typed builtin table.
-The checker consumes it; codegen uses the canonical symbol and `pear_builtin`.
-Explicit effects come from `pear_runtime::effects()`, never a module name.
+Public APIs and the Files effect come from parsed `stdlib/` Pear declarations.
+The loader embeds those files so installed tools do not depend on checkout paths.
+`pear_runtime::signatures()` describes typed reserved primitives and core builtins.
+Only trusted bundled sources can import `pear.runtime.*`.
+Codegen maps a primitive through `primitive_target` to its native operation.
+Public wrappers retain their compiled definitions for direct and first-class calls.
+Explicit effects come from source effect declarations, never a module name.
 
 Modules: `std.files`, `std.maths`, `std.net`, `std.data`, `std.temporal`,
 `std.concurrency`, `std.crypto`. `std.files.Files` is exported; read/write
@@ -442,7 +447,7 @@ Minimum API names:
 | Concurrency | thread, join, lock, acquire, release |
 | Crypto | sha256, hmac_sha256, random_bytes, constant_time_equal |
 
-The runtime worker chooses and documents typed signatures for these names.
+Public Pear source owns the signatures for these names.
 Use local network fixtures and reviewed crypto, not invented algorithms.
 All resource values need deterministic destructors.
 

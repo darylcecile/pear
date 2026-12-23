@@ -35,7 +35,13 @@
         "commands.stderr.log",
         "cargo-build.jsonl",
         "cargo-test.jsonl",
-        "cargo-doctest.log"
+        "cargo-doctest.log",
+        "stdlib-native.json",
+        "stdlib-wasi.json",
+        "stdlib-body-cache.json",
+        "beginner-prototypes.json",
+        "datetime-values.json",
+        "packaged-stdlib.json"
       ]
     }
   },

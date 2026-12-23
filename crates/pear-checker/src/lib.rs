@@ -57,6 +57,8 @@ struct FunctionContext {
     dependencies: BTreeSet<String>,
     captures: BTreeMap<String, Ownership>,
     inferred_return: Option<Type>,
+    inferred_contracts: BTreeSet<String>,
+    forwarding_lifecycle: bool,
 }
 
 #[derive(Default)]
@@ -94,6 +96,8 @@ struct Checker {
     closure_captures: BTreeMap<String, Vec<ownership::Place>>,
     literal_inference_errors: BTreeMap<NodeId, Vec<Diagnostic>>,
     contextual_literals: BTreeSet<NodeId>,
+    trusted_modules: BTreeSet<String>,
+    prelude_exports: BTreeMap<String, String>,
 }
 
 pub fn check(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>) -> CheckedProgram {
@@ -129,15 +133,24 @@ pub fn check_reusing(
 impl Checker {
     fn new(
         entry: ModuleUnit,
-        modules: BTreeMap<String, ModuleUnit>,
+        mut modules: BTreeMap<String, ModuleUnit>,
         reuse: Option<(&CheckedProgram, &BTreeSet<String>)>,
     ) -> Self {
+        resolver::complete_standard_modules(&entry, &mut modules);
+        let trusted_modules = modules
+            .iter()
+            .filter(|(_, unit)| resolver::trusted_standard(unit))
+            .map(|(name, _)| name.clone())
+            .chain(resolver::trusted_standard(&entry).then(|| module_name(&entry)))
+            .collect();
         let mut result = CheckedProgram::new(entry);
         result.modules = modules;
         let mut reused = BTreeSet::new();
         let mut previous_functions = BTreeMap::new();
         let builtin_bounds = pear_runtime::builtin_bounds();
-        let policy = BTreeSet::from([format!("checked-call-contracts-v4:{builtin_bounds:?}")]);
+        let policy = BTreeSet::from([format!(
+            "source-stdlib-call-contracts-v2:{builtin_bounds:?}"
+        )]);
         if let Some((previous, keys)) = reuse.filter(|(previous, _)| {
             previous.is_ok() && previous.dependencies.get("checker:contracts") == Some(&policy)
         }) {
@@ -176,7 +189,7 @@ impl Checker {
             result,
             definitions: BTreeMap::new(),
             namespaces: BTreeMap::new(),
-            effects: pear_runtime::effects(),
+            effects: BTreeMap::new(),
             fields: BTreeMap::new(),
             globals: BTreeMap::new(),
             module: String::new(),
@@ -201,6 +214,8 @@ impl Checker {
             closure_captures: BTreeMap::new(),
             literal_inference_errors: BTreeMap::new(),
             contextual_literals: BTreeSet::new(),
+            trusted_modules,
+            prelude_exports: BTreeMap::new(),
         }
     }
 
@@ -215,11 +230,38 @@ impl Checker {
             );
         }
         units.insert(entry_name, self.result.entry.clone());
+        for (name, unit) in &units {
+            if (name == "std"
+                || name.starts_with("std.")
+                || name == "pear.runtime"
+                || name.starts_with("pear.runtime."))
+                && !self.trusted_modules.contains(name)
+            {
+                self.error(
+                    "P111",
+                    "This module namespace belongs to the bundled standard library.",
+                    &unit.program.span,
+                );
+            }
+        }
         self.collect_declarations(&units);
+        self.prelude_exports = self
+            .definitions
+            .iter()
+            .filter_map(|(name, definition)| {
+                name.strip_prefix("std.prelude.")
+                    .filter(|short| definition.exported && !short.contains('.'))
+                    .map(|short| (short.into(), name.clone()))
+            })
+            .collect();
+        let primitives = pear_runtime::signatures();
+        self.result
+            .functions
+            .retain(|name, _| self.definitions.contains_key(name) || primitives.contains_key(name));
         self.resolve_imports(&units);
         self.resolve_declarations();
-        // Private effects and errors form a monotone finite fixed point. Each
-        // pass can add only a declared effect or a known error type.
+        // Effects, errors, and inferred call requirements form a finite
+        // monotone fixed point over declared types and generic parameters.
         self.emit = false;
         let bound = self.definitions.len().saturating_mul(2) + 2;
         for _ in 0..bound {
@@ -351,6 +393,14 @@ impl Checker {
         if self.definitions.contains_key(&local) || self.result.functions.contains_key(&local) {
             return Some(local);
         }
+        if let Some(resolved) = self.prelude_exports.get(name) {
+            return Some(resolved.clone());
+        }
+        if let Some((head, tail)) = name.split_once('.')
+            && let Some(base) = self.prelude_exports.get(head)
+        {
+            return Some(format!("{base}.{tail}"));
+        }
         if self.result.functions.contains_key(name)
             || self.definitions.contains_key(name)
             || self.effects.contains_key(name)
@@ -361,6 +411,14 @@ impl Checker {
     }
 
     fn visible(&mut self, name: &str, span: &Span) -> bool {
+        if name.starts_with("pear.runtime.") && !self.trusted_modules.contains(&self.module) {
+            self.error(
+                "P111",
+                "Runtime primitives are private to the bundled standard library.",
+                span,
+            );
+            return false;
+        }
         if let Some(definition) = self.definitions.get(name)
             && definition.module != self.module
             && !definition.exported

@@ -54,6 +54,19 @@ The compiler reports a tool failure if a required component is not available.
 Do not treat a successful source check as evidence of a working target.
 
 Read [Language](language.md) for syntax.
+Read the [standard-library source](standard-library.md#read-the-source) for
+module, function, effect, and String prototype examples.
+The compiler bundles these Pear modules. Imports work outside the source checkout.
+Try [beginner_values.pr](../examples/beginner_values.pr) for text cleanup,
+checked number conversion, and non-mutating Int, Nat, and Bool methods:
+
+```sh
+target/debug/pear run examples/beginner_values.pr
+```
+
+For UTC dates and non-mutating date arithmetic, read [DateTime](datetime.md)
+and run `target/debug/pear run examples/datetime_values.pr`.
+
 Read [Tools](tools.md) for diagnostics, proof results and cache options.
 Run the acceptance tests to check the current build:
 

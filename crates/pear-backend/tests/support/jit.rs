@@ -133,14 +133,14 @@ fn lazy_resolver_contains_failures_at_the_c_boundary() {
         assert!(errors[1].contains("failed"));
         assert!(errors[2].contains("UTF-8"));
     }
-    assert!(unsafe { resolve(context, c"std.maths.abs".as_ptr(), user) }.is_none());
+    assert!(unsafe { resolve(context, c"pear.runtime.maths.abs".as_ptr(), user) }.is_none());
     assert_eq!(
         errors.lock().unwrap().len(),
         3,
-        "known builtin fallback must not poison context"
+        "known runtime primitive fallback must not poison context"
     );
-    assert!(unsafe { resolve(context, c"std.not_a_builtin".as_ptr(), user) }.is_none());
-    assert!(errors.lock().unwrap()[3].contains("unknown compiled function"));
+    assert!(unsafe { resolve(context, c"std.maths.abs".as_ptr(), user) }.is_none());
+    assert!(errors.lock().unwrap()[3].contains("unknown compiled function std.maths.abs"));
     assert!(state.compiler.lock().unwrap().compiled.is_empty());
     std::thread::scope(|scope| {
         assert!(

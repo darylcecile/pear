@@ -69,6 +69,15 @@ fn execute(command: &mut Command) -> Result<std::process::Output> {
 }
 
 fn runtime_dir() -> PathBuf {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(bin) = executable.parent()
+    {
+        let installed = bin.join("../share/pear/runtime");
+        if installed.join("pear_runtime.c").is_file() && installed.join("pear_runtime.h").is_file()
+        {
+            return installed;
+        }
+    }
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime")
 }
 

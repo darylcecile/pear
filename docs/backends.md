@@ -21,10 +21,17 @@ engine retains code until all task groups join and the runtime context closes.
 Output streams belong to that context. The JIT does not redirect the host
 process's stdout or stderr.
 
-Callable builtin values use the exact runtime signature table. The ORC resolver
-does not report an error before their native builtin fallback. User definitions
-take precedence. Effect callable values use compiled dispatch functions, so
-aliases keep their provider and typed-result checks.
+Public standard functions and String methods compile from the bundled Pear
+sources. Direct calls and first-class values use their compiled definitions.
+The compiler does not replace a public wrapper with a runtime builtin.
+Declaration-only modules need no executable initializer.
+
+Typed `pear.runtime.*` primitives map to exact native runtime operations.
+A primitive used as a value gets a compiled dispatch function.
+This keeps its identity separate from a public wrapper with the same purpose.
+Core builtin values use the exact runtime signature table.
+Effect callable values use compiled dispatch functions, so aliases keep their
+provider and typed-result checks.
 
 Startup time includes tool discovery, lowering, runtime compilation and entry
 compilation. Execution time starts at the generated entry call. It includes
@@ -99,6 +106,9 @@ runtime source and ABI bytes. Changing a body or an ABI invalidates the affected
 artifact. Compiler-byte changes invalidate even when its path and version stay
 the same.
 Lambda names use stable source spans, not process-local NodeIds.
+Bundled module bodies participate in the same dependency graph.
+String prototype queries use canonical names such as `String.replace`.
+A body edit invalidates dependent caller artifacts without changing signatures.
 
 ## Record live effects
 

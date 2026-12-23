@@ -16,6 +16,127 @@ pub enum BuiltinBound {
     Ordered,
 }
 
+/// Public modules are compiled from these sources, including in an installed CLI.
+pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("std.prelude", include_str!("../../../stdlib/prelude.pr")),
+        ("std.files", include_str!("../../../stdlib/std/files.pr")),
+        ("std.maths", include_str!("../../../stdlib/std/maths.pr")),
+        ("std.net", include_str!("../../../stdlib/std/net.pr")),
+        ("std.data", include_str!("../../../stdlib/std/data.pr")),
+        (
+            "std.temporal",
+            include_str!("../../../stdlib/std/temporal.pr"),
+        ),
+        (
+            "std.concurrency",
+            include_str!("../../../stdlib/std/concurrency.pr"),
+        ),
+        ("std.crypto", include_str!("../../../stdlib/std/crypto.pr")),
+    ]
+}
+
+/// Only this reserved namespace reaches native dispatch. Public names are source.
+pub fn primitive_target(name: &str) -> Option<&'static str> {
+    let name = name.strip_prefix("pear.runtime.")?;
+    macro_rules! targets {
+        ($($target:literal),* $(,)?) => {
+            match name {
+                $($target => Some(concat!("std.", $target)),)*
+                "string.replace_first" => Some("string_replace_first"),
+                "string.bytes" => Some("String.bytes"),
+                "string.starts_with" => Some("pear.runtime.string.starts_with"),
+                "string.ends_with" => Some("pear.runtime.string.ends_with"),
+                "string.trim" => Some("pear.runtime.string.trim"),
+                "string.split" => Some("pear.runtime.string.split"),
+                "string.repeated" => Some("pear.runtime.string.repeated"),
+                "string.ascii_lowercase" => Some("pear.runtime.string.ascii_lowercase"),
+                "string.ascii_uppercase" => Some("pear.runtime.string.ascii_uppercase"),
+                "convert.int_to_string" => Some("pear.runtime.convert.int_to_string"),
+                "convert.nat_to_string" => Some("pear.runtime.convert.nat_to_string"),
+                "convert.int_to_nat" => Some("pear.runtime.convert.int_to_nat"),
+                "convert.nat_to_int" => Some("pear.runtime.convert.nat_to_int"),
+                "convert.parse_int" => Some("pear.runtime.convert.parse_int"),
+                "convert.parse_nat" => Some("pear.runtime.convert.parse_nat"),
+                _ => None,
+            }
+        };
+    }
+    targets!(
+        "maths.abs",
+        "maths.min",
+        "maths.max",
+        "maths.sqrt",
+        "maths.sin",
+        "maths.cos",
+        "maths.floor",
+        "maths.ceil",
+        "maths.round",
+        "maths.pow",
+        "net.get",
+        "net.request",
+        "net.tcp_connect",
+        "net.tcp_send",
+        "net.tcp_receive",
+        "net.close",
+        "data.sort",
+        "data.range",
+        "data.list",
+        "data.map",
+        "data.set",
+        "data.contains",
+        "data.get",
+        "data.put",
+        "data.keys",
+        "data.values",
+        "data.iterator",
+        "data.next",
+        "data.text",
+        "temporal.now",
+        "temporal.monotonic",
+        "temporal.sleep",
+        "temporal.format",
+        "temporal.parse",
+        "temporal.parts",
+        "temporal.from_parts",
+        "concurrency.thread",
+        "concurrency.join",
+        "concurrency.lock",
+        "concurrency.acquire",
+        "concurrency.release",
+        "crypto.sha256",
+        "crypto.hmac_sha256",
+        "crypto.random_bytes",
+        "crypto.constant_time_equal",
+    )
+}
+
+fn primitive_name(target: &str) -> String {
+    let operation = match target {
+        "string_replace_first" => "string.replace_first",
+        "String.bytes" => "string.bytes",
+        _ => target.strip_prefix("std.").unwrap_or(target),
+    };
+    format!("pear.runtime.{operation}")
+}
+
+/// Native representation aliases. The one generic parameter is always T.
+pub fn primitive_type(name: &str) -> Option<(usize, Type)> {
+    Some(match name {
+        "pear.runtime.net.Socket" => (0, Type::named("std.net.Socket")),
+        "pear.runtime.concurrency.Lock" => (0, Type::named("std.concurrency.Lock")),
+        "pear.runtime.data.Iterator" => (
+            1,
+            Type::Named("std.data.Iterator".into(), vec![Type::Variable("T".into())]),
+        ),
+        "pear.runtime.concurrency.Callback" => (
+            1,
+            Type::Function(Box::new(signature(&[], Type::Variable("T".into()), None))),
+        ),
+        _ => return None,
+    })
+}
+
 pub fn builtin_bounds() -> BTreeMap<String, BTreeMap<String, BTreeSet<BuiltinBound>>> {
     use BuiltinBound::{Copyable, Numeric, Ordered};
     let entries: &[(&str, &[(&str, &[BuiltinBound])])] = &[
@@ -34,7 +155,7 @@ pub fn builtin_bounds() -> BTreeMap<String, BTreeMap<String, BTreeSet<BuiltinBou
         .iter()
         .map(|(name, parameters)| {
             (
-                (*name).into(),
+                primitive_name(name),
                 parameters
                     .iter()
                     .map(|(parameter, bounds)| {
@@ -68,7 +189,7 @@ fn signature(
     }
 }
 
-/// The authoritative canonical builtin names and their ownership contracts.
+/// Core builtins and internal primitives, never public module signatures.
 pub fn signatures() -> BTreeMap<String, FunctionType> {
     use Ownership::{Mut, Ref};
     use Type::*;
@@ -107,7 +228,14 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
             variables(&arg.ty, &mut sig.type_parameters);
         }
         variables(&sig.returns, &mut sig.type_parameters);
-        table.insert(name.into(), sig);
+        let name = if name.starts_with("std.")
+            || matches!(name, "String.bytes" | "string_replace_first")
+        {
+            primitive_name(name)
+        } else {
+            name.into()
+        };
+        table.insert(name, sig);
     };
     for name in ["print", "log"] {
         add(name, vec![("value", t.clone(), Ref)], Unit, None);
@@ -131,39 +259,65 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         Named("Replay".into(), vec![]),
         None,
     );
-    for name in ["string_replace_first", "String.replace"] {
+    add(
+        "string_replace_first",
+        vec![
+            ("text", String, Ref),
+            ("search", String, Ref),
+            ("replacement", String, Ref),
+        ],
+        String,
+        None,
+    );
+    for (name, ty) in [("int_to_string", Int), ("nat_to_string", Nat)] {
         add(
-            name,
-            vec![
-                ("self", String, Ref),
-                ("search", String, Ref),
-                ("replacement", String, Ref),
-            ],
+            &format!("pear.runtime.convert.{name}"),
+            vec![("value", ty, Ref)],
             String,
             None,
         );
     }
-    for prefix in ["std.files", "std.files.Files"] {
-        for (name, args, ret) in [
-            ("read", vec![("path", String, Ref)], String),
-            (
-                "write",
-                vec![("path", String, Ref), ("content", String, Ref)],
-                Unit,
-            ),
-            ("exists", vec![("path", String, Ref)], Bool),
-            ("list", vec![("path", String, Ref)], list(String)),
-            ("remove", vec![("path", String, Ref)], Unit),
-            ("mkdir", vec![("path", String, Ref)], Unit),
-        ] {
-            add(
-                &format!("{prefix}.{name}"),
-                args,
-                ret,
-                Some("std.files.FileError"),
-            );
-        }
+    for (name, input, output) in [
+        ("int_to_nat", Int, Nat),
+        ("nat_to_int", Nat, Int),
+        ("parse_int", String, Int),
+        ("parse_nat", String, Nat),
+    ] {
+        add(
+            &format!("pear.runtime.convert.{name}"),
+            vec![("value", input, Ref)],
+            output,
+            Some("std.data.DataError"),
+        );
     }
+    for name in ["starts_with", "ends_with"] {
+        add(
+            &format!("pear.runtime.string.{name}"),
+            vec![("text", String, Ref), ("part", String, Ref)],
+            Bool,
+            None,
+        );
+    }
+    for name in ["trim", "ascii_lowercase", "ascii_uppercase"] {
+        add(
+            &format!("pear.runtime.string.{name}"),
+            vec![("text", String, Ref)],
+            String,
+            None,
+        );
+    }
+    add(
+        "pear.runtime.string.split",
+        vec![("text", String, Ref), ("separator", String, Ref)],
+        list(String),
+        Some("std.data.DataError"),
+    );
+    add(
+        "pear.runtime.string.repeated",
+        vec![("text", String, Ref), ("count", Nat, Ref)],
+        String,
+        Some("std.data.DataError"),
+    );
     for name in ["abs", "min", "max"] {
         let args = if name == "abs" {
             vec![("value", t.clone(), Ref)]
@@ -316,6 +470,29 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         Int,
         Some("std.temporal.TimeError"),
     );
+    add(
+        "std.temporal.parts",
+        vec![("unix_milliseconds", Int, Ref)],
+        list(Int),
+        Some("std.temporal.TimeError"),
+    );
+    add(
+        "std.temporal.from_parts",
+        [
+            "year",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
+            "millisecond",
+        ]
+        .into_iter()
+        .map(|name| (name, Int, Ref))
+        .collect(),
+        Int,
+        Some("std.temporal.TimeError"),
+    );
     let lock = Named("std.concurrency.Lock".into(), vec![]);
     let function = Function(Box::new(signature(&[], t.clone(), None)));
     add(
@@ -369,8 +546,7 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         None,
     );
     // Byte conversion is explicit. Arbitrary bytes are not implicitly UTF-8.
-    add("String.bytes", vec![("self", String, Ref)], Bytes, None);
-    add("std.data.bytes", vec![("text", String, Ref)], Bytes, None);
+    add("String.bytes", vec![("text", String, Ref)], Bytes, None);
     add(
         "std.data.text",
         vec![("bytes", Bytes, Ref)],
@@ -379,31 +555,19 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
     );
     let bounds = builtin_bounds();
     for (name, sig) in &mut table {
-        if name.starts_with("std.files.") {
-            sig.uses.insert("std.files.Files".into());
-        }
         if bounds.contains_key(name)
             || matches!(
                 name.as_str(),
-                "len" | "std.data.contains" | "std.concurrency.thread" | "std.concurrency.join"
+                "len"
+                    | "pear.runtime.data.contains"
+                    | "pear.runtime.concurrency.thread"
+                    | "pear.runtime.concurrency.join"
             )
         {
             sig.call_contracts.insert(name.clone());
         }
     }
     table
-}
-
-/// Explicit effects, separate from ordinary modules.
-pub fn effects() -> BTreeMap<String, BTreeMap<String, FunctionType>> {
-    let operations = signatures()
-        .into_iter()
-        .filter_map(|(name, signature)| {
-            name.strip_prefix("std.files.Files.")
-                .map(|operation| (operation.into(), signature))
-        })
-        .collect();
-    BTreeMap::from([("std.files.Files".into(), operations)])
 }
 
 /// C sources for the target compiler, never host Rust evaluation.

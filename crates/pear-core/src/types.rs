@@ -117,8 +117,8 @@ pub struct FunctionType {
     pub uses: BTreeSet<String>,
     pub fails: Vec<Type>,
     pub type_parameters: Vec<String>,
-    /// Canonical builtin identities whose bounds or lifecycle rules apply even
-    /// when this callable travels through aliases, fields, or generic values.
+    /// Primitive lifecycle identities and inferred generic requirements, retained
+    /// when this callable travels through source wrappers, aliases, or fields.
     #[serde(default)]
     pub call_contracts: BTreeSet<String>,
 }

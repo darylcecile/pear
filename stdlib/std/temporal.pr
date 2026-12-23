@@ -1,0 +1,35 @@
+module std.temporal
+import pear.runtime.temporal as runtime
+
+export class TimeError {
+  construct(message: String) {}
+}
+
+export fn now() -> Int fails TimeError {
+  try runtime.now()
+}
+
+export fn monotonic() -> Int fails TimeError {
+  try runtime.monotonic()
+}
+
+export fn sleep(milliseconds: Nat) fails TimeError {
+  try runtime.sleep(milliseconds)
+}
+
+export fn format(unix_milliseconds: Int) -> String fails TimeError {
+  try runtime.format(unix_milliseconds)
+}
+
+export fn parse(timestamp: String) -> Int fails TimeError {
+  try runtime.parse(timestamp)
+}
+
+// UTC components are year, month, day, hour, minute, second, millisecond.
+export fn parts(unix_milliseconds: Int) -> List[Int] fails TimeError {
+  try runtime.parts(unix_milliseconds)
+}
+
+export fn from_parts(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, millisecond: Int) -> Int fails TimeError {
+  try runtime.from_parts(year, month, day, hour, minute, second, millisecond)
+}

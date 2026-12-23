@@ -34,7 +34,11 @@ impl Checker {
         self.loop_depth = 0;
         self.loop_frames.clear();
         self.generics = function.type_parameters.iter().cloned().collect();
-        let signature = self.result.functions[name].clone();
+        let mut signature = self.result.functions[name].clone();
+        let lifecycle = self.forwarded_lifecycle(function, &signature);
+        let forwarding_lifecycle = !lifecycle.is_empty();
+        signature.call_contracts.extend(lifecycle);
+        self.result.functions.insert(name.into(), signature.clone());
         self.context = Some(FunctionContext {
             signature: signature.clone(),
             exported: function.exported,
@@ -43,6 +47,8 @@ impl Checker {
             dependencies: BTreeSet::new(),
             captures: BTreeMap::new(),
             inferred_return: None,
+            inferred_contracts: BTreeSet::new(),
+            forwarding_lifecycle,
         });
         for parameter in &signature.parameters {
             let mut binding =
@@ -109,6 +115,7 @@ impl Checker {
             }
         }
         let mut resolved = signature;
+        resolved.call_contracts.extend(context.inferred_contracts);
         if !context.captures.is_empty() {
             resolved.call_contracts.insert(name.into());
         }
@@ -734,7 +741,12 @@ impl Checker {
                 &expression.span,
             );
         }
-        if contains_task(actual) {
+        if contains_task(actual)
+            && !self
+                .context
+                .as_ref()
+                .is_some_and(|context| context.forwarding_lifecycle)
+        {
             self.error(
                 "P206",
                 "A task handle cannot escape its task group.",
@@ -814,6 +826,8 @@ impl Checker {
             dependencies: BTreeSet::new(),
             captures: BTreeMap::new(),
             inferred_return: None,
+            inferred_contracts: BTreeSet::new(),
+            forwarding_lifecycle: false,
         });
         self.generics = class.type_parameters.iter().cloned().collect();
         for field in &class.fields {

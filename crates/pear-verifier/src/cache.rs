@@ -124,7 +124,7 @@ impl IncrementalCache {
             if let Some(previous_function) = old.functions.get(name)
                 && fingerprint(function) == fingerprint(previous_function)
             {
-                reusable.insert(format!("body:{name}"));
+                reusable.insert(format!("body:{}", old.function_name(name)));
                 rekey(
                     &serde_json::to_value(previous_function).expect("syntax"),
                     &serde_json::to_value(function).expect("syntax"),
@@ -163,6 +163,7 @@ impl IncrementalCache {
             .unwrap_or_default();
         let mut repeated = BTreeSet::new();
         for name in declarations.functions.keys() {
+            let name = declarations.function_name(name);
             for prefix in ["type", "body"] {
                 let key = format!("{prefix}:{name}");
                 if !reused.contains(&key) {
@@ -237,6 +238,7 @@ impl IncrementalCache {
             dependencies.insert(format!("type:{name}"), references);
         }
         for (name, function) in &declarations.functions {
+            let name = declarations.function_name(name);
             let mut signature = (*function).clone();
             signature.body = None;
             inputs.insert(
@@ -407,8 +409,8 @@ fn references(
         let resolved = id
             .and_then(|id| program.symbols.get(&id).cloned())
             .unwrap_or_else(|| declarations.resolve(module, &name));
-        if declarations.functions.contains_key(&resolved) {
-            result.insert(format!("body:{resolved}"));
+        if declarations.has_function(&resolved) {
+            result.insert(format!("body:{}", declarations.function_name(&resolved)));
         }
         if program.refinements.contains_key(&resolved) {
             result.insert(format!("type:{resolved}"));

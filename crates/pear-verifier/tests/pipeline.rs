@@ -32,8 +32,9 @@ fn real_checker_skips_unchanged_caller_but_proof_rechecks_changed_callee() {
     assert_eq!(proofs[0].status, ProofStatus::Proved, "{proofs:?}");
     assert_eq!(proofs[0].states, 123);
     let entry = parse(&QUIZ.replacen("s >= 80", "s >= 79", 1));
-    let (previous, reusable) = cache.prepare(&entry, &BTreeMap::new()).unwrap().unwrap();
-    let changed = pear_checker::check_reusing(entry, BTreeMap::new(), &previous, &reusable);
+    let modules = pear_checker::load_modules(&entry, &[]).unwrap();
+    let (previous, reusable) = cache.prepare(&entry, &modules).unwrap().unwrap();
+    let changed = pear_checker::check_reusing(entry, modules, &previous, &reusable);
     assert!(changed.is_ok(), "{:?}", changed.diagnostics);
     assert!(changed.dependencies["cache:reused"].contains("type:__main__.caller"));
     assert!(!changed.dependencies["cache:reused"].contains("type:__main__.passed"));
@@ -61,4 +62,54 @@ fn parsed_import_warning_does_not_count_a_shadowed_parameter_use() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].message, "Unused import: Hidden.");
     assert_eq!(warnings[0].span.start.line, 2);
+}
+
+#[test]
+fn prototype_cache_queries_follow_the_checked_target_and_its_callers() {
+    let directory = PathBuf::from(format!("target/verifier-prototype-{}", std::process::id()));
+    let entry =
+        "import extensions as extensions\nfn caller(value: String) -> String { value.exclaim() }";
+    let module =
+        "module extensions\nexport prototype String { fn exclaim() -> String { self + \"!\" } }";
+    let original = pear_checker::check(
+        parse(entry),
+        BTreeMap::from([("extensions".into(), parse(module))]),
+    );
+    assert!(original.is_ok(), "{:?}", original.diagnostics);
+    let changed = pear_checker::check(
+        parse(entry),
+        BTreeMap::from([("extensions".into(), parse(&module.replace('!', "?")))]),
+    );
+    assert!(changed.is_ok(), "{:?}", changed.diagnostics);
+    let before = IncrementalCache::fingerprints(&original);
+    let after = IncrementalCache::fingerprints(&changed);
+    for name in ["String.exclaim", "__main__.caller"] {
+        assert_eq!(
+            before[&format!("type:{name}")],
+            after[&format!("type:{name}")]
+        );
+        assert_ne!(
+            before[&format!("body:{name}")],
+            after[&format!("body:{name}")]
+        );
+        assert_ne!(
+            before[&format!("code:{name}:jit")],
+            after[&format!("code:{name}:jit")]
+        );
+    }
+    let mut cache = IncrementalCache::new(directory.clone());
+    cache.verify(&original, 1000).unwrap();
+    let fresh = pear_checker::check(
+        parse(entry),
+        BTreeMap::from([("extensions".into(), parse(module))]),
+    );
+    let (previous, reusable) = cache
+        .prepare(&fresh.entry, &fresh.modules)
+        .unwrap()
+        .unwrap();
+    assert!(reusable.contains("body:String.exclaim"));
+    let reused = pear_checker::check_reusing(fresh.entry, fresh.modules, &previous, &reusable);
+    assert!(reused.is_ok(), "{:?}", reused.diagnostics);
+    assert!(reused.dependencies["cache:reused"].contains("body:String.exclaim"));
+    fs::remove_dir_all(directory).unwrap();
 }

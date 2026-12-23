@@ -212,11 +212,6 @@ prototype small = Label("Anjou", 250)
 let large = small with { grams: 750 }
 log(large.bulk())
 log(small.grams)
-prototype String {
-  fn replace(search: String, replacement: String) -> String {
-    string_replace_first(self, search, replacement)
-  }
-}
 log("green pear".replace("green", "ripe"))
 "#;
     let result = checked(source);

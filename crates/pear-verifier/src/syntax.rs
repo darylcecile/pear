@@ -28,6 +28,7 @@ pub(crate) struct Declarations<'a> {
     pub states: BTreeMap<String, &'a StateDecl>,
     pub models: BTreeMap<String, &'a ModelDecl>,
     pub imports: BTreeMap<String, BTreeMap<String, String>>,
+    canonical_functions: BTreeMap<String, String>,
 }
 
 impl<'a> Declarations<'a> {
@@ -37,6 +38,7 @@ impl<'a> Declarations<'a> {
             states: BTreeMap::new(),
             models: BTreeMap::new(),
             imports: BTreeMap::new(),
+            canonical_functions: BTreeMap::new(),
         };
         for (fallback, unit) in std::iter::once(("__main__", &program.entry)).chain(
             program
@@ -97,10 +99,13 @@ impl<'a> Declarations<'a> {
                         target, methods, ..
                     } => {
                         for function in methods {
-                            result.functions.insert(
-                                format!("{module}.{}.{}", target.name, function.name),
-                                function,
-                            );
+                            let name = format!("{module}.{}.{}", target.name, function.name);
+                            if let Some(target) = program.symbols.get(&statement.id) {
+                                result
+                                    .canonical_functions
+                                    .insert(name.clone(), format!("{target}.{}", function.name));
+                            }
+                            result.functions.insert(name, function);
                         }
                     }
                     _ => {}
@@ -108,6 +113,20 @@ impl<'a> Declarations<'a> {
             }
         }
         result
+    }
+
+    pub fn function_name<'b>(&'b self, name: &'b str) -> &'b str {
+        self.canonical_functions
+            .get(name)
+            .map_or(name, String::as_str)
+    }
+
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.contains_key(name)
+            || self
+                .canonical_functions
+                .values()
+                .any(|canonical| canonical == name)
     }
 
     pub fn resolve(&self, module: &str, name: &str) -> String {
@@ -119,7 +138,7 @@ impl<'a> Declarations<'a> {
                 format!("{import}.{tail}")
             }
         } else if name.starts_with(&format!("{module}."))
-            || self.functions.contains_key(name)
+            || self.has_function(name)
             || self.states.contains_key(name)
         {
             name.into()
@@ -129,6 +148,11 @@ impl<'a> Declarations<'a> {
     }
 
     pub fn module_of(&self, canonical: &str) -> &str {
+        let canonical = self
+            .canonical_functions
+            .iter()
+            .find_map(|(name, resolved)| (resolved == canonical).then_some(name.as_str()))
+            .unwrap_or(canonical);
         self.imports
             .keys()
             .filter(|module| {

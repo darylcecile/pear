@@ -22,6 +22,12 @@ The checker must actually skip a query before reporting reuse.
 The verifier loads reusable proofs and computes invalidated proofs.
 Fingerprint comparison alone is not evidence of skipped work.
 
+The module loader provides bundled Pear sources before cache preparation.
+Their bodies participate in checking, code generation, and dependency queries.
+The installed-binary test copies the CLI to a project-local isolated directory,
+runs it from there without a `stdlib` directory, and checks String and module
+wrapper output and materialized names. It retains `packaged-stdlib.json`.
+
 ## Acceptance
 
 Run `bash .groundwork/scripts/check-cli.sh` with the LLVM toolchain available.

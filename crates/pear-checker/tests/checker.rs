@@ -17,6 +17,290 @@ fn checked(text: &str) -> CheckedProgram {
     check(unit(text), BTreeMap::new())
 }
 
+#[test]
+fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
+    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nlog(\"pear\".replace(\"p\", \"b\"))";
+    let entry = unit(text);
+    let modules = load_modules(&entry, &[]).unwrap();
+    assert_eq!(modules.len(), 8);
+    for (name, source) in pear_runtime::standard_sources() {
+        assert_eq!(modules[*name].source.text, *source);
+    }
+    let result = check(entry, modules);
+    assert!(result.is_ok(), "{:#?}", result.diagnostics);
+    assert_eq!(
+        result.modules["std.prelude"].source.path,
+        "stdlib/prelude.pr"
+    );
+    assert_eq!(
+        result.modules["std.maths"].source.path,
+        "stdlib/std/maths.pr"
+    );
+    assert_eq!(
+        result.functions["String.replace"].parameters[0].name,
+        "self"
+    );
+    assert!(
+        result.dependencies["body:String.replace"]
+            .contains("body:pear.runtime.string.replace_first")
+    );
+    assert!(result.dependencies["body:std.data.bytes"].contains("body:String.bytes"));
+    assert_eq!(
+        result.functions["std.files.read"].uses,
+        BTreeSet::from(["std.files.Files".into()])
+    );
+    assert_eq!(
+        result.functions["std.files.read"].fails,
+        vec![Type::named("std.files.FileError")]
+    );
+    assert_eq!(
+        result.fields["std.files.FileError"]["message"],
+        Type::String
+    );
+    assert_eq!(
+        result.functions["std.net.tcp_connect"].returns,
+        Type::named("std.net.Socket")
+    );
+    assert_eq!(
+        result.functions["std.concurrency.lock"].returns,
+        Type::named("std.concurrency.Lock")
+    );
+    assert!(result.linear_types.contains(&Type::named("std.net.Socket")));
+    assert!(
+        result
+            .linear_types
+            .contains(&Type::named("std.concurrency.Lock"))
+    );
+    accepts(
+        "import std.data as data\nlet error=data.RefinementError(\"invalid\")\nlog(error.message)",
+    );
+    accepts(
+        "import std.prelude as text\nlog(text.string_replace_first(self:\"pear\",search:\"p\",replacement:\"b\"))\nlog(std.prelude.string_replace_first(\"pear\",\"p\",\"b\"))\nlog(string_replace_first(self:\"pear\",search:\"p\",replacement:\"b\"))",
+    );
+}
+
+#[test]
+fn beginner_primitive_prototypes_have_checked_receivers_and_errors() {
+    let result = accepts(
+        "import std.data.{DataError}\nlet small:Int=-5\nlog(small.is_odd())\nlog(try small.clamp(-2,2))\nlog(small.to_string())\nlog(try Int.to_nat(5))\nlet convert=Nat.to_int\nlog(try convert(5))\nlog(Bool.negated(false))\nlog(true.to_string())\nlog(\"é🍐\".length())\nlog(try \"a,,b,\".split(\",\"))\nlog(try \"pear\".repeated(0))\nlog(try \"42\".to_int())",
+    );
+    for (name, receiver) in [
+        ("Int.is_negative", Type::Int),
+        ("Nat.to_int", Type::Nat),
+        ("Bool.negated", Type::Bool),
+        ("String.split", Type::String),
+    ] {
+        assert_eq!(result.functions[name].parameters[0].ty, receiver);
+    }
+    assert_eq!(
+        result.functions["Int.clamp"].fails,
+        vec![Type::named("std.maths.MathError")]
+    );
+    assert_eq!(
+        result.functions["String.to_bool"].fails,
+        vec![Type::named("std.data.DataError")]
+    );
+    rejects("fn bad() {let n:Nat=1\nn.clamp(-1,4)}", "P101");
+    rejects(
+        "export fn bad(text:String)->Nat {try text.to_nat()}",
+        "P302",
+    );
+}
+
+#[test]
+fn standard_contract_diagnostics_name_the_callee_and_user_declaration() {
+    let result = checked("import std.maths\nlog(maths.abs(\"pear\"))");
+    assert!(result.diagnostics.iter().any(|error| error.message ==
+        "`std.maths.abs` requires T to be Numeric; found String."));
+    let result = checked("fn size[Collection](value:Collection)->Nat {len(value)}\nlog(size(2))");
+    assert!(result.diagnostics.iter().any(|error| error.message
+        == "`__main__.size` requires a supported collection or string; found Nat."));
+    let result =
+        checked("prototype String {fn replace(search:String,replacement:String)->String {\"x\"}}");
+    let duplicate = result
+        .diagnostics
+        .iter()
+        .find(|error| error.code == "P112")
+        .unwrap();
+    assert_eq!(duplicate.span.file, "test.pr");
+    assert!(
+        duplicate
+            .notes
+            .iter()
+            .any(|note| note.contains("std.prelude"))
+    );
+}
+#[test]
+fn embedded_sources_override_search_paths_without_granting_primitive_access() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.groundwork/tmp/source-stdlib-search");
+    fs::create_dir_all(root.join("std")).unwrap();
+    fs::write(
+        root.join("std/maths.pr"),
+        "module std.maths\nexport fn abs(value:String)->String {value}",
+    )
+    .unwrap();
+    let entry = unit("import std.maths\nlog(maths.abs(-2))");
+    let modules = load_modules(&entry, &[root.clone()]).unwrap();
+    assert_eq!(modules["std.maths"].source.path, "stdlib/std/maths.pr");
+    assert!(check(entry, modules).is_ok());
+    fs::remove_dir_all(root).unwrap();
+    for text in [
+        "import pear.runtime.maths as native\nnative.abs(\"bad\")",
+        "import pear.runtime\nlog(1)",
+        "log(pear.runtime.maths.abs(-2))",
+        "fn work(value:pear.runtime.concurrency.Callback[Int]) {}",
+        "module std.maths\nimport pear.runtime.maths as native\nexport fn abs(value:String)->String {native.abs(value)}",
+        "module pear.runtime.maths\nexport fn forged()->Int {1}",
+    ] {
+        rejects(text, "P111");
+    }
+    for text in [
+        "import pear.runtime.string",
+        "import pear.runtime.maths\nimport std.maths",
+        "import std.maths\nimport pear.runtime.maths",
+    ] {
+        assert!(
+            load_modules(&unit(text), &[])
+                .unwrap_err()
+                .iter()
+                .any(|error| error.code == "P111")
+        );
+    }
+    let forged = unit("module std.maths\nexport fn abs[T](value:T)->T {value}");
+    let result = check(
+        unit("import std.maths"),
+        BTreeMap::from([("std.maths".into(), forged)]),
+    );
+    assert!(result.diagnostics.iter().any(|error| error.code == "P111"));
+}
+
+#[test]
+fn prelude_classes_and_factories_are_implicit_but_locally_shadowable() {
+    let result = accepts(
+        "let day:DateTime=try datetime_utc(2024,2,29)\nlog(day.to_unix_milliseconds())\nlet parsed=try datetime(\"1970-01-01T00:00:00Z\")\nlog(parsed.to_unix_milliseconds())\nlet from_unix=datetime_from_unix_milliseconds\nlet value=try from_unix(0)\nlet clock=datetime_now",
+    );
+    assert!(
+        result
+            .symbols
+            .values()
+            .any(|name| name == "std.prelude.datetime_now")
+    );
+    assert!(
+        result
+            .symbols
+            .values()
+            .any(|name| name == "std.prelude.datetime_from_unix_milliseconds")
+    );
+    accepts(
+        "fn datetime_utc(year:Int,month:Int,day:Int)->Int {year+month+day}\nlet total:Int=datetime_utc(1,2,3)\nlog(total)",
+    );
+    accepts(
+        "class DateTime {construct(value:Int) {}\nfn to_string()->String {\"local\"}}\nlog(DateTime(1).to_string())",
+    );
+    let shadowed = accepts("let DateTime=true\nlog(DateTime.to_string())");
+    let StmtKind::Expression(Expr {
+        kind: ExprKind::Call { arguments, .. },
+        ..
+    }) = &shadowed.entry.program.statements[1].kind
+    else {
+        panic!("log call")
+    };
+    let ExprKind::Call { callee, .. } = &arguments[0].value.kind else {
+        panic!("method call")
+    };
+    assert_eq!(shadowed.symbols[&callee.id], "Bool.to_string");
+    let imported = check(
+        unit("import tools.{datetime}\nlet result:Int=datetime(7)"),
+        BTreeMap::from([(
+            "tools".into(),
+            unit("module tools\nexport fn datetime(value:Int)->Int {value}"),
+        )]),
+    );
+    assert!(imported.is_ok(), "{:#?}", imported.diagnostics);
+    accepts(
+        "import std.prelude.{DateTime,datetime}\nlet value:DateTime=try datetime(\"1970-01-01T00:00:00Z\")",
+    );
+    rejects(
+        "import std.prelude.{datetime}\nimport std.prelude.{datetime}",
+        "P112",
+    );
+    rejects("let helper=datetime_shift", "P100");
+    rejects("let helper=std.prelude.datetime_shift", "P111");
+    rejects("var value=DateTime(0)\nvalue.unix_milliseconds=1", "P202");
+}
+
+#[test]
+fn source_wrapper_bounds_follow_renamed_generics_aliases_and_collection_shapes() {
+    let definitions = "import std.maths.{abs,min}\nimport std.data.{sort,contains,get,DataError}\nfn magnitude[Number](value:Number)->Number {abs(value)}\nfn ordered[Element](values:List[Element])->List[Element] {sort(values)}\nfn member[Key,Collection](key:Key,collection:Collection)->Bool {contains(collection,key)}\nfn size[Collection](values:Collection)->Nat {len(values)}\nfn pair[Value](items:Map[String,Tuple[Value,Value]])->Tuple[Value,Value] fails DataError {try get(items,\"value\")}\n";
+    let result = accepts(&format!(
+        "{definitions}let mag=magnitude\nlog(mag(-4))\nlog(ordered([3,1]))\nlog(member(collection:[1,2],key:2))\nlog(size(\"pear\"))\nlog(try pair({{\"value\":(1,2)}}))"
+    ));
+    assert!(
+        result.functions["__main__.magnitude"]
+            .call_contracts
+            .contains("$bound:Numeric:Number")
+    );
+    assert!(
+        result.functions["__main__.ordered"]
+            .call_contracts
+            .contains("$bound:Copyable:Element")
+    );
+    for call in [
+        "let mag=magnitude\nlog(mag(\"bad\"))",
+        "log(ordered([true,false]))",
+        "log(member(collection:[1,2],key:\"bad\"))",
+        "log(size(2))",
+        "class Owner { destruct() {} }\nlog(try pair({\"value\":(Owner(),Owner())}))",
+    ] {
+        rejects(&format!("{definitions}{call}"), "P101");
+    }
+    for text in [
+        "fn wrong[T](value:T)->T {\"bad\"}",
+        "fn wrong[A,B](take value:A)->B {value}",
+        "import std.data.{contains}\nfn wrong[A,B](values:List[A],key:B)->Bool {contains(values,key)}",
+        "import std.data.{contains}\nfn wrong[T](values:T)->Bool {contains(values,\"key\")}",
+        "import std.maths.{abs}\nfn wrong[T](value:T) {let callback=fn() {abs(value)}}",
+    ] {
+        rejects(text, "P101");
+    }
+}
+
+#[test]
+fn only_transparent_task_wrappers_transfer_the_callers_group_contract() {
+    let definitions = "import std.concurrency as tasks\nfn launch[Value](callback:tasks.Callback[Value])->Task[Value] fails tasks.ConcurrencyError {return try tasks.thread(callback)}\nfn wait[Value](handle:Task[Value])->Value fails tasks.ConcurrencyError {try tasks.join(handle)}\n";
+    let result = accepts(&format!(
+        "{definitions}let start_task=launch\nscope {{let handle=try start_task(fn()->Int {{7}})\nlog(try wait(handle))}}"
+    ));
+    assert!(
+        result.functions["__main__.launch"]
+            .call_contracts
+            .contains("pear.runtime.concurrency.thread")
+    );
+    rejects(&format!("{definitions}try launch(fn()->Int {{7}})"), "P205");
+    rejects(
+        "import std.concurrency as tasks\nfn bad[T](callback:tasks.Callback[T])->Task[T] fails tasks.ConcurrencyError {log(1)\ntry tasks.thread(callback)}",
+        "P205",
+    );
+    rejects(
+        "import std.concurrency as tasks\nfn bad()->Task[Int] fails tasks.ConcurrencyError {scope {return try tasks.thread(fn()->Int {7})}}",
+        "P206",
+    );
+}
+
+#[test]
+fn removing_a_standard_dependency_does_not_leave_cached_callable_definitions() {
+    let previous = accepts("import std.files\nlet reader=files.read");
+    let result = check_reusing(
+        unit("let reader=std.files.read"),
+        BTreeMap::new(),
+        &previous,
+        &BTreeSet::new(),
+    );
+    assert!(result.diagnostics.iter().any(|error| error.code == "P100"));
+    assert!(!result.functions.contains_key("std.files.read"));
+}
+
 fn accepts(text: &str) -> CheckedProgram {
     let result = checked(text);
     assert!(
@@ -1187,7 +1471,7 @@ fn imported_values_and_cross_module_task_captures() {
         "type Number=Nat\nlog(Number)",
         "import std.maths as maths\nlog(maths)",
         "import std.files as files\nlog(files.Files)",
-        "import std.data as data\nlog(data.RefinementError)",
+        "import std.data as data\nlog(data.Iterator)",
     ] {
         rejects(source, "P101");
     }
@@ -1212,7 +1496,14 @@ fn module_loader_handles_cycles_declaration_mismatches_and_bad_sources() {
     fs::write(relative.join("syntax.pr"), "fn {").unwrap();
     fs::write(relative.join("encoding.pr"), [0xff, 0xfe]).unwrap();
     let modules = load_modules(&unit("import cycle.a"), std::slice::from_ref(&relative)).unwrap();
-    assert_eq!(modules.len(), 2);
+    assert_eq!(
+        modules
+            .keys()
+            .filter(|name| name.starts_with("cycle."))
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["cycle.a", "cycle.b"]
+    );
     assert!(
         load_modules(&unit("import wrong"), std::slice::from_ref(&relative))
             .unwrap_err()

@@ -6,7 +6,7 @@
       "kind": "workflow",
       "paths": ["crates/**", "runtime/**", "stdlib/**", "examples/**", ".groundwork/scripts/check-cli.sh"],
       "covers": ["pear-cli", "proposal-conformance", "effect-recording"],
-      "artifacts": ["cli-build.log", "cli-tests.log", "acceptance.json", "backends.json", "incremental-execution.json", "recording-read.json", "recording-files.json", "recording-tasks.json", "recording-destructor.json", "replay-boundaries.json", "task-replay-boundaries.json"]
+      "artifacts": ["cli-build.log", "cli-tests.log", "acceptance.json", "backends.json", "incremental-execution.json", "packaged-stdlib.json", "recording-read.json", "recording-files.json", "recording-tasks.json", "recording-destructor.json", "replay-boundaries.json", "task-replay-boundaries.json"]
     },
     "cli-benchmarks": {
       "command": "bash .groundwork/scripts/check-benchmarks.sh",

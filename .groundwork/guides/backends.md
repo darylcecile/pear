@@ -15,6 +15,51 @@ and measured output. The Groundwork driver sets it for the run's evidence.
 Tool failure tests run in child processes so their environment overrides cannot
 race another test.
 
+`tests/stdlib.rs` executes all seven Pear source-library areas through ORC and
+native code. Its OS fixtures are local files and loopback sockets. It checks
+the materialized public functions, String methods, callable aliases and Files
+provider dispatch. The WASI case executes source wrappers and requires explicit
+capability errors for unavailable services.
+
+The body-cache case changes checked module and String method bodies without
+changing the installed source files. It reuses one artifact directory across
+both revisions and all three targets. Caller code fingerprints and output must
+change; signature fingerprints must stay equal. This exercises the backend's
+checked-source boundary rather than a runtime-only builtin test.
+
+The driver retains `stdlib-native.json`, `stdlib-wasi.json`, and
+`stdlib-body-cache.json` beside the Fibonacci evidence. The native record
+includes the actual checked source modules and materialized names.
+It derives an inventory of exported function, method, and constructor bodies
+from those parsed modules. Every entry must be observed; missing entries fail
+the test. The record includes counts, complete exercised and unexecuted lists,
+and bodyless declarations. This is entry accounting, not Pear line or branch
+coverage. The native journey also asserts error propagation, HTTP GET/POST,
+TCP data, collection mutation/iteration, clock operations, and secure-library
+output compatibility through the public wrappers.
+
+`beginner_prototypes_preserve_values_and_check_conversions_in_all_targets`
+includes `examples/beginner_values.pr` in its executed source.
+It checks every public prelude entry, non-mutating values, numeric limits and
+conversion errors, empty string operations, Unicode scalar length, ASCII-only
+case/trim semantics, and direct/static/aliased method calls.
+ORC, native and WASI output must match.
+The test saves `beginner-prototypes.json`. The all-library journey reuses these
+calls when it accounts for the complete public executable-entry inventory.
+Both records accept `GROUNDWORK_EVIDENCE_DIR`, so the workspace coverage run
+retains them without a separate backend-suite execution.
+
+`support/datetime.rs` includes and executes `examples/datetime_values.pr`.
+Its DateTime test checks all public class/factory/prototype entries, real
+Temporal source wrappers, and the private Pear arithmetic helper.
+The three targets must agree on UTC components, leap/year rollover,
+pre-epoch day boundaries, preserved milliseconds, signed arithmetic errors,
+raw-value validation, and nonmutation.
+The only clock assertion roundtrips one `datetime_now()` value without an
+exact-time expectation.
+`datetime-values.json` retains this evidence. The all-library inventory
+includes the same date journey.
+
 ## Tools
 
 Use LLVM20/Clang20 and native curl/OpenSSL development libraries. Set

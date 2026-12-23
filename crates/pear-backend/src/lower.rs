@@ -50,6 +50,7 @@ enum Body {
     State(StateDecl),
     Event(StateDecl, String),
     Effect(String, pear_core::types::Type),
+    Primitive(String),
 }
 
 #[derive(Clone)]
@@ -150,6 +151,9 @@ fn pattern_names(pattern: &Pattern, names: &mut Vec<String>) {
 
 impl Catalog<'_> {
     fn effect_operation(&self, name: &str) -> Option<(String, String)> {
+        if self.definitions.contains_key(name) {
+            return None;
+        }
         let (effect, operation) = name.rsplit_once('.')?;
         if self.effects.contains(effect)
             || self
@@ -159,10 +163,6 @@ impl Catalog<'_> {
                 .is_some_and(|signature| signature.uses.contains(effect))
         {
             Some((effect.into(), operation.into()))
-        } else if effect == "std.files"
-            && pear_runtime::effects()["std.files.Files"].contains_key(operation)
-        {
-            Some(("std.files.Files".into(), operation.into()))
         } else {
             None
         }
@@ -338,6 +338,21 @@ pub(crate) fn lower(checked: &CheckedProgram) -> Result<Lowered> {
         .unwrap_or("__main__");
     catalog.declarations(entry_module, &checked.entry.program.statements)?;
     for (name, unit) in &checked.modules {
+        if unit.program.statements.iter().all(|statement| {
+            matches!(
+                statement.kind,
+                StmtKind::Import(_)
+                    | StmtKind::Function(_)
+                    | StmtKind::Class(_)
+                    | StmtKind::Type(_)
+                    | StmtKind::TypePrototype { .. }
+                    | StmtKind::State(_)
+                    | StmtKind::Effect(_)
+                    | StmtKind::Model(_)
+            )
+        }) {
+            continue;
+        }
         catalog.insert(
             name,
             format!("{name}.__init"),
@@ -375,6 +390,7 @@ pub(crate) fn lower(checked: &CheckedProgram) -> Result<Lowered> {
     for name in checked.modules.keys() {
         order(name, checked, &mut visiting, &mut ordered);
     }
+    ordered.retain(|name| catalog.definitions.contains_key(name));
     catalog.insert(
         entry_module,
         "__pear_entry".into(),

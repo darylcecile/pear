@@ -1,0 +1,72 @@
+module std.data
+import pear.runtime.data as runtime
+
+export class DataError {
+  construct(message: String) {}
+}
+
+export class EndOfIteration {
+  construct(message: String) {}
+}
+
+export class RefinementError {
+  construct(message: String) {}
+}
+
+export type Iterator[T] = runtime.Iterator[T]
+
+export fn sort[T](items: List[T]) -> List[T] {
+  runtime.sort(items)
+}
+
+export fn range(begin: Int, end: Int) -> List[Int] {
+  runtime.range(begin, end)
+}
+
+export fn list[T]() -> List[T] {
+  runtime.list[T]()
+}
+
+export fn map[K, V]() -> Map[K, V] {
+  runtime.map[K, V]()
+}
+
+export fn set[T]() -> Set[T] {
+  runtime.set[T]()
+}
+
+export fn contains[T, K](items: T, key: K) -> Bool {
+  runtime.contains(items, key)
+}
+
+export fn get[K, V](items: Map[K, V], key: K) -> V fails DataError {
+  try runtime.get(items, key)
+}
+
+export fn put[K, V](mut items: Map[K, V], key: K, value: V) {
+  runtime.put(mut items, key, value)
+}
+
+export fn keys[K, V](items: Map[K, V]) -> List[K] {
+  runtime.keys(items)
+}
+
+export fn values[K, V](items: Map[K, V]) -> List[V] {
+  runtime.values(items)
+}
+
+export fn iterator[T](items: List[T]) -> Iterator[T] {
+  runtime.iterator(items)
+}
+
+export fn next[T](mut iterator: Iterator[T]) -> T fails EndOfIteration {
+  try runtime.next(mut iterator)
+}
+
+export fn bytes(text: String) -> Bytes {
+  text.bytes()
+}
+
+export fn text(bytes: Bytes) -> String fails DataError {
+  try runtime.text(bytes)
+}

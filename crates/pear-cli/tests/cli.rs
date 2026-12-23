@@ -48,6 +48,53 @@ fn help_and_version_have_no_compilation_side_effects() {
 }
 
 #[test]
+fn copied_cli_loads_packaged_standard_sources_outside_the_checkout_cwd() {
+    let fixture = Fixture::new();
+    let binary = fixture.0.join("installed-pear");
+    fs::copy(env!("CARGO_BIN_EXE_pear"), &binary).unwrap();
+    fixture.write(
+        "main.pr",
+        r#"
+    import std.maths as maths
+    import std.data as data
+    log(try maths.sqrt(9.0))
+    log("green pear".replace("green", "ripe"))
+    log(try data.text("pear".bytes()))
+    "#,
+    );
+    let output = Command::new(&binary)
+        .args(["run", "main.pr", "--json", "--cache-dir", "cache"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report = json(&output);
+    assert_eq!(report["stdout"], "3\nripe pear\npear\n");
+    let compiled = report["execution"]["compiled_functions"]
+        .as_array()
+        .unwrap();
+    for name in [
+        "std.maths.sqrt",
+        "std.data.text",
+        "String.replace",
+        "String.bytes",
+    ] {
+        assert!(compiled.iter().any(|value| value == name), "{name}");
+    }
+    if let Some(directory) = std::env::var_os("GROUNDWORK_EVIDENCE_DIR") {
+        fs::write(
+            Path::new(&directory).join("packaged-stdlib.json"),
+            serde_json::to_vec_pretty(&report).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn invalid_arguments_are_usage_errors_in_text_and_json() {
     for (arguments, expected) in [
         (vec!["unknown"], "Unknown command"),

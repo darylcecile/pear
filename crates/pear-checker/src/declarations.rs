@@ -2,30 +2,6 @@ use crate::*;
 
 impl Checker {
     pub(crate) fn collect_declarations(&mut self, units: &BTreeMap<String, ModuleUnit>) {
-        for (effect, operations) in self.effects.clone() {
-            let module = effect
-                .rsplit_once('.')
-                .map(|(module, _)| module)
-                .unwrap_or("std")
-                .to_owned();
-            self.definitions.insert(
-                effect.clone(),
-                Definition {
-                    exported: true,
-                    module,
-                    kind: DefinitionKind::Effect,
-                },
-            );
-            for (name, mut operation) in operations {
-                operation.uses.insert(effect.clone());
-                let canonical = if name.starts_with(&format!("{effect}.")) {
-                    name
-                } else {
-                    format!("{effect}.{name}")
-                };
-                self.result.functions.insert(canonical, operation);
-            }
-        }
         for (module, unit) in units {
             self.module = module.clone();
             self.namespaces.entry(module.clone()).or_default();
@@ -157,19 +133,26 @@ impl Checker {
     }
 
     fn add_definition(&mut self, name: String, exported: bool, kind: DefinitionKind, span: &Span) {
-        if self
-            .definitions
-            .insert(
-                name.clone(),
-                Definition {
-                    exported,
-                    module: self.module.clone(),
-                    kind,
-                },
-            )
-            .is_some()
-        {
+        if let Some(previous) = self.definitions.insert(
+            name.clone(),
+            Definition {
+                exported,
+                module: self.module.clone(),
+                kind,
+            },
+        ) {
             self.error("P112", format!("Duplicate declaration `{name}`."), span);
+            if self.emit && self.trusted_modules.contains(&previous.module) {
+                self.result
+                    .diagnostics
+                    .last_mut()
+                    .unwrap()
+                    .notes
+                    .push(format!(
+                        "`{name}` is already defined by the bundled `{}` module.",
+                        previous.module
+                    ));
+            }
         }
     }
 
@@ -180,6 +163,16 @@ impl Checker {
                 let StmtKind::Import(import) = &statement.kind else {
                     continue;
                 };
+                if (import.module == "pear.runtime" || import.module.starts_with("pear.runtime."))
+                    && !self.trusted_modules.contains(module)
+                {
+                    self.error(
+                        "P111",
+                        "Runtime primitives are private to the bundled standard library.",
+                        &statement.span,
+                    );
+                    continue;
+                }
                 let prefix = format!("{}.", import.module);
                 let known = units.contains_key(&import.module)
                     || self
@@ -244,7 +237,9 @@ impl Checker {
                 }
             }
         }
-        for (module, unit) in units {
+        let mut prototype_units = units.iter().collect::<Vec<_>>();
+        prototype_units.sort_by_key(|(module, _)| !self.trusted_modules.contains(*module));
+        for (module, unit) in prototype_units {
             self.module = module.clone();
             for statement in &unit.program.statements {
                 if let StmtKind::TypePrototype {
@@ -271,6 +266,7 @@ impl Checker {
 
     pub(crate) fn known_symbol(&self, name: &str) -> bool {
         name == "std.data.RefinementError"
+            || pear_runtime::primitive_type(name).is_some()
             || self.definitions.contains_key(name)
             || self.result.functions.contains_key(name)
             || self.effects.contains_key(name)
@@ -403,9 +399,10 @@ impl Checker {
                         self.generics.extend(class.type_parameters.iter().cloned());
                     }
                     let mut ty = self.function_signature(&function);
-                    if self.fields.contains_key(parent) || parent == "String" {
-                        let receiver = if parent == "String" {
-                            Type::String
+                    let primitive = matches!(parent, "String" | "Int" | "Nat" | "Bool");
+                    if self.fields.contains_key(parent) || primitive {
+                        let receiver = if primitive {
+                            Type::named(parent)
                         } else {
                             let args = self
                                 .definitions
@@ -691,6 +688,17 @@ impl Checker {
         };
         self.visible(&canonical, &annotation.span);
         self.dependency(&canonical);
+        if let Some((arity, ty)) = pear_runtime::primitive_type(&canonical) {
+            if arguments.len() != arity {
+                self.error(
+                    "P101",
+                    "Wrong number of runtime type arguments.",
+                    &annotation.span,
+                );
+                return Type::Unknown;
+            }
+            return substitute(&ty, &["T".into()].into_iter().zip(arguments).collect());
+        }
         match self
             .definitions
             .get(&canonical)

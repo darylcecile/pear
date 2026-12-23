@@ -1,0 +1,8 @@
+let day = try datetime_utc(2024, 2, 28)
+let meeting = try (try day.add_days(1)).with_time(9, 30)
+let reminder = try meeting.add_minutes(-15)
+
+log(try meeting.to_string())
+log(try reminder.to_string())
+log(try day.to_string())
+log(try reminder.milliseconds_until(meeting))

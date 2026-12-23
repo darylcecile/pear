@@ -156,7 +156,8 @@ For the complete module examples, resolve `learning.quiz` to
 `learning/quiz.pr` below the entry file's directory.
 This path rule is an implementation choice.
 It is not a package registry or dependency manager.
-The standard-library resolver supplies `std.files`.
+The standard-library resolver loads the bundled [Pear modules](standard-library.md#read-the-source).
+The compiler checks and compiles their source bodies.
 
 Examples: [alias import](../examples/modules/alias.pr),
 [named import](../examples/modules/named.pr), and
@@ -225,17 +226,19 @@ exercise constructor transfers and destructor identity.
 `prototype String { ... }` has a different purpose.
 It declares methods for an existing type.
 `self` names the receiver.
-The standard library supplies the runtime operation in this example:
+The [standard prelude](../stdlib/prelude.pr) uses this pattern to define
+`String.replace` and `String.bytes` in Pear.
+You can add a different method:
 
 ```pear
 prototype String {
-  fn replace(search: String, replacement: String) -> String {
-    return string_replace_first(self, search, replacement)
+  fn emphasize() -> String {
+    self + "!"
   }
 }
 ```
 
-`replace` changes the first literal match in a new string.
+The supplied `replace` method changes the first literal match in a new string.
 It leaves the receiver unchanged.
 It does not use a regular expression.
 The runtime contract treats an empty search as the first empty match.

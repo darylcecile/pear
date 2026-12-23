@@ -536,6 +536,10 @@ impl Checker {
 
     fn member(&mut self, expression: &Expr, value: &Expr, name: &str, read: bool) -> Type {
         if let Some(path) = expression_path(expression)
+            && self
+                .environment
+                .get(path.split('.').next().unwrap())
+                .is_none()
             && let Some(canonical) = self.canonical(&path)
             && self.known_symbol(&canonical)
         {
@@ -710,13 +714,17 @@ impl Checker {
             return Type::Unknown;
         };
         let mut function = *function;
-        let starts_thread = function.call_contracts.contains("std.concurrency.thread");
-        let joins_thread = function.call_contracts.contains("std.concurrency.join");
+        let starts_thread = function.call_contracts.contains(call_contracts::THREAD);
+        let joins_thread = function.call_contracts.contains(call_contracts::JOIN);
+        let forwarding_lifecycle = self
+            .context
+            .as_ref()
+            .is_some_and(|context| context.forwarding_lifecycle);
         let previous_spawning = self.spawning;
         if starts_thread {
             if let Some(group) = self.task_scopes.last() {
                 self.task_groups.insert(expression.id.0, *group);
-            } else {
+            } else if !forwarding_lifecycle {
                 self.error(
                     "P205",
                     "Thread requires an active task scope.",
@@ -805,8 +813,27 @@ impl Checker {
             && parameters
                 .first()
                 .is_some_and(|parameter| parameter.name == "self")
-            && !matches!(&value.kind, ExprKind::Name(name) if self.environment.get(name).is_none()
-                && (name == "String" || self.canonical(name).is_some()))
+            && !expression_path(value).is_some_and(|path| {
+                let head = path.split('.').next().unwrap();
+                self.environment.get(head).is_none()
+                    && (matches!(path.as_str(), "String" | "Int" | "Nat" | "Bool")
+                        || self.result.modules.contains_key(&path)
+                        || self
+                            .namespaces
+                            .get(&self.module)
+                            .is_some_and(|namespace| namespace.aliases.contains_key(&path))
+                        || self.canonical(&path).is_some_and(|canonical| {
+                            self.definitions.get(&canonical).is_some_and(|definition| {
+                                matches!(
+                                    definition.kind,
+                                    DefinitionKind::Class(_)
+                                        | DefinitionKind::Alias(_)
+                                        | DefinitionKind::Effect
+                                        | DefinitionKind::State(_)
+                                )
+                            })
+                        }))
+            })
         {
             let receiver = parameters.remove(0);
             let actual = self.place_type(value);
@@ -940,14 +967,23 @@ impl Checker {
             }
         }
         for contract in &function.call_contracts {
-            self.check_builtin_bounds(Some(contract), &substitutions, arguments, &expression.span);
+            self.check_builtin_bounds(
+                Some(contract),
+                canonical.as_deref(),
+                &substitutions,
+                arguments,
+                &expression.span,
+            );
         }
         if self.spawning.is_none() {
             self.environment
                 .loans
                 .retain(|loan| loan.borrower != call_identity);
         }
-        if joins_thread && let Some(argument) = arguments.first() {
+        if joins_thread
+            && !forwarding_lifecycle
+            && let Some(argument) = arguments.first()
+        {
             self.finish_task(&argument.value);
             if self.linear_type(&substitute(&function.returns, &substitutions)) {
                 let loans = self
@@ -1315,6 +1351,8 @@ impl Checker {
             dependencies: BTreeSet::new(),
             captures: BTreeMap::new(),
             inferred_return: None,
+            inferred_contracts: BTreeSet::new(),
+            forwarding_lifecycle: false,
         });
         let outcome = self.check_block(body, false);
         if outcome.falls_through
@@ -1339,6 +1377,7 @@ impl Checker {
         }
         function.uses = context.observed_uses;
         function.fails = context.observed_fails.into_iter().collect();
+        function.call_contracts.extend(context.inferred_contracts);
         let parameters = parameters
             .iter()
             .map(|parameter| &parameter.name)

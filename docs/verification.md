@@ -74,6 +74,9 @@ Do not call it after a separate proof search to measure proof reuse.
 
 Fingerprints use SHA-256 and normalized syntax. They omit NodeIds and source
 positions. Type, body, proof, and target-specific code keys are separate.
+Bundled Pear library bodies use the same dependency queries as application code.
+Prototype queries use their checked canonical target, such as `String.replace`.
+An edit to that body invalidates dependent caller code for each target.
 `IncrementalCache::fingerprints` supplies code inputs to a backend. A matching
 code hash alone does not claim that a compiled artifact was reused.
 These dependency hashes do not include compiler options, toolchain identity,

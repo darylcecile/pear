@@ -54,9 +54,14 @@ Internal identity reference counts are not a tracing collector.
 
 ## Libraries and platforms
 
-`crates/pear-runtime/src/lib.rs` owns typed signatures and explicit effect metadata.
+`stdlib/std/*.pr` owns the public module declarations and function bodies.
+`stdlib/prelude.pr` owns the public String prototype methods.
+`crates/pear-runtime/src/lib.rs` embeds these sources and describes only typed
+internal operations and core builtins.
 `docs/standard-library.md` specifies arguments, units, errors, and platform limits.
-All minimum module operations call the real runtime implementation.
+Public Pear functions call the real runtime implementation through internal
+operations or the Files effect. The backend source-library tests exercise
+these compiled wrappers; native C tests alone do not verify that layer.
 Filesystem tests use files under the driver's private working directory.
 Network tests use local listening sockets bound to loopback.
 Crypto vectors exercise OpenSSL SHA-256 and RFC 4231 HMAC.

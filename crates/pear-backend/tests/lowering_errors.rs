@@ -46,13 +46,22 @@ fn fails(program: &CheckedProgram, message: &str) {
 #[test]
 fn stale_checked_metadata_never_guesses_missing_canonical_names() {
     let mut missing = checked("log(1)");
-    missing.symbols.clear();
+    let ExprKind::Call { callee, .. } = &expression(&mut missing).kind else {
+        unreachable!()
+    };
+    let id = callee.id;
+    missing.symbols.remove(&id);
     fails(&missing, "canonical symbol");
     let mut missing = checked("var n=1\nn=2");
-    missing.symbols.clear();
+    let StmtKind::Assignment { target, .. } = &missing.entry.program.statements[1].kind else {
+        unreachable!()
+    };
+    let id = target.id;
+    missing.symbols.remove(&id);
     fails(&missing, "assignment");
     let mut missing = checked("prototype String {fn number()->Int {4}}");
-    missing.symbols.clear();
+    let id = missing.entry.program.statements[0].id;
+    missing.symbols.remove(&id);
     fails(&missing, "canonical target");
     let mut missing = checked(
         "effect E {fn read()->Int}\nclass P {fn read()->Int {1}}\nprovide E=P() {log(E.read())}",

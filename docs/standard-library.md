@@ -1,8 +1,37 @@
 # Standard library
 
-The compiler uses Rust type metadata in `pear-runtime`.
-Compiled native code calls `runtime/pear_runtime.c`.
+The public standard library is written in Pear.
+The compiler parses, checks, and compiles these modules like application modules.
+Their bodies call typed internal operations.
+Rust metadata describes those internal operations, not the public module APIs.
+The internal operations call `runtime/pear_runtime.c`.
 The runtime does not evaluate source code or an AST.
+
+## Read the source
+
+| Area | Pear source |
+| --- | --- |
+| Int, Nat, Bool, String, and DateTime values | [prelude.pr](../stdlib/prelude.pr) |
+| Filesystem and the Files effect | [files.pr](../stdlib/std/files.pr) |
+| Maths and generic functions | [maths.pr](../stdlib/std/maths.pr) |
+| Network resources | [net.pr](../stdlib/std/net.pr) |
+| Data and collections | [data.pr](../stdlib/std/data.pr) |
+| Time | [temporal.pr](../stdlib/std/temporal.pr) |
+| Tasks and locks | [concurrency.pr](../stdlib/std/concurrency.pr) |
+| Secure-library operations | [crypto.pr](../stdlib/std/crypto.pr) |
+
+Start with `module`, `import`, and `export fn` in `maths.pr`.
+Read `files.pr` for an effect declaration and a function that uses it.
+Read `prelude.pr` for primitive type prototypes and their `self` receiver.
+String storage remains native. Its public methods are Pear functions.
+The `pear.runtime.*` imports are private to the bundled library.
+Applications use the public `std.*` modules and String methods.
+
+The compiler embeds these source files when it is built.
+An installed CLI does not need a `stdlib` directory in the working directory.
+The sources keep stable `stdlib/` diagnostic paths.
+Changing a library body changes its checked and compiled cache inputs.
+Public function values call the same compiled bodies as direct calls.
 
 Import a module with an alias. For example:
 
@@ -17,6 +46,48 @@ An omitted parameter mode means `ref`.
 `take` transfers its owner.
 `T fails E` returns `Ok(T)` or `Err(E)`.
 The tables below show the success type and the error type separately.
+
+## Value methods
+
+The prelude supplies these methods without an import.
+Each method returns a value. It does not change its receiver.
+Use `try` or `match` when a method can fail.
+See the executable [beginner example](../examples/beginner_values.pr).
+
+| Type | Methods | Result |
+| --- | --- | --- |
+| `Int`, `Nat` | `is_zero()`, `is_positive()`, `is_even()`, `is_odd()` | `Bool` |
+| `Int` | `is_negative()` | `Bool` |
+| `Int`, `Nat` | `min(other)`, `max(other)` | The same numeric type |
+| `Int`, `Nat` | `clamp(minimum, maximum)` | The same numeric type; fails `std.maths.MathError` |
+| `Int`, `Nat`, `Bool` | `to_string()` | `String` |
+| `Int` | `to_nat()` | `Nat`; fails `std.data.DataError` |
+| `Nat` | `to_int()` | `Int`; fails `std.data.DataError` |
+| `Bool` | `negated()` | `Bool` |
+| `Bool` | `to_int()`, `to_nat()` | `Int` or `Nat` |
+
+`min`, `max`, and `clamp` take arguments of the receiver's type.
+Clamp limits the result to the inclusive bounds.
+Reversed bounds return `Err(MathError)`.
+Negative odd integers satisfy `is_odd()`.
+These predicates and bounds methods do not negate the receiver.
+They work at both numeric extremes.
+
+`Int` ranges from -9223372036854775808 to 9223372036854775807.
+`Nat` ranges from 0 to 18446744073709551615.
+Converting a negative `Int` to `Nat` returns `Err(DataError)`.
+Converting a `Nat` above the maximum `Int` returns `Err(DataError)`.
+Conversions do not wrap or truncate.
+Numeric `to_string()` produces decimal digits, with a minus sign when needed.
+Bool conversions produce `true`/`false` text or the numbers 1/0.
+
+```pear
+let score: Int = 107
+log(try score.clamp(0, 100))
+log(score)
+```
+
+This prints `100`, then `107`. The method does not change `score`.
 
 ## Strings and bytes
 
@@ -41,11 +112,71 @@ Replacement changes the first literal match only.
 An empty search inserts the replacement once at the start.
 The receiver does not change.
 
+### String methods
+
+| Method | Result | Error |
+| --- | --- | --- |
+| `length()` | `Nat` | — |
+| `is_empty()` | `Bool` | — |
+| `contains(search: String)` | `Bool` | — |
+| `starts_with(prefix: String)`, `ends_with(suffix: String)` | `Bool` | — |
+| `trim()` | `String` | — |
+| `split(separator: String)` | `List[String]` | `std.data.DataError` |
+| `repeated(count: Nat)` | `String` | `std.data.DataError` |
+| `to_ascii_lowercase()`, `to_ascii_uppercase()` | `String` | — |
+| `to_int()`, `to_nat()`, `to_bool()` | `Int`, `Nat`, or `Bool` | `std.data.DataError` |
+
+`length()` counts Unicode scalar values, like `len`.
+It does not count UTF-8 bytes or visible grapheme clusters.
+For example, `"é🫐"` has length 2.
+Search, prefix, and suffix checks use literal, case-sensitive text.
+An empty search, prefix, or suffix matches.
+
+`trim()` removes ASCII space, tab, line feed, carriage return, vertical tab,
+and form feed from both ends.
+It preserves internal whitespace and non-ASCII whitespace, including no-break space.
+The ASCII case methods change only `A`–`Z` or `a`–`z`.
+They preserve all other Unicode characters.
+They do not perform Unicode case folding or locale-specific conversion.
+
+`split()` keeps empty fields, including a field after a trailing separator.
+For example, `"pear,,plum,"` split on `","` has four fields.
+An empty receiver with a nonempty separator gives one empty field.
+An empty separator returns `Err(DataError)`.
+`repeated(0)` and repeating an empty string return an empty string.
+The name is `repeated`, because `repeat` is a language keyword.
+A result whose byte length plus its terminator cannot fit the host address
+space returns `Err(DataError)`.
+A genuine allocation failure is a fatal runtime error.
+
+String conversions accept only these complete forms:
+
+- `to_int()`: an optional `+` or `-`, then one or more ASCII digits.
+- `to_nat()`: one or more ASCII digits, without a sign.
+- `to_bool()`: exactly `true` or `false`.
+
+Whitespace, separators, fractional values, and numeric overflow return `Err(DataError)`.
+Use `trim()` explicitly if input may contain surrounding ASCII whitespace.
+
+## DateTime
+
+The prelude supplies a real Pear `DateTime` class and UTC factory functions.
+No import is needed.
+Use `datetime(...)`, `datetime_now()`, `datetime_utc(...)`, or
+`datetime_from_unix_milliseconds(...)` to create validated values.
+Its prototype methods read components, replace dates or times, add signed
+amounts, and compare values without changing the receiver.
+Failures use `std.temporal.TimeError`.
+
+Read the [DateTime guide](datetime.md) for examples, boundaries, and the
+unchecked low-level constructor contract.
+
 ## Filesystem
 
 `std.files.Files` is an explicit effect.
 Use `import std.files.{Files, FileError}` to import the effect and its error.
-The `std.files.read` form is an alias for `Files.read`.
+The `std.files.read` function calls `Files.read` from its Pear body.
+It uses the active provider. Without an override, it uses the native provider.
 Each operation below can fail with `std.files.FileError`.
 
 | Operation | Signature |
@@ -123,7 +254,7 @@ An explicit second close returns an error.
 | Operation | Signature | Error |
 | --- | --- | --- |
 | `std.data.sort` | `(items: List[T]) -> List[T]` | Context failure for unordered elements |
-| `std.data.range` | `(start: Int, end: Int) -> List[Int]` | Context failure on allocation |
+| `std.data.range` | `(begin: Int, end: Int) -> List[Int]` | Context failure on allocation |
 | `std.data.list` | `() -> List[T]` | — |
 | `std.data.map` | `() -> Map[K,V]` | — |
 | `std.data.set` | `() -> Set[T]` | — |
@@ -165,6 +296,8 @@ Each operation can fail with `std.temporal.TimeError`.
 | `std.temporal.sleep` | `(milliseconds: Nat) -> Unit` |
 | `std.temporal.format` | `(unix_milliseconds: Int) -> String` |
 | `std.temporal.parse` | `(timestamp: String) -> Int` |
+| `std.temporal.parts` | `(unix_milliseconds: Int) -> List[Int]` |
+| `std.temporal.from_parts` | `(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, millisecond: Int) -> Int` |
 
 `now` returns milliseconds since the Unix epoch.
 `monotonic` returns milliseconds from the host's monotonic clock.
@@ -177,6 +310,11 @@ Parsing accepts that form or UTC without the fractional part.
 Years must be from 0000 to 9999.
 Invalid calendar dates and leap-second fields return errors.
 No local timezone conversion occurs.
+`parts` returns year, month, day, hour, minute, second, and millisecond in that order.
+`from_parts` validates these components and returns Unix milliseconds.
+Both use the same calendar bounds as parsing and formatting.
+They handle negative epochs without truncating them into the next day.
+The DateTime source uses these operations instead of parsing formatted strings.
 
 ## Concurrency
 
@@ -328,7 +466,36 @@ It does not substitute fake success or sequential tasks.
 
 ## Verification
 
-Run the native tests and C coverage check:
+Run the compiled public-library tests:
+
+```sh
+cargo test -p pear-backend --test stdlib
+cargo test -p pear-cli --test cli copied_cli_loads_packaged_standard_sources
+```
+
+For a change to the beginner methods, use the focused case:
+
+```sh
+cargo test -p pear-backend --test stdlib beginner_prototypes
+```
+
+It compiles the beginner example and method boundary cases on all three targets.
+The saved `beginner-prototypes.json` contains the source, output, and executed
+prelude entries.
+
+These tests execute Pear wrappers through ORC, native code, and WASI.
+They use local files and loopback sockets.
+They check compiled function identities and first-class function values.
+The native journey inventories every exported function, prototype method,
+and error constructor in the loaded library sources.
+It requires each entry to appear in the ORC execution record.
+It records bodyless types and effects separately.
+This is function-entry evidence. It is not Pear line or branch coverage.
+A controlled checked-body edit changes execution with the same artifact cache.
+The edit covers a module function and a String prototype method.
+WASI tests require explicit errors for unavailable services.
+
+Run the native runtime tests and C coverage check:
 
 ```sh
 bash .groundwork/scripts/check-runtime.sh
@@ -347,4 +514,5 @@ The coverage gate includes every `runtime/*.c` implementation file.
 It requires at least 95 percent line coverage for each file.
 Branch and function results are also retained.
 The Rust metadata gate measures `crates/pear-runtime/src` separately.
+Runtime-only tests do not establish that the public Pear wrappers execute.
 See [the runtime verification guide](../.groundwork/guides/runtime.md).

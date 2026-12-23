@@ -278,7 +278,7 @@ impl Checker {
 
     pub(crate) fn compatible(&self, expected: &Type, actual: &Type) -> bool {
         if expected == actual
-            || matches!(expected, Type::Unknown | Type::Variable(_))
+            || matches!(expected, Type::Unknown)
             || matches!(actual, Type::Unknown | Type::Never)
         {
             return true;

@@ -1,0 +1,39 @@
+module std.files
+
+export class FileError {
+  construct(message: String) {}
+}
+
+// Calls use the lexical provider, or the native Files provider by default.
+export effect Files {
+  fn read(path: String) -> String fails FileError
+  fn write(path: String, content: String) fails FileError
+  fn exists(path: String) -> Bool fails FileError
+  fn list(path: String) -> List[String] fails FileError
+  fn remove(path: String) fails FileError
+  fn mkdir(path: String) fails FileError
+}
+
+export fn read(path: String) -> String uses Files fails FileError {
+  try Files.read(path)
+}
+
+export fn write(path: String, content: String) uses Files fails FileError {
+  try Files.write(path, content)
+}
+
+export fn exists(path: String) -> Bool uses Files fails FileError {
+  try Files.exists(path)
+}
+
+export fn list(path: String) -> List[String] uses Files fails FileError {
+  try Files.list(path)
+}
+
+export fn remove(path: String) uses Files fails FileError {
+  try Files.remove(path)
+}
+
+export fn mkdir(path: String) uses Files fails FileError {
+  try Files.mkdir(path)
+}

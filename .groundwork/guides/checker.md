@@ -4,8 +4,22 @@
 
 `pear_checker::load_modules` resolves declared module paths below the entry
 directory and caller search paths. It parses each dependency once. The loader
-preserves module declarations and source spans. Standard names use the runtime
-signature catalogue, not fabricated source modules.
+preserves module declarations and source spans. Standard imports load embedded
+Pear sources from `stdlib/std/`. `stdlib/prelude.pr` supplies ordinary Int, Nat,
+Bool, and String prototypes plus the DateTime class and its factories. Direct
+`check` clients receive the same standard dependencies and prelude even when
+they do not call the filesystem loader.
+The loader uses stable `stdlib/...` diagnostic paths and does not consult the
+working directory for standard sources. Only exact bundled source units can
+import `pear.runtime.*`. A declared module name alone grants no permission.
+The prelude imports the source DataError, MathError, and Temporal definitions. Its native
+conversion helpers retain declared failures. Primitive methods have checked
+`self` parameters, including static calls and callable aliases.
+Every exported top-level prelude declaration is an implicit fallback name.
+Local declarations, lexical values, and explicit imports take precedence.
+Private prelude helpers stay private. Resolution records the ordinary canonical
+symbol and dependency, so implicit factories follow the same cache and callable
+contracts as explicit imports.
 
 `pear_checker::check` preserves the input AST and its node IDs. It builds
 canonical declarations, resolves types and imports, computes private effect and
@@ -76,13 +90,19 @@ Only the actual Replay descriptor uses the runtime validation path.
 
 Mutable parameters require invariant place types. A compound assignment must
 prove its complete result satisfies the refinement, or explicitly check it.
-Runtime-owned builtin bounds reject unsupported numeric and ordered domains
-and implicit copies of linear collection elements. Callable types preserve
-these contracts through aliases and branches. `abs` widens refined numeric
-input to its base numeric result.
+Runtime primitive bounds reject unsupported numeric and ordered domains and
+implicit copies of linear collection elements. Source wrappers infer these
+requirements for their own type parameters. Callable types retain the inferred
+requirements through aliases and branches. Generic parameters are not wildcard
+result types: a body must return the declared generic type, not an arbitrary
+concrete or unrelated generic type. `abs` widens refined numeric input to its
+base numeric result.
 
-`std.concurrency.thread` infers the result of a pure, nonfailing zero-argument
-callback. It requires an active scope and retains capture loans until join.
+`std.concurrency.thread` is a source wrapper. Its `Callback[T]` alias denotes a
+pure, nonfailing zero-argument callable. It requires an active scope and retains
+capture loans until join. Only a complete, parameter-for-parameter forwarding
+body can transfer the task primitive's caller-scope contract. Other functions
+cannot return their local task handles.
 `join` consumes a linear outcome once and releases completed task loans.
 Stored callable values retain their capture contracts through aliases and
 generic class fields. Nested calls release only their own temporary loans.
@@ -108,3 +128,4 @@ safety. The shared architecture and language decisions remain authoritative:
 - [Architecture](architecture.md)
 - [Language gaps](../decisions/language-gaps.md)
 - [Checked call contracts](../decisions/checker-call-contracts.md)
+- [Source standard library](../decisions/source-standard-library.md)

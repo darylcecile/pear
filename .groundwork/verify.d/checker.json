@@ -3,7 +3,7 @@
     "checker-tests": {
       "command": "cargo test -p pear-checker",
       "expect": "Module, type, ownership, effect, refinement, and typestate checks accept valid programs and diagnose invalid programs.",
-      "paths": ["crates/pear-checker/**", "examples/**"],
+      "paths": ["crates/pear-checker/**", "crates/pear-runtime/**", "stdlib/**", "examples/**"],
       "covers": ["semantic-checker"],
       "kind": "constraint"
     },
@@ -16,7 +16,7 @@
     "checker-coverage": {
       "command": "bash .groundwork/scripts/check-checker-coverage.sh",
       "expect": "All checker implementation source meets at least 95 percent line and region coverage without source exclusions.",
-      "paths": ["crates/pear-checker/**", ".groundwork/scripts/check-checker-coverage.sh"],
+      "paths": ["crates/pear-checker/**", "crates/pear-runtime/**", "stdlib/**", ".groundwork/scripts/check-checker-coverage.sh"],
       "covers": ["semantic-checker"],
       "artifacts": ["report.txt", "coverage.json", "annotated.txt"],
       "kind": "constraint"
@@ -25,7 +25,7 @@
   "behaviours": {
     "semantic-checker": {
       "description": "Resolve Pear programs and enforce static language safety before execution.",
-      "paths": ["crates/pear-checker/**"],
+      "paths": ["crates/pear-checker/**", "stdlib/**"],
       "entry": "pear_checker::check",
       "guide": ".groundwork/guides/checker.md"
     }

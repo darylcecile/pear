@@ -14,8 +14,84 @@ static void capability(PearContext *context, const char *name, size_t count, Pea
 static PearValue *provided_number(PearContext *context, size_t count, PearValue *const *args) {
     (void)context; (void)args; assert(count == 1); return pear_nat(42);
 }
+static void prelude(PearContext *context) {
+    PearFrame *frame = pear_frame_new(context);
+    #define OWN(value) pear_frame_track(frame, (value))
+    #define STR(value) OWN(pear_string(value, strlen(value)))
+    #define CALL(name, ...) OWN(pear_builtin(context, name, sizeof((PearValue *[]){__VA_ARGS__}) / sizeof(PearValue *), (PearValue *[]){__VA_ARGS__}))
+    PearValue *result = CALL("pear.runtime.convert.parse_int", STR("-9223372036854775808"));
+    assert(pear_result_is_ok(context, result) && pear_as_int(context, pear_result_value(context, result)) == INT64_MIN);
+    result = CALL("pear.runtime.convert.parse_nat", STR("18446744073709551615"));
+    assert(pear_result_is_ok(context, result) && pear_as_nat(context, pear_result_value(context, result)) == UINT64_MAX);
+    result = CALL("pear.runtime.convert.nat_to_int", OWN(pear_nat(UINT64_MAX)));
+    assert(!pear_result_is_ok(context, result));
+    result = CALL("pear.runtime.convert.parse_nat", STR("+1"));
+    assert(!pear_result_is_ok(context, result));
+    result = CALL("pear.runtime.convert.int_to_string", OWN(pear_int(INT64_MIN)));
+    assert(!strcmp(pear_as_string(context, result, NULL), "-9223372036854775808"));
+    result = CALL("pear.runtime.convert.nat_to_string", OWN(pear_nat(UINT64_MAX)));
+    assert(!strcmp(pear_as_string(context, result, NULL), "18446744073709551615"));
+    result = CALL("pear.runtime.convert.int_to_nat", OWN(pear_int(42)));
+    assert(pear_result_is_ok(context, result) && pear_as_nat(context, pear_result_value(context, result)) == 42);
+    assert(pear_as_bool(context, CALL("pear.runtime.string.starts_with", STR("épear🍐"), STR("é"))));
+    assert(pear_as_bool(context, CALL("pear.runtime.string.ends_with", STR("épear🍐"), STR("🍐"))));
+    assert(pear_as_bool(context, OWN(pear_binary(context, "in", STR("ear"), STR("pear🍐")))));
+    result = CALL("pear.runtime.string.trim", STR(" \tÉ PEAR🍐\n"));
+    result = CALL("pear.runtime.string.ascii_lowercase", result);
+    assert(!strcmp(pear_as_string(context, result, NULL), "É pear🍐"));
+    result = CALL("pear.runtime.string.ascii_uppercase", STR("é pear🍐"));
+    assert(!strcmp(pear_as_string(context, result, NULL), "é PEAR🍐"));
+    result = CALL("pear.runtime.string.split", STR("é,🍐,"), STR(","));
+    assert(pear_result_is_ok(context, result) && pear_length(context, pear_result_value(context, result)) == 3);
+    result = CALL("pear.runtime.string.split", STR("pear"), STR(""));
+    assert(!pear_result_is_ok(context, result));
+    result = CALL("pear.runtime.string.repeated", STR("é"), OWN(pear_nat(2)));
+    assert(pear_result_is_ok(context, result) && !strcmp(pear_as_string(context, pear_result_value(context, result), NULL), "éé"));
+    result = CALL("pear.runtime.string.repeated", STR("x"), OWN(pear_nat(UINT64_MAX)));
+    assert(!pear_result_is_ok(context, result));
+    assert(!pear_context_failed(context)); pear_frame_free(frame);
+    #undef OWN
+    #undef STR
+    #undef CALL
+}
+static void calendar_values(PearContext *context) {
+    PearFrame *frame = pear_frame_new(context);
+    #define OWN(value) pear_frame_track(frame, (value))
+    #define NUM(value) OWN(pear_int(value))
+    #define STR(value) OWN(pear_string(value, strlen(value)))
+    #define CALL(name, ...) OWN(pear_builtin(context, name, sizeof((PearValue *[]){__VA_ARGS__}) / sizeof(PearValue *), (PearValue *[]){__VA_ARGS__}))
+    PearValue *result = CALL("std.temporal.from_parts", NUM(0), NUM(1), NUM(1), NUM(0), NUM(0), NUM(0), NUM(0));
+    assert(pear_result_is_ok(context, result) && pear_as_int(context, pear_result_value(context, result)) == INT64_C(-62167219200000));
+    result = CALL("std.temporal.from_parts", NUM(9999), NUM(12), NUM(31), NUM(23), NUM(59), NUM(59), NUM(999));
+    assert(pear_result_is_ok(context, result) && pear_as_int(context, pear_result_value(context, result)) == INT64_C(253402300799999));
+    result = CALL("std.temporal.parts", NUM(-1));
+    assert(pear_result_is_ok(context, result));
+    const PearValue *parts = pear_result_value(context, result);
+    const int64_t expected[] = {1969, 12, 31, 23, 59, 59, 999};
+    assert(pear_length(context, parts) == 7);
+    for (size_t i = 0; i < 7; ++i)
+        assert(pear_as_int(context, pear_index(context, parts, OWN(pear_nat(i)))) == expected[i]);
+    result = CALL("std.temporal.from_parts", NUM(1900), NUM(2), NUM(29), NUM(0), NUM(0), NUM(0), NUM(0));
+    assert(!pear_result_is_ok(context, result));
+    result = CALL("std.temporal.parse", STR("0000-02-29T00:00:00Z"));
+    assert(pear_result_is_ok(context, result));
+    result = CALL("std.temporal.format", (PearValue *)pear_result_value(context, result));
+    assert(pear_result_is_ok(context, result));
+    assert(!strcmp(pear_as_string(context, pear_result_value(context, result), NULL), "0000-02-29T00:00:00.000Z"));
+    result = CALL("std.temporal.parts", NUM(INT64_MAX));
+    assert(!pear_result_is_ok(context, result));
+    result = CALL("std.temporal.format", NUM(INT64_MIN));
+    assert(!pear_result_is_ok(context, result));
+    assert(!pear_context_failed(context)); pear_frame_free(frame);
+    #undef OWN
+    #undef NUM
+    #undef STR
+    #undef CALL
+}
 int main(void) {
     PearContext *context = pear_context_new();
+    prelude(context);
+    calendar_values(context);
     PearValue *text = pear_string("pear", 4), *number = pear_nat(4);
     PearValue *args[] = {text, number};
     capability(context, "std.files.read", 1, args);
@@ -50,6 +126,6 @@ int main(void) {
     assert(pear_context_failed(context));
     assert(strstr(pear_context_error(context), "declared type"));
     pear_end_provide(context, scope); pear_drop(context, provider); pear_context_free(context);
-    puts("runtime wasm: arithmetic, typed effect boundaries, and explicit OS capability failures passed");
+    puts("runtime wasm: arithmetic, prelude values, UTC calendar, typed effects, and OS capability failures passed");
     return 0;
 }

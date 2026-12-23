@@ -18,8 +18,8 @@
     },
     "runtime-metadata": {
       "command": "bash .groundwork/scripts/check-runtime-metadata.sh",
-      "expect": "Rust runtime metadata is typed, preserves builtin generic constraints through call-contract identities, is consistent with effect aliases, and has at least 95 percent implementation line coverage.",
-      "paths": ["crates/pear-runtime/**", ".groundwork/scripts/check-runtime-metadata.sh"],
+      "expect": "Embedded public modules and typed private runtime metadata preserve canonical resource identities and generic contracts, with at least 95 percent implementation line coverage.",
+      "paths": ["crates/pear-runtime/**", "stdlib/**", ".groundwork/scripts/check-runtime-metadata.sh"],
       "covers": ["runtime-libraries"],
       "artifacts": ["report.txt", "coverage.json", "build.log", "cargo.jsonl"],
       "kind": "constraint"
@@ -33,9 +33,9 @@
       "guide": ".groundwork/guides/runtime.md#ownership-and-tasks"
     },
     "runtime-libraries": {
-      "description": "Typed builtins execute real filesystem, network, mathematics, data, temporal, lock and cryptographic operations.",
+      "description": "Compiled Pear standard modules call typed internal operations for filesystem, network, mathematics, data, temporal, lock and established cryptographic libraries.",
       "paths": ["runtime/**", "crates/pear-runtime/**", "stdlib/**"],
-      "entry": "pear_runtime::signatures and pear_builtin",
+      "entry": "pear_runtime::standard_sources, pear_runtime::signatures and pear_builtin",
       "guide": ".groundwork/guides/runtime.md#libraries-and-platforms"
     },
     "runtime-recording": {

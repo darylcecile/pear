@@ -191,7 +191,7 @@ function main() {
     const cargoArgs = ["--workspace", "--all-targets", "--all-features", "--message-format=json"];
     run("cargo", ["build", ...cargoArgs], "cargo-build.jsonl");
     const beforeTests = new Set(readdirSync(join(work, "profiles")));
-    run("cargo", ["test", ...cargoArgs], "cargo-test.jsonl");
+    run("cargo", ["test", ...cargoArgs, "--no-fail-fast"], "cargo-test.jsonl");
     requireThat(readdirSync(join(work, "profiles")).some(path => !beforeTests.has(path) && path.endsWith(".profraw")),
       "Workspace tests produced no fresh raw coverage profiles.");
     run("cargo", ["test", "--workspace", "--all-features", "--doc"], "cargo-doctest.log");

@@ -315,6 +315,27 @@ pub(super) fn emit(catalog: &mut Catalog<'_>, definition: &Definition) -> Result
             let value = emitter.effect_call(&effect, &operation, &arguments, &array, result)?;
             emitter.return_value(value, false);
         }
+        Body::Primitive(target) => {
+            let arguments = definition
+                .parameters
+                .iter()
+                .map(|p| {
+                    let value = &emitter.locals[&p.name].value;
+                    if p.mode == Ownership::Take {
+                        emitter.transfer(value)
+                    } else {
+                        value.code.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let array = emitter.array(&arguments);
+            let value = emitter.owned(format!(
+                "pear_builtin(ctx,{},{},{array})",
+                quoted(target),
+                arguments.len()
+            ));
+            emitter.return_value(value, false);
+        }
     }
     emitter.line("if(!out) out=pear_unit();");
     if emitter.failing {
@@ -569,9 +590,30 @@ impl Emitter<'_, '_> {
         if self.catalog.definitions.contains_key(&canonical)
             || self.catalog.checked.functions.contains_key(&canonical)
         {
+            self.primitive_value(&canonical);
             return Ok(self.owned(format!("pear_function(ctx,{},0,NULL)", quoted(&canonical))));
         }
         Err(error(format!("no checked storage for {name}")))
+    }
+
+    fn primitive_value(&mut self, name: &str) {
+        if self.catalog.definitions.contains_key(name) {
+            return;
+        }
+        if let Some(target) = pear_runtime::primitive_target(name) {
+            let parameters = self.catalog.checked.functions[name]
+                .parameters
+                .iter()
+                .map(|p| parameter(&p.name, p.mode))
+                .collect();
+            self.catalog.insert(
+                &self.definition.module,
+                name.into(),
+                vec![],
+                Body::Primitive(target.into()),
+                parameters,
+            );
+        }
     }
 
     fn call_name(&self, callee: &Expr) -> Option<String> {
@@ -759,6 +801,7 @@ impl Emitter<'_, '_> {
                                         .parameters
                                         .first()
                                         .is_none_or(|p| p.name != "self")
+                                        || !self.catalog.checked.types.contains_key(&value.id)
                                 })
                     })
                 {
@@ -944,7 +987,7 @@ impl Emitter<'_, '_> {
                         .first()
                         .is_some_and(|p| p.name == "self")
                 });
-            if method {
+            if method && self.catalog.checked.types.contains_key(&value.id) {
                 values.push(self.expr(value)?.code);
             }
         }
@@ -1007,6 +1050,7 @@ impl Emitter<'_, '_> {
         let array = self.array(&values);
         let call = if let Some(name) = canonical {
             if spawn {
+                self.primitive_value(&name);
                 let group = self
                     .scopes
                     .iter()
@@ -1027,7 +1071,7 @@ impl Emitter<'_, '_> {
             } else {
                 format!(
                     "pear_builtin(ctx,{},{},{array})",
-                    quoted(&name),
+                    quoted(pear_runtime::primitive_target(&name).unwrap_or(&name)),
                     values.len()
                 )
             }

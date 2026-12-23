@@ -1234,11 +1234,173 @@ static void task_fault_boundaries(void) {
     CHECK(!remove(file));
     finish();
 }
-int main(void) {
+static void primitive_values(void) {
+    start();
+    text(B("pear.runtime.convert.int_to_string", I(INT64_MIN)), "-9223372036854775808");
+    text(B("pear.runtime.convert.nat_to_string", N(UINT64_MAX)), "18446744073709551615");
+    CHECK(pear_as_nat(c, ok(B("pear.runtime.convert.int_to_nat", I(0)))) == 0);
+    CHECK(integer(ok(B("pear.runtime.convert.nat_to_int", N(INT64_MAX)))) == INT64_MAX);
+    CHECK(integer(ok(B("pear.runtime.convert.parse_int", S("-9223372036854775808")))) == INT64_MIN);
+    CHECK(integer(ok(B("pear.runtime.convert.parse_int", S("+00042")))) == 42);
+    CHECK(pear_as_nat(c, ok(B("pear.runtime.convert.parse_nat", S("18446744073709551615")))) == UINT64_MAX);
+    const char *invalid_int[] = {"", "+", "-", " 1", "1 ", "1.0", "1_0", "0x10", "１２", "9223372036854775808", "-9223372036854775809"};
+    for (size_t i = 0; i < sizeof(invalid_int) / sizeof(*invalid_int); ++i) {
+        PearValue *result = B("pear.runtime.convert.parse_int", S(invalid_int[i])); err(result);
+        CHECK(!strcmp(result->as.result.value->as.object.name, "std.data.DataError"));
+    }
+    const char *invalid_nat[] = {"-1", "+1", "18446744073709551616"};
+    for (size_t i = 0; i < sizeof(invalid_nat) / sizeof(*invalid_nat); ++i)
+        err(B("pear.runtime.convert.parse_nat", S(invalid_nat[i])));
+    PearValue *nul = O(pear_string("12\0" "3", 4));
+    err(B("pear.runtime.convert.parse_int", nul));
+    err(B("pear.runtime.convert.int_to_nat", I(-1)));
+    err(B("pear.runtime.convert.nat_to_int", N(UINT64_MAX)));
+    CHECK(pear_as_bool(c, B("pear.runtime.string.starts_with", S("éclair"), S("é"))));
+    CHECK(pear_as_bool(c, B("pear.runtime.string.ends_with", S("pear🍐"), S("🍐"))));
+    CHECK(pear_as_bool(c, B("pear.runtime.string.starts_with", S(""), S(""))));
+    CHECK(!pear_as_bool(c, B("pear.runtime.string.ends_with", S("x"), S("long"))));
+    text(B("pear.runtime.string.trim", S(" \t\n\r\v\fÉ pear🍐 \t")), "É pear🍐");
+    text(B("pear.runtime.string.trim", S(" \t\n")), "");
+    text(B("pear.runtime.string.trim", S("\xc2\xa0pear\xc2\xa0")), "\xc2\xa0pear\xc2\xa0");
+    text(B("pear.runtime.string.ascii_lowercase", S("É PEAR🍐")), "É pear🍐");
+    text(B("pear.runtime.string.ascii_uppercase", S("é pear🍐")), "é PEAR🍐");
+    const PearValue *parts = ok(B("pear.runtime.string.split", S(",é,,🍐,"), S(",")));
+    CHECK(pear_length(c, parts) == 5);
+    text(pear_index(c, parts, N(0)), ""); text(pear_index(c, parts, N(1)), "é");
+    text(pear_index(c, parts, N(2)), ""); text(pear_index(c, parts, N(3)), "🍐");
+    text(pear_index(c, parts, N(4)), "");
+    parts = ok(B("pear.runtime.string.split", S(""), S(",")));
+    CHECK(pear_length(c, parts) == 1); text(pear_index(c, parts, N(0)), "");
+    parts = ok(B("pear.runtime.string.split", S("a🍐b🍐"), S("🍐")));
+    CHECK(pear_length(c, parts) == 3); text(pear_index(c, parts, N(1)), "b");
+    err(B("pear.runtime.string.split", S("pear"), S("")));
+    text(ok(B("pear.runtime.string.repeated", S("é🍐"), N(3))), "é🍐é🍐é🍐");
+    text(ok(B("pear.runtime.string.repeated", S("pear"), N(0))), "");
+    text(ok(B("pear.runtime.string.repeated", S(""), N(UINT64_MAX))), "");
+    err(B("pear.runtime.string.repeated", S("xx"), N(UINT64_MAX)));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "in", S("ea"), S("pear")))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "in", S("🍐"), S("a🍐b")))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "in", S(""), S("")))));
+    CHECK(!pear_as_bool(c, O(pear_binary(c, "in", S("pears"), S("pear")))));
+    CHECK(!pear_as_bool(c, O(pear_binary(c, "in", S("z"), S("pear")))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "in", O(pear_string("\0", 1)), nul))));
+    PearValue *wrong = S("wrong"), *one = N(1);
+    CHECK(!pear_builtin(c, "pear.runtime.convert.int_to_nat", 1, &wrong)); clear_error();
+    CHECK(!pear_builtin(c, "pear.runtime.convert.unknown", 1, &wrong)); clear_error();
+    CHECK(!pear_builtin(c, "pear.runtime.string.trim", 0, NULL)); clear_error();
+    CHECK(!pear_builtin(c, "pear.runtime.string.starts_with", 2, (PearValue *[]){wrong, one})); clear_error();
+    CHECK(!pear_builtin(c, "pear.runtime.string.repeated", 2, (PearValue *[]){wrong, wrong})); clear_error();
+    CHECK(!pear_builtin(c, "pear.runtime.string.unknown", 1, &wrong)); clear_error();
+    CHECK(!pear_binary(c, "in", one, wrong)); clear_error();
+    fail_allocation = 0; CHECK(!pear_binary(c, "in", wrong, wrong)); fail_allocation = -1; clear_error();
+    PearValue *word = S(" A,é "), *separator = S(","), *empty = S(""), *three = N(3), *negative = I(-1);
+    struct { const char *name; size_t count; PearValue *args[2]; } allocations[] = {
+        {"pear.runtime.string.trim", 1, {word}},
+        {"pear.runtime.string.ascii_lowercase", 1, {word}},
+        {"pear.runtime.string.split", 2, {word, separator}},
+        {"pear.runtime.string.split", 2, {word, empty}},
+        {"pear.runtime.string.repeated", 2, {word, three}},
+        {"pear.runtime.convert.int_to_string", 1, {negative}},
+        {"pear.runtime.convert.int_to_nat", 1, {negative}},
+        {"pear.runtime.convert.parse_int", 1, {word}},
+    };
+    for (size_t i = 0; i < sizeof(allocations) / sizeof(*allocations); ++i) {
+        for (long failure = 0; failure < 18; ++failure) {
+            fail_allocation = failure;
+            PearValue *result = pear_builtin(c, allocations[i].name, allocations[i].count, allocations[i].args);
+            fail_allocation = -1;
+            CHECK(pear_context_failed(c) ? result == NULL : result != NULL);
+            pear_drop(c, result); c->error[0] = 0;
+        }
+    }
+    finish();
+}
+static void temporal_values(void) {
+    start();
+    const int64_t minimum = INT64_C(-62167219200000), maximum = INT64_C(253402300799999);
+    CHECK(integer(ok(B("std.temporal.from_parts", I(1970), I(1), I(1), I(0), I(0), I(0), I(0)))) == 0);
+    CHECK(integer(ok(B("std.temporal.from_parts", I(1969), I(12), I(31), I(23), I(59), I(59), I(999)))) == -1);
+    CHECK(integer(ok(B("std.temporal.from_parts", I(0), I(1), I(1), I(0), I(0), I(0), I(0)))) == minimum);
+    CHECK(integer(ok(B("std.temporal.from_parts", I(9999), I(12), I(31), I(23), I(59), I(59), I(999)))) == maximum);
+    const int64_t instants[] = {minimum, -1, 0, INT64_C(951827445123), maximum};
+    const char *timestamps[] = {"0000-01-01T00:00:00.000Z", "1969-12-31T23:59:59.999Z",
+        "1970-01-01T00:00:00.000Z", "2000-02-29T12:30:45.123Z", "9999-12-31T23:59:59.999Z"};
+    for (size_t i = 0; i < sizeof(instants) / sizeof(*instants); ++i) {
+        const PearValue *parts = ok(B("std.temporal.parts", I(instants[i])));
+        CHECK(pear_length(c, parts) == 7);
+        PearValue *fields[7];
+        for (size_t j = 0; j < 7; ++j) {
+            fields[j] = (PearValue *)pear_index(c, parts, N(j));
+            CHECK(pear_tag(fields[j]) == PEAR_INT);
+        }
+        PearValue *rebuilt = O(pear_builtin(c, "std.temporal.from_parts", 7, fields));
+        CHECK(integer(ok(rebuilt)) == instants[i]);
+        text(ok(B("std.temporal.format", I(instants[i]))), timestamps[i]);
+        CHECK(integer(ok(B("std.temporal.parse", S(timestamps[i])))) == instants[i]);
+    }
+    const int64_t years[] = {0, 1, 4, 100, 400, 1600, 1900, 1969, 1970, 2000, 2024, 2100, 2400, 9999};
+    for (size_t i = 0; i < sizeof(years) / sizeof(*years); ++i) {
+        for (int month = 1; month <= 12; ++month) {
+            int64_t expected[7] = {years[i], month, temporal_month_days(years[i], month), 23, 59, 59, 999};
+            int64_t milliseconds, actual[7];
+            CHECK(temporal_from_components(expected, &milliseconds));
+            CHECK(temporal_components(milliseconds, actual));
+            CHECK(!memcmp(expected, actual, sizeof(expected)));
+        }
+    }
+    const int64_t invalid[][7] = {
+        {-1,1,1,0,0,0,0}, {10000,1,1,0,0,0,0}, {INT64_MIN,1,1,0,0,0,0},
+        {INT64_MAX,1,1,0,0,0,0}, {2024,0,1,0,0,0,0}, {2024,13,1,0,0,0,0},
+        {2024,1,0,0,0,0,0}, {2024,4,31,0,0,0,0}, {1900,2,29,0,0,0,0},
+        {2023,2,29,0,0,0,0}, {2024,1,1,-1,0,0,0}, {2024,1,1,24,0,0,0},
+        {2024,1,1,0,60,0,0}, {2024,1,1,0,0,60,0}, {2024,1,1,0,0,0,-1},
+        {2024,1,1,0,0,0,1000},
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        PearValue *fields[7];
+        for (size_t j = 0; j < 7; ++j) fields[j] = I(invalid[i][j]);
+        PearValue *result = O(pear_builtin(c, "std.temporal.from_parts", 7, fields)); err(result);
+        CHECK(!strcmp(result->as.result.value->as.object.name, "std.temporal.TimeError"));
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        const int64_t invalid_ms[] = {INT64_MIN, minimum - 1, maximum + 1, INT64_MAX};
+        err(B("std.temporal.parts", I(invalid_ms[i])));
+        err(B("std.temporal.format", I(invalid_ms[i])));
+    }
+    PearValue *leap = B("std.temporal.parse", S("0000-02-29T00:00:00Z"));
+    text(ok(B("std.temporal.format", (PearValue *)ok(leap))), "0000-02-29T00:00:00.000Z");
+    err(B("std.temporal.parse", S("1900-02-29T00:00:00Z")));
+    err(B("std.temporal.parse", S("2024-04-31T00:00:00Z")));
+    err(B("std.temporal.parse", O(pear_string("2000-01-01T00:00:00\0Z", 20))));
+    PearValue *zero = I(0), *valid = S("2000-02-29T00:00:00Z"), *bad = S("2001-02-29T00:00:00Z");
+    CHECK(!pear_builtin(c, "std.temporal.from_parts", 1, &zero)); clear_error();
+    CHECK(!pear_builtin(c, "std.temporal.parts", 1, &bad)); clear_error();
+    struct { const char *name; PearValue *argument; } allocations[] = {
+        {"std.temporal.parts", zero}, {"std.temporal.format", zero},
+        {"std.temporal.parse", valid}, {"std.temporal.parse", bad},
+    };
+    for (size_t i = 0; i < sizeof(allocations) / sizeof(*allocations); ++i) {
+        for (long failure = 0; failure < 16; ++failure) {
+            fail_allocation = failure;
+            PearValue *result = pear_builtin(c, allocations[i].name, 1, &allocations[i].argument);
+            fail_allocation = -1;
+            CHECK(pear_context_failed(c) ? result == NULL : result != NULL);
+            pear_drop(c, result); c->error[0] = 0;
+        }
+    }
+    finish();
+}
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--prelude")) {
+        primitive_values(); puts("runtime prelude: conversions, UTF-8 strings, domain errors and allocation cleanup passed"); return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--temporal-values")) {
+        temporal_values(); puts("runtime temporal: UTC components, strict calendar bounds, round trips and allocation cleanup passed"); return 0;
+    }
     CHECK(!setenv("NO_PROXY", "*", 1));
     CHECK(!setenv("no_proxy", "*", 1));
     signal(SIGPIPE, SIG_IGN);
-    scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math();
+    scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
     filesystem_replay(); temporal_crypto(); network(); concurrency(); allocation_cleanup();
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
     printf("runtime: %u behavioral groups passed\n", cases);

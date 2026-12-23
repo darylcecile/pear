@@ -880,6 +880,16 @@ PearValue *pear_binary(PearContext *c, const char *op, const PearValue *a, const
         return pear_bool(!strcmp(op, "and") ? x && y : !strcmp(op, "or") ? x || y : !x || y);
     }
     if (!strcmp(op, "in")) {
+        if (b && b->tag == PEAR_STRING) {
+            if (!require(c, a, PEAR_STRING)) return NULL;
+            size_t needle = a->as.text.size, size = b->as.text.size;
+            int found = 0;
+            if (needle <= size) for (size_t i = 0; i <= size - needle; ++i)
+                if (!memcmp(b->as.text.bytes + i, a->as.text.bytes, needle)) { found = 1; break; }
+            PearValue *result = pear_bool(found);
+            if (!result) pear_fail(c, "out of memory");
+            return result;
+        }
         if (b && b->tag == PEAR_MAP) return pear_bool(map_find(b, a) != SIZE_MAX);
         if (b && is_sequence(b->tag)) {
             for (size_t i = 0; i < b->as.sequence.count; ++i) if (pear_equal(a, b->as.sequence.items[i])) return pear_bool(1);
@@ -2140,6 +2150,122 @@ static PearValue *replace_first(PearContext *c, size_t count, PearValue *const *
     memcpy(text + found + replace_n, source + found + search_n, n - found - search_n);
     PearValue *v = pear_string(text, total); free(text); return v;
 }
+static PearValue *primitive_value(PearContext *c, PearValue *value) {
+    if (!value) pear_fail(c, "out of memory");
+    if (pear_context_failed(c)) { pear_drop(c, value); return NULL; }
+    return value;
+}
+static PearValue *primitive_result(PearContext *c, int ok, PearValue *payload) {
+    payload = primitive_value(c, payload);
+    return payload ? primitive_value(c, pear_result(ok, payload)) : NULL;
+}
+static PearValue *primitive_data_error(PearContext *c, const char *message) {
+    return primitive_result(c, 0, error_value(c, "std.data.DataError", message));
+}
+static PearValue *primitive_convert(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    if (!arity(c, count, 1)) return NULL;
+    if (!strcmp(op, "int_to_string") || !strcmp(op, "nat_to_string")) {
+        int signed_value = !strcmp(op, "int_to_string");
+        if (!require(c, args[0], signed_value ? PEAR_INT : PEAR_NAT)) return NULL;
+        char buffer[32];
+        int n = signed_value ? snprintf(buffer, sizeof(buffer), "%" PRId64, args[0]->as.integer) :
+            snprintf(buffer, sizeof(buffer), "%" PRIu64, args[0]->as.natural);
+        return primitive_value(c, pear_string(buffer, (size_t)n));
+    }
+    if (!strcmp(op, "int_to_nat")) {
+        if (!require(c, args[0], PEAR_INT)) return NULL;
+        if (args[0]->as.integer < 0) return primitive_data_error(c, "negative Int cannot become Nat");
+        return primitive_result(c, 1, pear_nat((uint64_t)args[0]->as.integer));
+    }
+    if (!strcmp(op, "nat_to_int")) {
+        if (!require(c, args[0], PEAR_NAT)) return NULL;
+        if (args[0]->as.natural > INT64_MAX) return primitive_data_error(c, "Nat exceeds the Int range");
+        return primitive_result(c, 1, pear_int((int64_t)args[0]->as.natural));
+    }
+    if (strcmp(op, "parse_int") && strcmp(op, "parse_nat")) {
+        pear_fail(c, "unknown conversion primitive"); return NULL;
+    }
+    if (!require(c, args[0], PEAR_STRING)) return NULL;
+    const unsigned char *text = (const unsigned char *)args[0]->as.text.bytes;
+    size_t n = args[0]->as.text.size, i = 0;
+    int signed_value = !strcmp(op, "parse_int"), negative = 0;
+    if (signed_value && n && (text[0] == '-' || text[0] == '+')) { negative = text[0] == '-'; ++i; }
+    if (i == n) return primitive_data_error(c, "expected decimal digits");
+    uint64_t value = 0, limit = signed_value ? (uint64_t)INT64_MAX + (unsigned)negative : UINT64_MAX;
+    for (; i < n; ++i) {
+        if (text[i] < '0' || text[i] > '9') return primitive_data_error(c, "expected decimal digits without whitespace");
+        unsigned digit = text[i] - '0';
+        if (value > (limit - digit) / 10) return primitive_data_error(c, "decimal value is out of range");
+        value = value * 10 + digit;
+    }
+    if (!signed_value) return primitive_result(c, 1, pear_nat(value));
+    int64_t integer = negative ? value == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)value : (int64_t)value;
+    return primitive_result(c, 1, pear_int(integer));
+}
+static int ascii_space(unsigned char byte) {
+    return byte == ' ' || (byte >= '\t' && byte <= '\r');
+}
+static PearValue *primitive_split(PearContext *c, const PearValue *text, const PearValue *separator) {
+    size_t n = text->as.text.size, width = separator->as.text.size, begin = 0;
+    if (!width) return primitive_data_error(c, "split separator must not be empty");
+    PearValue *list = primitive_value(c, pear_sequence(c, PEAR_LIST, 0, NULL));
+    if (!list) return NULL;
+    for (size_t i = 0; width <= n && i <= n - width;) {
+        if (memcmp(text->as.text.bytes + i, separator->as.text.bytes, width)) { ++i; continue; }
+        PearValue *part = primitive_value(c, pear_string(text->as.text.bytes + begin, i - begin));
+        if (!part || !append_owned(c, list, part)) { pear_drop(c, list); return NULL; }
+        begin = i += width;
+    }
+    PearValue *part = primitive_value(c, pear_string(text->as.text.bytes + begin, n - begin));
+    if (!part || !append_owned(c, list, part)) { pear_drop(c, list); return NULL; }
+    return primitive_result(c, 1, list);
+}
+static PearValue *primitive_string(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    int prefix = !strcmp(op, "starts_with"), suffix = !strcmp(op, "ends_with");
+    int split = !strcmp(op, "split"), repeated = !strcmp(op, "repeated");
+    if (!arity(c, count, prefix || suffix || split || repeated ? 2 : 1) || !require(c, args[0], PEAR_STRING)) return NULL;
+    const char *text = args[0]->as.text.bytes;
+    size_t n = args[0]->as.text.size;
+    if (prefix || suffix || split) {
+        if (!require(c, args[1], PEAR_STRING)) return NULL;
+        if (split) return primitive_split(c, args[0], args[1]);
+        size_t width = args[1]->as.text.size;
+        return primitive_value(c, pear_bool(width <= n &&
+            !memcmp(text + (suffix ? n - width : 0), args[1]->as.text.bytes, width)));
+    }
+    if (repeated) {
+        if (!require(c, args[1], PEAR_NAT)) return NULL;
+        uint64_t repetitions = args[1]->as.natural;
+        if (!n || !repetitions) return primitive_result(c, 1, pear_string("", 0));
+        if (repetitions > (SIZE_MAX - 1) / n) return primitive_data_error(c, "repeated text is too large");
+        size_t total = n * (size_t)repetitions;
+        char *buffer = allocate(c, total + 1, 1);
+        if (!buffer) return NULL;
+        memcpy(buffer, text, n);
+        for (size_t written = n; written < total;) {
+            size_t chunk = written < total - written ? written : total - written;
+            memcpy(buffer + written, buffer, chunk); written += chunk;
+        }
+        PearValue *value = primitive_value(c, pear_string(buffer, total)); free(buffer);
+        return value ? primitive_result(c, 1, value) : NULL;
+    }
+    if (!strcmp(op, "trim")) {
+        size_t begin = 0, end = n;
+        while (begin < end && ascii_space((unsigned char)text[begin])) ++begin;
+        while (end > begin && ascii_space((unsigned char)text[end - 1])) --end;
+        return primitive_value(c, pear_string(text + begin, end - begin));
+    }
+    int lower = !strcmp(op, "ascii_lowercase"), upper = !strcmp(op, "ascii_uppercase");
+    if (!lower && !upper) { pear_fail(c, "unknown String primitive"); return NULL; }
+    char *buffer = allocate(c, n + 1, 1);
+    if (!buffer) return NULL;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char byte = (unsigned char)text[i];
+        buffer[i] = (char)(lower && byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') :
+            upper && byte >= 'a' && byte <= 'z' ? byte - ('a' - 'A') : byte);
+    }
+    PearValue *value = primitive_value(c, pear_string(buffer, n)); free(buffer); return value;
+}
 static PearValue *maths_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     int pair = !strcmp(op, "min") || !strcmp(op, "max") || !strcmp(op, "pow");
     if (!arity(c, count, pair ? 2 : 1)) return NULL;
@@ -2240,10 +2366,62 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
     pear_fail(c, "unknown Data operation"); return NULL;
 }
 
+static int temporal_leap(int64_t year) {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+static int temporal_month_days(int64_t year, int month) {
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return days[month - 1] + (month == 2 && temporal_leap(year));
+}
+/* Count days from year 0000; that year is a leap year in the proleptic Gregorian calendar. */
+static int64_t temporal_year_days(int64_t year) {
+    return 365 * year + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400;
+}
+static int temporal_from_components(const int64_t parts[7], int64_t *milliseconds) {
+    int64_t year = parts[0], month = parts[1], day = parts[2];
+    if (year < 0 || year > 9999 || month < 1 || month > 12 || day < 1 ||
+        day > temporal_month_days(year, (int)month) || parts[3] < 0 || parts[3] > 23 ||
+        parts[4] < 0 || parts[4] > 59 || parts[5] < 0 || parts[5] > 59 ||
+        parts[6] < 0 || parts[6] > 999) return 0;
+    int64_t days = temporal_year_days(year) - temporal_year_days(1970) + day - 1;
+    for (int current = 1; current < month; ++current) days += temporal_month_days(year, current);
+    *milliseconds = days * INT64_C(86400000) + ((parts[3] * 60 + parts[4]) * 60 + parts[5]) * 1000 + parts[6];
+    return 1;
+}
+static int temporal_components(int64_t milliseconds, int64_t parts[7]) {
+    int64_t epoch = temporal_year_days(1970);
+    if (milliseconds < -epoch * INT64_C(86400000) ||
+        milliseconds >= (temporal_year_days(10000) - epoch) * INT64_C(86400000)) return 0;
+    int64_t days = milliseconds / INT64_C(86400000), remainder = milliseconds % INT64_C(86400000);
+    if (remainder < 0) { --days; remainder += INT64_C(86400000); }
+    days += epoch;
+    int64_t low = 0, high = 10000;
+    while (low + 1 < high) {
+        int64_t middle = (low + high) / 2;
+        if (temporal_year_days(middle) <= days) low = middle;
+        else high = middle;
+    }
+    parts[0] = low; days -= temporal_year_days(low);
+    int month = 1;
+    while (days >= temporal_month_days(low, month)) days -= temporal_month_days(low, month++);
+    parts[1] = month; parts[2] = days + 1;
+    parts[3] = remainder / 3600000; remainder %= 3600000;
+    parts[4] = remainder / 60000; remainder %= 60000;
+    parts[5] = remainder / 1000; parts[6] = remainder % 1000;
+    return 1;
+}
+static int64_t temporal_decimal(const char *text, size_t offset, size_t width) {
+    int64_t value = 0;
+    for (size_t i = 0; i < width; ++i) value = value * 10 + text[offset + i] - '0';
+    return value;
+}
+static PearValue *temporal_error(PearContext *c, const char *message) {
+    return primitive_result(c, 0, error_value(c, "std.temporal.TimeError", message));
+}
 static PearValue *temporal_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     const char *type = "std.temporal.TimeError";
     int clock = !strcmp(op, "now") || !strcmp(op, "monotonic");
-    if (!arity(c, count, clock ? 0 : 1)) return NULL;
+    if (!arity(c, count, clock ? 0 : !strcmp(op, "from_parts") ? 7 : 1)) return NULL;
     if (clock) {
         struct timespec now;
         if (clock_gettime(!strcmp(op, "now") ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now)) return error_result(c, type, strerror(errno));
@@ -2268,43 +2446,50 @@ static PearValue *temporal_call(PearContext *c, const char *op, size_t count, Pe
         }
         return pear_result(1, pear_unit());
     }
-    if (!strcmp(op, "format")) {
-        int64_t milliseconds = pear_as_int(c, args[0]), seconds = milliseconds / 1000;
-        int64_t remainder = milliseconds % 1000;
-        if (remainder < 0) { --seconds; remainder += 1000; }
-        time_t time_value = (time_t)seconds;
-        struct tm date; char buffer[64];
-        if ((int64_t)time_value != seconds || !gmtime_r(&time_value, &date) || date.tm_year < -1900 || date.tm_year > 8099)
-            return error_result(c, type, "time is out of range");
-        int n = snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02d.%03" PRId64 "Z",
-                         date.tm_year + 1900, date.tm_mon + 1, date.tm_mday, date.tm_hour, date.tm_min, date.tm_sec, remainder);
-        return pear_result(1, pear_string(buffer, (size_t)n));
+    if (!strcmp(op, "from_parts")) {
+        int64_t parts[7], milliseconds;
+        for (size_t i = 0; i < 7; ++i) parts[i] = pear_as_int(c, args[i]);
+        if (pear_context_failed(c)) return NULL;
+        if (!temporal_from_components(parts, &milliseconds)) return temporal_error(c, "invalid UTC calendar components");
+        return primitive_result(c, 1, pear_int(milliseconds));
+    }
+    if (!strcmp(op, "format") || !strcmp(op, "parts")) {
+        int64_t milliseconds = pear_as_int(c, args[0]), parts[7];
+        if (pear_context_failed(c)) return NULL;
+        if (!temporal_components(milliseconds, parts)) return temporal_error(c, "time is out of range");
+        if (!strcmp(op, "parts")) {
+            PearValue *values[7] = {0};
+            for (size_t i = 0; i < 7; ++i) {
+                values[i] = primitive_value(c, pear_int(parts[i]));
+                if (!values[i]) {
+                    for (size_t j = 0; j < i; ++j) pear_drop(c, values[j]);
+                    return NULL;
+                }
+            }
+            return primitive_result(c, 1, pear_sequence_owned(c, PEAR_LIST, 7, values));
+        }
+        char buffer[25];
+        int n = snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+            (int)parts[0], (int)parts[1], (int)parts[2], (int)parts[3], (int)parts[4], (int)parts[5], (int)parts[6]);
+        return primitive_result(c, 1, pear_string(buffer, (size_t)n));
     }
     if (!strcmp(op, "parse")) {
-        const char *text = c_string(c, args[0]);
-        if (!text) return NULL;
-        int year, month, day, hour, minute, second, ms = 0, used = 0;
-        size_t n = strlen(text);
-        if (n != 20 && n != 24) return error_result(c, type, "expected UTC ISO 8601 timestamp");
+        if (!require(c, args[0], PEAR_STRING)) return NULL;
+        const char *text = args[0]->as.text.bytes;
+        size_t n = args[0]->as.text.size;
+        if (n != 20 && n != 24) return temporal_error(c, "expected UTC ISO 8601 timestamp");
         for (size_t i = 0; i < n; ++i) {
             char separator = i == 4 || i == 7 ? '-' : i == 10 ? 'T' : i == 13 || i == 16 ? ':' : i == n - 1 ? 'Z' : i == 19 ? '.' : 0;
             if (separator ? text[i] != separator : text[i] < '0' || text[i] > '9')
-                return error_result(c, type, "invalid UTC timestamp");
+                return temporal_error(c, "invalid UTC timestamp");
         }
-        int fields = n == 24 ? sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2d.%3dZ%n", &year, &month, &day, &hour, &minute, &second, &ms, &used) :
-            sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2dZ%n", &year, &month, &day, &hour, &minute, &second, &used);
-        if (fields != (n == 24 ? 7 : 6) || used != (int)n || year < 0 || month < 1 || month > 12 || day < 1 || day > 31 ||
-            hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || ms < 0 || ms > 999)
-            return error_result(c, type, "invalid UTC timestamp");
-        struct tm date = {0}; date.tm_year = year - 1900; date.tm_mon = month - 1; date.tm_mday = day;
-        date.tm_hour = hour; date.tm_min = minute; date.tm_sec = second;
-        time_t seconds = timegm(&date);
-        if (date.tm_year != year - 1900 || date.tm_mon != month - 1 || date.tm_mday != day)
-            return error_result(c, type, "invalid calendar date");
-        int64_t result;
-        if (__builtin_mul_overflow((int64_t)seconds, INT64_C(1000), &result) || __builtin_add_overflow(result, (int64_t)ms, &result))
-            return error_result(c, type, "time is out of range");
-        return pear_result(1, pear_int(result));
+        int64_t parts[7] = {
+            temporal_decimal(text, 0, 4), temporal_decimal(text, 5, 2), temporal_decimal(text, 8, 2),
+            temporal_decimal(text, 11, 2), temporal_decimal(text, 14, 2), temporal_decimal(text, 17, 2),
+            n == 24 ? temporal_decimal(text, 20, 3) : 0,
+        }, milliseconds;
+        if (!temporal_from_components(parts, &milliseconds)) return temporal_error(c, "invalid UTC calendar components");
+        return primitive_result(c, 1, pear_int(milliseconds));
     }
     return error_result(c, type, "unknown Temporal operation");
 }
@@ -2525,6 +2710,8 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (!strcmp(name, "Replay")) return arity(c, count, 1) ? replay_open(c, args[0]) : NULL;
     if (!strcmp(name, "String.replace") || !strcmp(name, "string_replace_first")) return replace_first(c, count, args);
     if (!strcmp(name, "String.bytes")) return data_call(c, "bytes", count, args);
+    if (!strncmp(name, "pear.runtime.string.", 20)) return primitive_string(c, name + 20, count, args);
+    if (!strncmp(name, "pear.runtime.convert.", 21)) return primitive_convert(c, name + 21, count, args);
     if (!strncmp(name, "std.files.Files.", 16)) return pear_effect_call(c, "std.files.Files", name + 16, count, args);
     if (!strncmp(name, "std.files.", 10)) return pear_effect_call(c, "std.files.Files", name + 10, count, args);
     if (!strncmp(name, "std.maths.", 10)) return maths_call(c, name + 10, count, args);

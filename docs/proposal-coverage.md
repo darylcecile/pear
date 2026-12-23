@@ -242,6 +242,32 @@ not on this committee closure.
 
 ## Additional requested outcomes
 
+### Source-library revision
+
+The public library now lives in [Pear source modules](standard-library.md#read-the-source).
+The earlier builtin observations below describe the previous architecture.
+They do not establish that the new Pear wrapper bodies execute.
+
+The new source-layer checks are:
+
+| Requirement | Check | Evidence file |
+| --- | --- | --- |
+| All seven public libraries execute from compiled Pear bodies. | Backend `all_seven_source_libraries_execute_with_native_resources_and_function_values` | `stdlib-native.json` |
+| WASI executes wrappers and reports unavailable capabilities. | Backend `wasi_executes_source_wrappers_and_reports_capability_errors` | `stdlib-wasi.json` |
+| Module and String body edits change cached execution on all three targets. | Backend `checked_standard_body_edits_change_cached_execution_and_caller_fingerprints` | `stdlib-body-cache.json` |
+| Prototype queries use checked canonical targets. | Verifier `prototype_cache_queries_follow_the_checked_target_and_its_callers` | Verifier test log |
+| The installed CLI loads bundled sources outside the checkout working directory. | CLI `copied_cli_loads_packaged_standard_sources_outside_the_checkout_cwd` | `packaged-stdlib.json` |
+| Beginner value methods preserve receivers and check conversions and boundary cases. | Backend `beginner_prototypes_preserve_values_and_check_conversions_in_all_targets` | `beginner-prototypes.json` |
+| DateTime factories and prototypes support bounded UTC value manipulation. | Backend `datetime::utc_datetime_values_execute_in_all_targets` | `datetime-values.json` |
+
+These are executable assertions, not a replacement for the matching Groundwork
+run. The source-layer test retains module sources and ORC materialized names.
+Its filesystem and network fixtures stay local.
+The Crypto case checks OpenSSL output compatibility only.
+The native record inventories every public function, method, and constructor
+body. It lists actual executed entries and any missing entries.
+This accounting does not measure Pear source lines or branches.
+
 | Requirement | Durable test or implementation reference | Evidence boundary |
 | --- | --- | --- |
 | Rust compiler | [Cargo workspace](../Cargo.toml), parser/checker/verifier/backend crates | Implemented in Rust. Runtime target code is C. This is not a Python compiler or source interpreter. Final build status is in F. |
