@@ -4,6 +4,28 @@ use ownership::Loan;
 
 impl Checker {
     pub(crate) fn expression(&mut self, expression: &Expr) -> Type {
+        let ty = self.check_expression(expression);
+        if self.emit && assertion_result(&ty) && !matches!(expression.kind, ExprKind::Name(_)) {
+            self.discarded_assertion(&expression.span);
+        }
+        ty
+    }
+
+    // Only these callers handle the Result or transfer it to another checked position.
+    pub(crate) fn result_expression(&mut self, expression: &Expr) -> Type {
+        let ty = self.check_expression(expression);
+        if !self.environment.pending_assertions.is_empty()
+            && assertion_result(&ty)
+            && let Some((_, binding)) = self.place(expression)
+        {
+            self.environment
+                .pending_assertions
+                .remove(&binding.identity);
+        }
+        ty
+    }
+
+    fn check_expression(&mut self, expression: &Expr) -> Type {
         let ty = match &expression.kind {
             ExprKind::Literal(literal) => match literal {
                 Literal::Unit => Type::Unit,
@@ -137,7 +159,7 @@ impl Checker {
                 ty
             }
             ExprKind::Try(value) => {
-                let ty = self.expression(value);
+                let ty = self.result_expression(value);
                 if let Type::Result(ok, errors) = ty {
                     if self.linear_type(&ok) || self.linear_type(&errors) {
                         self.access(value, Ownership::Take);
@@ -189,7 +211,10 @@ impl Checker {
                 condition,
                 then_block,
                 else_block,
-            } => self.branch(condition, then_block, else_block.as_ref()).ty,
+            } => {
+                self.branch(condition, then_block, else_block.as_ref(), true)
+                    .ty
+            }
             ExprKind::Lambda {
                 parameters,
                 body,
@@ -1121,7 +1146,14 @@ impl Checker {
     fn borrow_argument(&mut self, expression: &Expr, mode: Ownership, borrower: u64) {
         self.access(expression, mode);
         if let Some((place, binding)) = self.place(expression) {
-            let _ = binding;
+            if mode == Ownership::Mut
+                && self
+                    .environment
+                    .pending_assertions
+                    .contains_key(&binding.identity)
+            {
+                self.discarded_assertion(&expression.span);
+            }
             self.environment.loans.push(Loan {
                 place,
                 mode,
@@ -1215,18 +1247,22 @@ impl Checker {
                 .signature
                 .fails
                 .iter()
-                .any(|allowed| self.compatible(allowed, &error))
+                .any(|allowed| self.compatible(allowed, error))
             {
                 if context.exported || !context.signature.fails.is_empty() {
                     self.error("P302", format!("The caller does not permit error {error}; handle it with match or declare fails."), span);
                 }
             }
-            self.context.as_mut().unwrap().observed_fails.insert(error);
+            self.context
+                .as_mut()
+                .unwrap()
+                .observed_fails
+                .insert(error.clone());
         }
     }
 
     fn match_expression(&mut self, value: &Expr, arms: &[MatchArm]) -> Type {
-        let ty = self.expression(value);
+        let ty = self.result_expression(value);
         let task = self.task_identity(value);
         let consuming = self.linear_type(&ty);
         if consuming {
@@ -1268,7 +1304,7 @@ impl Checker {
                     _ => {}
                 }
             }
-            let outcome = self.check_block(&arm.body, false);
+            let outcome = self.check_block(&arm.body, false, true);
             result = self.join_types(&result, &outcome.ty, &arm.span);
             self.environment.pop();
             if outcome.falls_through {
@@ -1314,6 +1350,7 @@ impl Checker {
         return_type: Option<&TypeExpr>,
     ) -> Type {
         let before = self.environment.clone();
+        self.environment.pending_assertions.clear();
         let old_context = self.context.take();
         let old_providers = std::mem::take(&mut self.provided_effects);
         let old_spawning = self.spawning.take();
@@ -1354,7 +1391,7 @@ impl Checker {
             inferred_contracts: BTreeSet::new(),
             forwarding_lifecycle: false,
         });
-        let outcome = self.check_block(body, false);
+        let outcome = self.check_block(body, false, true);
         if outcome.falls_through
             && let Some(Stmt {
                 kind: StmtKind::Expression(value),

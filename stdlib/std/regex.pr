@@ -1,0 +1,26 @@
+module std.regex
+#runtime.bindings.regex
+
+export class RegexError {
+  construct(message: String) {
+  }
+}
+
+export type Regex = runtime.Regex
+
+export class Capture {
+  construct(matched: Bool, text: String, begin: Nat, end: Nat) {
+  }
+}
+
+export fn compile(pattern: String) -> Regex fails RegexError {
+  try runtime.compile(pattern)
+}
+
+export fn is_match(regex: Regex, text: String) -> Bool {
+  runtime.is_match(regex, text)
+}
+
+export fn captures(regex: Regex, text: String) -> List[Capture] fails RegexError {
+  try runtime.captures(regex, text)
+}

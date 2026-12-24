@@ -2,7 +2,8 @@
 
 ## Ownership and tasks
 
-The implementation is `runtime/pear_runtime.c`.
+The implementation is `runtime/pear_runtime.c`. It includes `pear_regex.c`,
+`pear_captures.c` and `pear_process.c`.
 The public ABI is `runtime/pear_runtime.h`.
 The foundation owns ABI declarations.
 The compiler calls native functions. There is no source interpreter.
@@ -64,6 +65,20 @@ operations or the Files effect. The backend source-library tests exercise
 these compiled wrappers; native C tests alone do not verify that layer.
 Filesystem tests use files under the driver's private working directory.
 Network tests use local listening sockets bound to loopback.
+`crates/pear-backend/tests/support/web.rs` runs the compiled controller
+through six TCP connections. Check status, byte counts, bodies and shutdown.
+`support/cli.rs` checks argument order and isolation on real targets.
+For [child processes](../../docs/cli-programs.md#run-a-child-process),
+check literal arguments, concurrent output drains, nonzero status, timeout,
+output limits and cleanup. The compiled library journey checks a spawned
+call with default arguments and an explicit shell pipeline. WASI must
+return a capability error without starting a command.
+Use the [regular expression guide](../../docs/regex.md) to compare accelerated
+and scalar matching. Check the same patterns and input on both paths.
+Check group participation, scalar positions and the copied-text limit.
+Keep all runtime sources, including `pear_unicode.c` and `pear_categories.inc`, in
+the installed toolkit and the backend cache key. Regenerate the category
+index with `python3 scripts/generate-regex-unicode.py` using Unicode 15.0.0.
 Crypto vectors exercise OpenSSL SHA-256 and RFC 4231 HMAC.
 
 Native C requires GCC or Clang, libcurl, OpenSSL, libm, and POSIX threads.

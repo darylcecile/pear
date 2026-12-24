@@ -37,6 +37,8 @@ type Bootstrap = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
     *const c_char,
+    usize,
+    *const *const c_char,
 ) -> *mut c_void;
 type Finish = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 type Fail = unsafe extern "C" fn(*mut c_void, *const c_char);
@@ -251,13 +253,24 @@ unsafe extern "C" fn resolve(
     }
 }
 
-pub(crate) fn run(result: &CheckResult, options: &BuildOptions) -> Result<RunResult> {
+pub(crate) fn run(
+    result: &CheckResult,
+    arguments: &[String],
+    options: &BuildOptions,
+) -> Result<RunResult> {
     static RUN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _execution_lock = RUN_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| error("JIT output lock is poisoned"))?;
     let startup = Instant::now();
+    let arguments = arguments
+        .iter()
+        .map(|arg| {
+            CString::new(arg.as_str()).map_err(|_| error("program arguments cannot contain NUL"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let argv = arguments.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
     let tools = toolchain::discover_toolchain(false)?;
     let program = lower::lower(&result.program)?;
     let work = WorkDir::new(options)?;
@@ -282,8 +295,9 @@ pub(crate) fn run(result: &CheckResult, options: &BuildOptions) -> Result<RunRes
     let runtime = runtime_dir().join("pear_runtime.c");
     let bootstrap_source = format!(
         "#include {}\n#include <stdio.h>\n\
-         PearContext *pear_bootstrap(PearResolver resolver,void *user,const char *output,const char *error,const char *recording){{\
-         PearContext *ctx=pear_context_new();pear_set_output(ctx,output,error);{}\
+         PearContext *pear_bootstrap(PearResolver resolver,void *user,const char *output,const char *error,\
+         const char *recording,size_t count,const char *const *args){{\
+         PearContext *ctx=pear_context_new_with_args(count,args);if(!ctx)return NULL;pear_set_output(ctx,output,error);{}\
          pear_set_resolver(ctx,resolver,user);if(recording)pear_record_begin(ctx,recording);return ctx;}}\n{}",
         lower::quoted(&runtime.to_string_lossy()),
         compiler.program.registrations(true),
@@ -310,8 +324,13 @@ pub(crate) fn run(result: &CheckResult, options: &BuildOptions) -> Result<RunRes
             output_path.as_ptr(),
             error_path.as_ptr(),
             recording.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+            argv.len(),
+            argv.as_ptr(),
         )
     };
+    if context.is_null() {
+        return Err(error("cannot allocate runtime context"));
+    }
     let startup_seconds = startup.elapsed().as_secs_f64();
     let execution = Instant::now();
     let output = unsafe { entry(context, 0, ptr::null()) };

@@ -21,12 +21,19 @@ engine retains code until all task groups join and the runtime context closes.
 Output streams belong to that context. The JIT does not redirect the host
 process's stdout or stderr.
 
+Use `pear run main.pr -- arg` for [program arguments](cli-programs.md).
+Native and WASI commands take arguments directly. Each execution has its own
+UTF-8 arguments. The program name is not in the list.
+For a [listening service](services.md), use a native executable. It can
+print the address before it stops. WASI does not supply sockets.
+
 Public standard functions and String methods compile from the bundled Pear
 sources. Direct calls and first-class values use their compiled definitions.
 The compiler does not replace a public wrapper with a runtime builtin.
 Declaration-only modules need no executable initializer.
 
-Typed `pear.runtime.*` primitives map to exact native runtime operations.
+Bundled modules declare [runtime bindings](macros.md#runtime-bindings).
+The compiler maps their internal `pear.runtime.*` names to native operations.
 A primitive used as a value gets a compiled dispatch function.
 This keeps its identity separate from a public wrapper with the same purpose.
 Core builtin values use the exact runtime signature table.

@@ -1,5 +1,5 @@
 module std.data
-import pear.runtime.data as runtime
+#runtime.bindings.data
 
 export class DataError {
   construct(message: String) {}

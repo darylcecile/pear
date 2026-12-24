@@ -3,6 +3,7 @@
 ## Status
 
 Accepted implementation contract for the source-library clarification.
+The [annotation decision](annotations.md) supersedes only the private import syntax below.
 
 ## Reason
 

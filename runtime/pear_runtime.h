@@ -66,6 +66,9 @@ typedef struct PearType {
 } PearType;
 
 PearContext *pear_context_new(void);
+/* Copies UTF-8 arguments (excluding the program name) for this context and
+ * its child tasks. Invalid input sets a context failure before execution. */
+PearContext *pear_context_new_with_args(size_t count, const char *const *args);
 void pear_context_free(PearContext *context);
 int pear_context_failed(const PearContext *context);
 const char *pear_context_error(const PearContext *context);

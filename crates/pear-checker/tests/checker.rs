@@ -19,10 +19,10 @@ fn checked(text: &str) -> CheckedProgram {
 
 #[test]
 fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
-    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nlog(\"pear\".replace(\"p\", \"b\"))";
+    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.process\nimport std.testing\nimport std.regex\nlog(\"pear\".replace(\"p\", \"b\"))";
     let entry = unit(text);
     let modules = load_modules(&entry, &[]).unwrap();
-    assert_eq!(modules.len(), 8);
+    assert_eq!(modules.len(), pear_runtime::standard_sources().len());
     for (name, source) in pear_runtime::standard_sources() {
         assert_eq!(modules[*name].source.text, *source);
     }
@@ -69,6 +69,11 @@ fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
     assert!(
         result
             .linear_types
+            .contains(&Type::named("std.regex.Regex"))
+    );
+    assert!(
+        result
+            .linear_types
             .contains(&Type::named("std.concurrency.Lock"))
     );
     accepts(
@@ -77,6 +82,244 @@ fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
     accepts(
         "import std.prelude as text\nlog(text.string_replace_first(self:\"pear\",search:\"p\",replacement:\"b\"))\nlog(std.prelude.string_replace_first(\"pear\",\"p\",\"b\"))\nlog(string_replace_first(self:\"pear\",search:\"p\",replacement:\"b\"))",
     );
+}
+
+#[test]
+fn macro_slots_accept_literals_not_executable_arguments() {
+    accepts(
+        r#"
+macro info.label(text: String, flag: Bool, number: Int, port: Nat) on function {
+  fn describe_$target() -> String { $text + $name + "$target" }
+  fn enabled_$target() -> Bool { $flag }
+  fn number_$target() -> Int { $number }
+  fn port_$target() -> Nat { $port }
+}
+@info.label("\"); log(\"not code", true, -1, 8080n)
+fn serve() {}
+log(describe_serve())
+log(enabled_serve())
+log(number_serve())
+log(port_serve())
+"#,
+    );
+    for source in [
+        "@missing fn main() {}",
+        "macro get on function { fn x() { log($missing) } }",
+        "macro get on method { fn x() { log($members(tag)) } }",
+        "annotation tag(a: String) on class\n@tag(log(1)) class C {}",
+        "annotation tag(a: String) on class\n@tag(a: \"a\") class C {}",
+        "annotation tag(a: Nat) on field\nclass C { @tag(-1) var x: Int = 0 }",
+        "annotation bad(target: String) on class",
+        "annotation bad(mut value: String) on class",
+        "annotation bad(value: String = log(1)) on class",
+        "annotation bad(value: String = \"\", n: Nat) on class",
+        "annotation bad(x: Float) on class",
+        "annotation bad(x: Int, x: Nat) on class",
+        "annotation bad on field\n@bad class C {}",
+        "annotation bad on class\n@bad @bad class C {}",
+        "@test fn missing_import() {}",
+        "annotation tag on class\nannotation tag on function",
+        "macro m on class { fn f() { log($values(tag, key)) } }\n@m class C {}",
+        "annotation tag on field\nmacro m on class { fn f() { log($values(tag, missing)) } }",
+        "annotation tag on method\nmacro m on class { fn f() { $each(tag) { log($value(missing)) } } }",
+        "annotation tag on method\nmacro m on class { fn f() { $each(tag) { log($members(tag)) } } }",
+    ] {
+        rejects(source, "P070");
+    }
+    for source in [
+        "@test fn bad(n: Nat) {}",
+        "@test fn bad() -> Bool { true }",
+        "@test fn bad[T]() {}",
+        "@test class C {}",
+        "@test(1) fn bad() {}",
+        "@test(\"\") fn bad() {}",
+        "@test(\"a\", \"b\") fn bad() {}",
+    ] {
+        rejects(&format!("import std.testing.{{test}}\n{source}"), "P070");
+    }
+}
+
+#[test]
+fn member_queries_use_the_defining_module_and_preserve_source_order_and_defaults() {
+    let forms = unit(
+        r#"module forms
+export annotation label(id: Nat = 3) on field
+export macro columns on class {
+  fn ids() -> List[Nat] { $values(label, id) }
+  fn names() -> List[String] { $members(label) }
+  fn display() { $each(label) { log($value(id)); log(self.$member) } }
+}"#,
+    );
+    let entry = unit(
+        r#"import forms
+annotation label on field
+@forms.columns
+class Record {
+  @forms.label(7) let z: String = "first"
+  @label let hidden: String = "private"
+  @forms.label let a: String = "last"
+}
+Record().display()"#,
+    );
+    let result = check(entry, BTreeMap::from([("forms".into(), forms)]));
+    assert!(result.is_ok(), "{:#?}", result.diagnostics);
+    let source = &result.entry.program.annotations[0]
+        .expansion
+        .as_ref()
+        .unwrap()
+        .source;
+    assert!(
+        source.contains("[7n, 3n]") && source.contains(r#"["z", "a"]"#),
+        "{source}"
+    );
+    assert!(!source.contains("hidden"));
+    assert!(source.find("self.z").unwrap() < source.find("self.a").unwrap());
+}
+
+#[test]
+fn generated_functions_do_not_override_names_or_escape_checks() {
+    rejects(
+        "macro m on function { fn log(s: String) {} }\n@m fn f() {}\nlog(\"hi\")",
+        "P112",
+    );
+    rejects(
+        "macro m on function { fn datetime_now() {} }\n@m fn f() {}",
+        "P112",
+    );
+    rejects("import std.testing.{test, test}", "P112");
+    rejects(
+        "import std.testing as t\nimport std.cli as t\n@t.test fn example() {}",
+        "P112",
+    );
+    rejects(
+        "import std.testing.{test}\nannotation test on class\n@test class T {}",
+        "P112",
+    );
+    rejects(
+        "macro m on class { fn value() -> Int { 3 } }\n@m class C { construct(value: Int) {} }",
+        "P112",
+    );
+    rejects(
+        "macro m on function { fn copy(s: String) -> String { s } }\n@m fn f() {}",
+        "P203",
+    );
+    rejects(
+        "effect E { fn read() -> Int }\nmacro m on function { export fn read() -> Int { E.read() } }\n@m fn f() {}",
+        "P301",
+    );
+    rejects(
+        "macro m(text: String) on function { fn $text() {} }\n@m(\"not_an_identifier\") fn f() {}",
+        "P002",
+    );
+    rejects(
+        "macro m on function { fn extra() {} }\n@m fn f() {}\nfn extra() {}",
+        "P112",
+    );
+    rejects(
+        "macro m on function { fn extra() { log(pear.runtime.net.get(\"x\")) } }\n@m fn f() {}",
+        "P111",
+    );
+    let result = checked("macro m on function { fn extra() -> Bool { 5 } }\n@m fn f() {}");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.span.start.line == 2 && d.notes.iter().any(|n| n.contains("@m")))
+    );
+    let module = unit("module tools\nmacro private on function { fn extra() {} }");
+    let result = check(
+        unit("import tools as t\n@t.private fn f() {}"),
+        BTreeMap::from([("tools".into(), module)]),
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("private"))
+    );
+}
+
+#[test]
+fn macro_output_has_a_per_module_budget() {
+    let sites = format!(
+        "annotation tag on class\n{}class T {{}}",
+        "@tag ".repeat(4097)
+    );
+    assert!(
+        checked(&sites)
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "P070" && d.message.contains("4096"))
+    );
+    let text = "x".repeat(270_000);
+    let source = format!(
+        "macro m(s: String) on function {{ fn show_$target() {{ log($s); log($s) }} }}\n@m(\"{text}\") fn a() {{}}\n@m(\"{text}\") fn b() {{}}"
+    );
+    let result = checked(&source);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "P070" && d.span.start.line == 3 && d.message.contains("1 MiB"))
+    );
+    let defaults = format!(
+        "annotation note(text: String = \"{text}\") on function\n@note fn a() {{}}\n@note fn b() {{}}\n@note fn c() {{}}\n@note fn d() {{}}"
+    );
+    assert!(
+        checked(&defaults)
+            .diagnostics
+            .iter()
+            .any(|d| d.span.start.line == 5 && d.message.contains("defaults"))
+    );
+}
+
+#[test]
+fn assertions_cannot_disappear_before_the_end_of_a_test_or_in_a_loop() {
+    for body in [
+        "assert(false); log(1)",
+        "let ignored = assert(false)",
+        "let _ = assert(false)",
+        "repeat 1 { assert(false) }",
+        "if true { assert(false) }",
+        "log(assert(false))",
+        "let outcome = assert(false); log(outcome)",
+        "var outcome = assert(false); outcome = assert(true); try outcome",
+        "var outcome = assert(true); try outcome; outcome = assert(false)",
+        "let outcome = assert(false); if false { try outcome }",
+        "let outcome = assert(false); if true { return }; try outcome",
+        "repeat 2 { let outcome = assert(false); if true { break }; try outcome }",
+        "var r = assert(true); try r; repeat 2 { r = assert(false) }; try r",
+        "let outcome = assert(false); if true { let outcome = assert(true); try outcome }",
+        "let unused = fn() { let outcome = assert(false); log(outcome) }",
+    ] {
+        rejects(
+            &format!("import std.testing.{{assert, test}}\n@test fn failing() {{ {body} }}"),
+            "P302",
+        );
+    }
+    rejects(
+        "import std.testing.{assert}\nlet ignored = assert(false)",
+        "P302",
+    );
+    rejects(
+        "import std.testing.{assert, test}\nfn hidden() { assert(false) }\n@test fn check() { hidden(); log(1) }",
+        "P302",
+    );
+    accepts("import std.testing.{assert, test}\n@test fn passing() { try assert(true); log(1) }");
+    accepts(
+        r#"import std.testing.{assert, test}
+fn forward() { let outcome = assert(true); return outcome }
+@test fn passing() {
+  var outcome = forward()
+  if true { try outcome } else { try outcome }
+  outcome = assert(false)
+  match outcome { Ok(done) => log("ok"), Err(error) => log(error.message) }
+}
+@test fn implicit() { let outcome = assert(true); outcome }
+@test fn once() { let outcome = assert(true); repeat 1 { try outcome } }
+"#,
+    );
+    accepts("let other = \"not a number\".to_int(); log(other)");
 }
 
 #[test]
@@ -146,6 +389,8 @@ fn embedded_sources_override_search_paths_without_granting_primitive_access() {
     assert!(check(entry, modules).is_ok());
     fs::remove_dir_all(root).unwrap();
     for text in [
+        "#runtime.bindings.net as runtime",
+        "module std.net\n#runtime.bindings.net",
         "import pear.runtime.maths as native\nnative.abs(\"bad\")",
         "import pear.runtime\nlog(1)",
         "log(pear.runtime.maths.abs(-2))",
@@ -156,6 +401,7 @@ fn embedded_sources_override_search_paths_without_granting_primitive_access() {
         rejects(text, "P111");
     }
     for text in [
+        "#runtime.bindings.maths as runtime\nimport std.maths",
         "import pear.runtime.string",
         "import pear.runtime.maths\nimport std.maths",
         "import std.maths\nimport pear.runtime.maths",
@@ -1074,6 +1320,7 @@ fn loader_errors_are_user_diagnostics() {
     entry.program.statements.push(Stmt::new(
         StmtKind::Import(Import {
             module: "../escape".into(),
+            runtime_binding: false,
             alias: None,
             names: vec![],
         }),

@@ -1,0 +1,6 @@
+import std.testing as t
+
+@t.test("A score of 79 passes")
+fn wrong_threshold() {
+  try t.assert(79 >= 80, "The minimum score is 80")
+}

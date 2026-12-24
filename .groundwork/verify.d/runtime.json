@@ -33,7 +33,7 @@
       "guide": ".groundwork/guides/runtime.md#ownership-and-tasks"
     },
     "runtime-libraries": {
-      "description": "Compiled Pear standard modules call typed internal operations for filesystem, network, mathematics, data, temporal, lock and established cryptographic libraries.",
+      "description": "Compiled Pear standard modules call typed internal operations for arguments, child processes, regular expressions, filesystem, network, mathematics, data, temporal, lock and established cryptographic libraries.",
       "paths": ["runtime/**", "crates/pear-runtime/**", "stdlib/**"],
       "entry": "pear_runtime::standard_sources, pear_runtime::signatures and pear_builtin",
       "guide": ".groundwork/guides/runtime.md#libraries-and-platforms"

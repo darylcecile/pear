@@ -1,0 +1,129 @@
+module router
+import std.data as data
+import std.net as net
+
+export annotation get(path: String) on method
+
+export macro controller(prefix: String = "") on class {
+  fn dispatch(path: String) -> String {
+    $each(get) {
+      if path == $prefix + $value(path) {
+        return http.response("200 OK", self.$member())
+      }
+    }
+    http.response("404 Not Found", "Not found\n")
+  }
+
+  fn handle(mut peer: net.Socket) -> Nat fails net.NetError {
+    let request = try http.read(mut peer)
+    if not request.error.is_empty() {
+      return try net.tcp_send(mut peer, request.error.bytes())
+    }
+    try net.tcp_send(mut peer, self.dispatch(request.path).bytes())
+  }
+}
+
+export class Request {
+  construct(path: String, error: String) {
+  }
+}
+
+export fn response(status: String, body: String) -> String {
+  let size = len(body.bytes()).to_string()
+  let headers = "Content-Type: text/plain; charset=utf-8\r\nConnection: close\r\n"
+  return "HTTP/1.1 " + status + "\r\n" + headers + "Content-Length: " + size + "\r\n\r\n" + body
+}
+
+fn bad_request() -> Request {
+  Request("", response("400 Bad Request", "Bad request\n"))
+}
+
+// This example accepts one bodyless ASCII GET per connection.
+fn parse(request: String) -> Request fails data.DataError {
+  let lines = try request.split("\r\n")
+  let parts = try lines[0].split(" ")
+  if len(parts) != 3 {
+    return bad_request()
+  }
+  if parts[0] != "GET" or not parts[1].starts_with("/") or parts[2] != "HTTP/1.1" {
+    return bad_request()
+  }
+
+  var host = false
+  var i = 0
+  for line in lines {
+    for char in line {
+      if char < " " or char > "~" {
+        return bad_request()
+      }
+    }
+    i += 1
+    if i == 1 {
+      continue
+    }
+    if i > len(lines) - 2 {
+      if not line.is_empty() {
+        return bad_request()
+      }
+      continue
+    }
+    let fields = try line.split(":")
+    if len(fields) < 2 or fields[0].is_empty() {
+      return bad_request()
+    }
+    let name = fields[0].to_ascii_lowercase()
+    for char in name {
+      if not "abcdefghijklmnopqrstuvwxyz0123456789-".contains(char) {
+        return bad_request()
+      }
+    }
+    if name == "content-length" or name == "transfer-encoding" {
+      return bad_request()
+    }
+    if name == "host" {
+      if host or fields[1].trim().is_empty() {
+        return bad_request()
+      }
+      host = true
+    }
+  }
+  if not host {
+    return bad_request()
+  }
+  Request(parts[1], "")
+}
+
+export fn read(mut peer: net.Socket) -> Request fails net.NetError {
+  var request = ""
+  repeat 16 {
+    let chunk = try net.tcp_receive(mut peer, (4096 - len(request)).min(512))
+    if len(chunk) == 0 {
+      return bad_request()
+    }
+    match data.text(chunk) {
+      Ok(text) => {
+        if len(text) != len(chunk) {
+          return bad_request()
+        }
+        request = request + text
+      }
+      Err(error) => {
+        return bad_request()
+      }
+    }
+    if request.contains("\r\n\r\n") {
+      match parse(request) {
+        Ok(parsed) => {
+          return parsed
+        }
+        Err(error) => {
+          return bad_request()
+        }
+      }
+    }
+    if len(request) == 4096 {
+      break
+    }
+  }
+  Request("", response("431 Request Header Fields Too Large", "Request limit exceeded\n"))
+}

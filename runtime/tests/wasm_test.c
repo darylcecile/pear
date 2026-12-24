@@ -49,6 +49,16 @@ static void prelude(PearContext *context) {
     assert(pear_result_is_ok(context, result) && !strcmp(pear_as_string(context, pear_result_value(context, result), NULL), "éé"));
     result = CALL("pear.runtime.string.repeated", STR("x"), OWN(pear_nat(UINT64_MAX)));
     assert(!pear_result_is_ok(context, result));
+    result = CALL("std.regex.compile", STR("fruit-(🍐|é)\\d+$"));
+    assert(pear_result_is_ok(context, result));
+    PearValue *rule = OWN(pear_result_take(context, result));
+    assert(pear_as_bool(context, CALL("std.regex.is_match", rule, STR("ripe fruit-🍐42"))));
+    result = CALL("std.regex.captures", rule, STR("ripe fruit-🍐42"));
+    assert(pear_result_is_ok(context, result));
+    const PearValue *part = pear_index(context, pear_result_value(context, result), OWN(pear_nat(1)));
+    assert(!strcmp(pear_as_string(context, pear_field(context, part, "text"), NULL), "🍐"));
+    assert(!pear_as_bool(context, CALL("std.regex.is_match", rule, STR("fruit-é42x"))));
+    assert(!pear_result_is_ok(context, CALL("std.regex.compile", STR("[z-a]"))));
     assert(!pear_context_failed(context)); pear_frame_free(frame);
     #undef OWN
     #undef STR
@@ -94,9 +104,15 @@ int main(void) {
     calendar_values(context);
     PearValue *text = pear_string("pear", 4), *number = pear_nat(4);
     PearValue *args[] = {text, number};
+    PearValue *empty = pear_sequence(context, PEAR_LIST, 0, NULL);
+    capability(context, "std.process.run", 3, (PearValue *[]){text, empty, number});
+    pear_drop(context, empty);
     capability(context, "std.files.read", 1, args);
     capability(context, "std.net.get", 1, args);
     capability(context, "std.net.tcp_connect", 2, args);
+    capability(context, "std.net.tcp_listen", 2, args);
+    capability(context, "std.net.tcp_accept", 1, args);
+    capability(context, "std.net.tcp_local_port", 1, args);
     capability(context, "std.concurrency.lock", 0, NULL);
     capability(context, "std.crypto.random_bytes", 1, &number);
     PearValue *bytes = pear_bytes((const unsigned char *)"abc", 3);

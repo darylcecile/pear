@@ -8,9 +8,17 @@ The backend never receives a failed required proof.
 `check` does not call the backend.
 The formatter only parses. It can format semantically invalid source.
 
-`check`, `lint`, and `fmt` select `.pr` files in the current directory when
+`check`, `expand`, `test`, `lint`, and `fmt` select `.pr` files in the current directory when
 no path is given. Selection is nonrecursive and sorted. `run` and `compile`
 select `main.pr`, or require one unambiguous source file.
+
+`pear expand examples/web/main.pr --json` must show calls to both controller
+methods. `crates/pear-cli/tests/macros.rs` changes an imported template and
+checks the new behavior and reuse of the original handler.
+`pear run examples/cli.pr -- 20 -3 25` must print `42`.
+`pear test examples/testing --json` must report two passes.
+Adding `examples/failing-tests` must add an assertion failure and return 4.
+Only annotations resolved to `std.testing.test` select functions.
 
 Diagnostics come from `Diagnostic::to_json` and `Diagnostic::render`.
 Proof status is not a diagnostic string. JSON has a separate `proofs` array.
@@ -66,6 +74,13 @@ The ORC execution measurement comes from the backend timer around generated
 code. It includes lazy compilation. No command duration substitutes for that
 execution timer. Clean and edited checks use the same source path and cache.
 The edit must reuse the caller type check and repeat the dependent model.
+
+`regex.log` records a separate optimized native matcher benchmark. It compares
+scalar and SSE2 prefix searches on the same inputs when SSE2 is available.
+It also runs a separate scalar-only build to check the portable fallback.
+The general state-machine cases have no prefix to accelerate. The capture
+case includes the time to make, check and release the result. Check that every
+search returns the expected answer. Do not use a fixed speed ratio as a gate.
 
 These checks declare assertions. Their existence does not establish a pass.
 Read the retained Groundwork run and actual evidence before claiming success.

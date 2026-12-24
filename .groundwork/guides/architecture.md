@@ -421,7 +421,9 @@ threads, sockets, or crypto must report capability errors, not fake success.
 Public APIs and the Files effect come from parsed `stdlib/` Pear declarations.
 The loader embeds those files so installed tools do not depend on checkout paths.
 `pear_runtime::signatures()` describes typed reserved primitives and core builtins.
-Only trusted bundled sources can import `pear.runtime.*`.
+Only trusted bundled sources can use `#runtime.bindings.*`. The internal
+`pear.runtime.*` names are not source imports. See the
+[annotation decision](../decisions/annotations.md).
 Codegen maps a primitive through `primitive_target` to its native operation.
 Public wrappers retain their compiled definitions for direct and first-class calls.
 Explicit effects come from source effect declarations, never a module name.

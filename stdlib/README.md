@@ -8,6 +8,10 @@ standard module does not depend on the working directory or a checkout.
 
 | Source | Native boundary |
 | --- | --- |
+| [`std.cli`](std/cli.pr) | UTF-8 arguments for this execution |
+| [`std.process`](std/process.pr) | Direct child commands and explicit shell execution on Linux |
+| [`std.testing`](std/testing.pr) | None. Assertions use ordinary Pear errors. |
+| [`std.regex`](std/regex.pr) | Compile a pattern, search text and extract fields |
 | [`std.files`](std/files.pr) | `Files` effect; default POSIX and C provider |
 | [`std.maths`](std/maths.pr) | Checked integers and system libm |
 | [`std.net`](std/net.pr) | libcurl HTTP/HTTPS and POSIX TCP sockets |
@@ -47,8 +51,10 @@ non-ASCII text. Splitting uses a nonempty literal separator and keeps empty
 fields. Zero repetitions produce an empty String. All methods leave the
 receiver unchanged.
 
-The reserved `pear.runtime.*` namespace contains typed native operations and
-opaque representation aliases. Only the bundled sources can import it.
+Use `#runtime.bindings.net` in the bundled network module to bind `runtime`.
+Use `as` to select another local name, as in the prelude.
+The compiler reserves these directives for the exact bundled sources.
+The internal `pear.runtime.*` identifiers are not importable modules.
 `pear_runtime::signatures()` describes this internal boundary, not the public
 library. Public wrappers remain compiled functions, including when stored in
 variables. Native operation dispatch cannot replace their bodies.

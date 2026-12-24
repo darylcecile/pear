@@ -159,12 +159,35 @@ impl Checker {
     pub(crate) fn resolve_imports(&mut self, units: &BTreeMap<String, ModuleUnit>) {
         for (module, unit) in units {
             self.module = module.clone();
+            let mut annotation_names = unit
+                .program
+                .macros
+                .iter()
+                .map(|decl| decl.name.as_str())
+                .collect::<BTreeSet<_>>();
+            for site in &unit.program.annotations {
+                if site.kind == AnnotationTarget::Function
+                    && let Some(expansion) = &site.expansion
+                {
+                    for name in &expansion.names {
+                        if self.prelude_exports.contains_key(name)
+                            || self.result.functions.contains_key(name)
+                        {
+                            self.error(
+                                "P112",
+                                format!("Generated function `{name}` would hide an implicit name."),
+                                &site.span,
+                            );
+                        }
+                    }
+                }
+            }
             for statement in &unit.program.statements {
                 let StmtKind::Import(import) = &statement.kind else {
                     continue;
                 };
                 if (import.module == "pear.runtime" || import.module.starts_with("pear.runtime."))
-                    && !self.trusted_modules.contains(module)
+                    && (!import.runtime_binding || !self.trusted_modules.contains(module))
                 {
                     self.error(
                         "P111",
@@ -210,7 +233,23 @@ impl Checker {
                 } else {
                     for name in &import.names {
                         let canonical = format!("{}.{name}", import.module);
+                        let annotation = units.get(&import.module).is_some_and(|unit| {
+                            unit.program
+                                .macros
+                                .iter()
+                                .any(|decl| decl.name == *name && decl.exported)
+                        });
+                        if annotation && !annotation_names.insert(name.as_str()) {
+                            self.error(
+                                "P112",
+                                format!("Duplicate imported annotation `{name}`."),
+                                &statement.span,
+                            );
+                        }
                         if !self.known_symbol(&canonical) {
+                            if annotation {
+                                continue;
+                            }
                             self.error(
                                 "P100",
                                 format!("No exported name `{canonical}`."),

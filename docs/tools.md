@@ -5,7 +5,10 @@
 ```sh
 pear check main.pr
 pear check main.pr --json
+pear expand main.pr --json
+pear test tests
 pear run main.pr
+pear run main.pr -- "green pear" --verbose
 pear compile main.pr --target native -o ./main
 pear compile main.pr --target wasm -o main.wasm
 pear lint main.pr
@@ -14,10 +17,13 @@ pear fmt main.pr --check
 pear fmt main.pr --stdout
 ```
 
-`check` does not generate code.
+`check` checks the expanded source. It does not build an executable.
+`expand` also shows [generated declarations](macros.md#inspect-the-result).
+Neither command runs the program.
+`test` runs [annotated tests](testing.md) with LLVM ORC.
 `run` uses LLVM ORC.
 `compile` uses LLVM and produces the selected target.
-All three use the same type, ownership, effect and required-proof checks.
+These commands use the same type, ownership, effect and required-proof checks.
 `lint` adds unused-import warnings. Warnings alone do not fail the command.
 
 `fmt` writes two-space indentation.
@@ -25,13 +31,13 @@ It parses the source but does not require successful type or proof checks.
 `--check` reports whether formatting must change. It does not write the file.
 `--stdout` prints one formatted source file. It does not write the file.
 
-With no path, `check`, `lint`, and `fmt` use `.pr` files in the current directory.
+With no path, `check`, `expand`, `test`, `lint`, and `fmt` use `.pr` files in the current directory.
 They do not search subdirectories.
 With no path, `run` and `compile` use `main.pr`.
 If `main.pr` does not exist, they require one `.pr` file in that directory.
 Use `-I DIR` to add a module search directory.
-`pear run main.pr -- ARG ...` passes arguments to the backend.
-The current backend rejects them because Pear has no script-argument binding.
+With `pear run`, put program arguments after `--`.
+Read them with [`std.cli.args()`](cli-programs.md).
 
 ## Proofs and saved results
 
@@ -61,6 +67,9 @@ It includes `ok`, `exit_code`, `diagnostics`, `proofs`, `reused`, and `repeated`
 Program output is in `stdout` and `stderr`.
 A compile result has `artifact`.
 A run result has `execution`, including separate backend timers.
+`expand` adds `expansions` for the annotations it checks.
+`test` adds `tests` with counts and individual results.
+See the [agent guide](agents.md) for a complete edit cycle.
 
 Each diagnostic has `code`, `message`, `severity`, `file`, and `range`.
 The four range numbers are start line, start column, end line, and end column.
@@ -76,10 +85,10 @@ Do not infer proof success from an empty diagnostic list.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The command succeeded. |
-| 1 | Source or a required proof failed, or formatting must change. |
+| 1 | Source or a required proof failed, no tests were found, or formatting must change. |
 | 2 | Command arguments or source selection are invalid. |
 | 3 | A tool or file operation failed. |
-| 4 | The executed program failed. |
+| 4 | The program or a test failed during execution. |
 
 ## Backend tools
 

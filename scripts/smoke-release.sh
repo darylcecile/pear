@@ -14,6 +14,11 @@ cd "$work/project"
 pear="$toolkit/bin/pear"
 test -s "$toolkit/lib/libpear_runtime.a"
 test -s "$toolkit/share/pear/runtime/pear_runtime.c"
+test -s "$toolkit/share/pear/runtime/pear_process.c"
+test -s "$toolkit/share/pear/runtime/pear_regex.c"
+test -s "$toolkit/share/pear/runtime/pear_captures.c"
+test -s "$toolkit/share/pear/runtime/pear_unicode.c"
+test -s "$toolkit/share/pear/runtime/pear_categories.inc"
 test -s "$toolkit/share/pear/runtime/pear_runtime.h"
 "$pear" --version | tee "$work/version.txt"
 grep -q '^pear ' "$work/version.txt"
@@ -21,6 +26,7 @@ grep -q '^pear ' "$work/version.txt"
 grep -q 'Usage: pear' "$work/help.txt"
 cat > main.pr <<'EOF'
 import std.maths as maths
+import std.regex as regex
 
 fn fib(n: Nat) -> Nat {
   var (a, b) = (0, 1)
@@ -33,6 +39,10 @@ fn fib(n: Nat) -> Nat {
 log(maths.max(fib(10), fib(5)))
 log("green pear".replace("green", "ripe"))
 log("  PEAR  ".trim().to_ascii_lowercase())
+let code = try regex.compile("^\\p{Lu}{2}([0-9]+)$")
+log(regex.is_match(code, "AB42"))
+let parts = try regex.captures(code, "AB42")
+log(parts[1].text)
 EOF
 "$pear" check main.pr --no-cache --json > "$work/check.json"
 "$pear" run main.pr --no-cache --json > "$work/run.json"
@@ -44,7 +54,7 @@ import pathlib
 import sys
 
 work = pathlib.Path(sys.argv[1])
-expected = "55\nripe pear\npear\n"
+expected = "55\nripe pear\npear\ntrue\n42\n"
 for command in ("check", "run", "compile"):
     result = json.loads((work / f"{command}.json").read_text())
     assert result["ok"] and result["exit_code"] == 0, (command, result)

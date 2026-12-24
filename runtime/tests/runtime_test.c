@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 #include <assert.h>
@@ -51,6 +52,253 @@ static int64_t integer(const PearValue *v) { return pear_as_int(c, v); }
 static void text(const PearValue *v, const char *expected) {
     size_t n; const char *s = pear_as_string(c, v, &n);
     CHECK(n == strlen(expected) && !memcmp(s, expected, n));
+}
+static PearValue *compile_regex(const char *pattern) {
+    PearValue *result = B("std.regex.compile", S(pattern));
+    CHECK(pear_result_is_ok(c, result));
+    return O(pear_result_take(c, result));
+}
+static void regex_values(void) {
+    start();
+    const struct { const char *pattern, *yes, *no; } rules[] = {
+        {"^(pear|plum)s?$", "plums", "pear\n"},
+        {"a(b|c)*d+|xy", "xxabcbdd", "acb"},
+        {"^.$", "🍐", "é"},
+        {"^[é-ê🍐]+[^0-9]$", "êé🍐中", "🍐7"},
+        {"^\\w+\\s\\d+\\W\\D\\S$", "_aZ9\t42!ñx", "é 2!aa"},
+        {"^[\\d-]+[a-]\\n\\r\\t$", "3--a\n\r\t", "2b\n\r\t"},
+        {"^\\[a\\+b\\]\\.\\\\$", "[a+b].\\", "[a+b]x\\"},
+        {"a.b", "😀a界b", "a\nb"},
+        {"aa\\d$", "aaa1", "aa"},
+        {"^(ab?)*$", "", "b"},
+        {"^$", "", "x"},
+        {"cat|dog", "hotdog", "dollars"},
+        {"^x{0}y{0,0}z$", "z", "xyz"},
+        {"^a{0,}b{2,}$", "bbb", "ab"},
+        {"^(ab|[xy]🍐){2,3}$", "x🍐abab", "abababab"},
+        {"^(?:a{2,3}b){2}$", "aabaaab", "aabab"},
+        {"^(a?){2}b$", "b", "aaab"},
+        {"\\bpear\\b", "épear🍐", "_pear2"},
+        {"\\Bcat\\B", "scatter", "cat!"},
+        {"(?i)^[a-z]+[^A-Z]$", "Pear!", "PEAR"},
+        {"(?i)^éabc$", "éAbC", "ÉABC"},
+        {"^(?i:pear)(?-i:X)$", "PEARX", "PEARx"},
+        {"^(?i:a(?-i)b)c$", "Abc", "ABC"},
+        {"(?mi)^item$", "a\nItEm\nb", "a\nitem\r\nb"},
+        {"(?is-m)^a.b$", "A\nB", "A\nB\n"},
+        {"^(?s:.).$", "\na", "\n\n"},
+        {"^\\p{Letter}+[\\p{Nd}_]\\P{L}$", "élan中٣🍐", "élan3a"},
+        {"^[\\P{N}]+$", "x🍐", "x٢"},
+        {"(?<=🍐[a-z])\\d(?=\\w.)", "🍐a2b中", "🍐a2b"},
+        {"(?<!🍐)pear(?!s)", "pear", "🍐pear pears"},
+        {"(?i)(?<=ab)c(?=[d-f]G)", "abCeg", "abcxg"},
+        {"^(?:(?=ab)a.){2}$", "abab", "abac"},
+        {"(?=abcdefghijklmnop)", "abcdefghijklmnop", "abcdefghijklmno"},
+    };
+    for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); ++i) {
+        PearValue *rule = compile_regex(rules[i].pattern);
+        CHECK(!pear_is_copyable(rule));
+        CHECK(pear_as_bool(c, B("std.regex.is_match", rule, S(rules[i].yes))));
+        CHECK(!pear_as_bool(c, B("std.regex.is_match", rule, S(rules[i].no))));
+    }
+    CHECK(pear_as_bool(c, B("std.regex.is_match", compile_regex(""), S("any"))));
+    PearValue *nul = O(pear_string("a\0b", 3));
+    PearValue *binary = O(pear_result_take(c, B("std.regex.compile", nul)));
+    CHECK(pear_as_bool(c, B("std.regex.is_match", binary, O(pear_string("xxa\0b", 5)))));
+    CHECK(!pear_as_bool(c, B("std.regex.is_match", binary, S("a"))));
+
+    const char *invalid[] = {"(", "(x", "x)", "()", "a|", "|b", "[]", "[", "[^]", "[z-a]", "[a-\\s]",
+        "[\\x]", "[[a]]", "\\", "\\p{BadProperty}", "(a)\\1", "*a", "a??", "a++", "^*", "$+",
+        "\\pL", "\\P{L", "\\p{}", "[\\p{L}-z]", "[a-\\P{Nd}]", "[\\b]", "\\b{2}",
+        "a{}", "a{,3}", "a{1", "a{3,2}", "a{2,x}", "a{2}?", "a{1,,}", "a{99999999999999999999999}",
+        "a{513}", "a{512,}", "a{0,257}", "(ab){200}", "(?:x{128}){5}", "(?i)*", "(?x)", "(?ii)",
+        "(?i-)", "(?-:x)", "(?:)", "(?<name>x)", "(?=)", "(?=a+)", "(?=a|b)", "(?=^a)",
+        "(?=(a))", "(?<!a{1})", "(?<=a", "(?=a)*", "(?=abcdefghijklmnopq)"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        PearValue *result = B("std.regex.compile", S(invalid[i]));
+        err(result);
+        CHECK(!strcmp(result->as.result.value->as.object.name, "std.regex.RegexError"));
+        CHECK(pear_length(c, pear_field(c, pear_result_value(c, result), "message")) > 0);
+    }
+    char large[4098]; memset(large, 'a', sizeof(large));
+    large[4097] = 0;
+    err(B("std.regex.compile", S(large)));
+    large[513] = 0;
+    err(B("std.regex.compile", S(large)));
+    large[512] = 0;
+    CHECK(pear_as_bool(c, B("std.regex.is_match", compile_regex(large), S(large))));
+    PearValue *exact = compile_regex("a{512}");
+    CHECK(pear_as_bool(c, B("std.regex.is_match", exact, S(large))));
+    CHECK(!pear_as_bool(c, B("std.regex.is_match", exact, S(large + 1))));
+    memset(large, '(', 32); large[32] = 'a'; memset(large + 33, ')', 32); large[65] = 0;
+    CHECK(pear_as_bool(c, B("std.regex.is_match", compile_regex(large), S("a"))));
+    large[32] = '(';
+    err(B("std.regex.compile", S(large)));
+
+    size_t n = 131072;
+    char *long_input = malloc(n + 1); CHECK(long_input);
+    memset(long_input, 'a', n); long_input[n] = '!';
+    PearValue *run = O(pear_string(long_input, n + 1));
+    CHECK(!pear_as_bool(c, B("std.regex.is_match", compile_regex("^(a+)+$"), run)));
+    CHECK(!pear_as_bool(c, B("std.regex.is_match", compile_regex("((a|aa)?)*b"), run)));
+    CHECK(!pear_as_bool(c, B("std.regex.is_match", compile_regex("^(?:a{0,3}){2,}b$"), run)));
+    memcpy(long_input + 65534, "pear42", 6);
+    CHECK(pear_as_bool(c, B("std.regex.is_match", compile_regex("pear\\d+"), O(pear_string(long_input, n)))));
+    free(long_input);
+
+    /* Unpadded buffers put the last legal starting position against ASan's
+       red zone. Exercise every vector lane and all scalar tail lengths. */
+    const char *patterns[] = {"z", "pe", "aaaXaaa", "item-\\d+", "(pe){2}", "id-(?i:test)", "(?i)item"};
+    const char *needles[] = {"z", "pe", "aaaXaaa", "item-7", "pepe", "id-Test", "ItEM"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(*patterns); ++i) {
+        const Regex *rule = compile_regex(patterns[i])->as.resource->regex;
+        size_t length = strlen(needles[i]);
+        for (size_t size = 0; size <= 70; ++size) {
+            unsigned char *s = malloc(size ? size : 1); CHECK(s);
+            memset(s, 'a', size);
+            CHECK(!rx_search(c, rule, s, size, 0) && !rx_search(c, rule, s, size, 1));
+            for (size_t offset = 0; offset + length <= size; ++offset) {
+                memcpy(s + offset, needles[i], length);
+                CHECK(rx_search(c, rule, s, size, 0) && rx_search(c, rule, s, size, 1));
+                memset(s + offset, 'a', length);
+            }
+            free(s);
+        }
+    }
+    PearValue *invalid_args[] = {S("no regex"), S("text")};
+    CHECK(!pear_builtin(c, "std.regex.is_match", 2, invalid_args)); clear_error();
+    CHECK(!pear_builtin(c, "std.regex.compile", 0, NULL)); clear_error();
+    PearValue *valid = S("abc"), *bad = S("["), *args[] = {binary, nul};
+    for (long failure = 0; failure < 16; ++failure) {
+        for (int choice = 0; choice < 3; ++choice) {
+            fail_allocation = failure;
+            PearValue *value = choice == 2 ? pear_builtin(c, "std.regex.is_match", 2, args) :
+                pear_builtin(c, "std.regex.compile", 1, choice == 0 ? &valid : &bad);
+            fail_allocation = -1;
+            CHECK(pear_context_failed(c) ? !value : value != NULL);
+            pear_drop(c, value); c->error[0] = 0;
+        }
+    }
+    finish();
+}
+static void capture_matches(void) {
+    start();
+    PearValue *rule = compile_regex("item-(\\p{Letter}{2,4})([0-9]+)?(?=!)");
+    const PearValue *groups = ok(B("std.regex.captures", rule, S("🍐item-Δé42!")));
+    CHECK(pear_length(c, groups) == 3);
+    text(pear_field(c, pear_index(c, groups, N(0)), "text"), "item-Δé42");
+    const PearValue *first = pear_index(c, groups, N(1));
+    text(pear_field(c, first, "text"), "Δé");
+    CHECK(pear_as_nat(c, pear_field(c, first, "begin")) == 6);
+    CHECK(pear_as_nat(c, pear_field(c, first, "end")) == 8);
+    text(pear_field(c, pear_index(c, groups, N(2)), "text"), "42");
+    CHECK(!pear_length(c, ok(B("std.regex.captures", rule, S("item-42!")))));
+    groups = ok(B("std.regex.captures", rule, S("item-ab!")));
+    CHECK(!pear_as_bool(c, pear_field(c, pear_index(c, groups, N(2)), "matched")));
+    groups = ok(B("std.regex.captures", compile_regex("(a|ab)(b*)(c*)"), S("xxabbb")));
+    text(pear_field(c, pear_index(c, groups, N(1)), "text"), "a");
+    text(pear_field(c, pear_index(c, groups, N(2)), "text"), "bbb");
+    CHECK(pear_as_bool(c, pear_field(c, pear_index(c, groups, N(3)), "matched")));
+    text(pear_field(c, pear_index(c, groups, N(3)), "text"), "");
+    groups = ok(B("std.regex.captures", compile_regex("(a.){2}"), S("a1a2")));
+    text(pear_field(c, pear_index(c, groups, N(1)), "text"), "a2");
+    groups = ok(B("std.regex.captures", compile_regex("(a?|b)*"), S("b")));
+    text(pear_field(c, pear_index(c, groups, N(0)), "text"), "");
+    const PearValue *empty = pear_index(c, groups, N(1));
+    CHECK(pear_as_bool(c, pear_field(c, empty, "matched")));
+    text(pear_field(c, empty, "text"), "");
+    groups = ok(B("std.regex.captures", compile_regex("(a?)*"), S("aaa")));
+    text(pear_field(c, pear_index(c, groups, N(1)), "text"), "a");
+    groups = ok(B("std.regex.captures", compile_regex(""), S("any")));
+    CHECK(pear_length(c, groups) == 1);
+    text(pear_field(c, pear_index(c, groups, N(0)), "text"), "");
+    err(B("std.regex.captures", compile_regex("(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)(a)"), S("")));
+    size_t n = 524288;
+    char *input = malloc(n); CHECK(input); memset(input, 'a', n);
+    PearValue *big = O(pear_string(input, n)); free(input);
+    err(B("std.regex.captures", compile_regex("((((((((((((((((a+))))))))))))))))"), big));
+    CHECK(!pear_length(c, ok(B("std.regex.captures", rule, big))));
+    CHECK(!pear_length(c, ok(B("std.regex.captures", compile_regex("^(a|aa)+b$"), big))));
+    PearValue *args[] = {rule, S("item-pear42!")};
+    for (long failure = 0; failure < 52; ++failure) {
+        fail_allocation = failure;
+        PearValue *result = pear_builtin(c, "std.regex.captures", 2, args);
+        fail_allocation = -1;
+        CHECK(pear_context_failed(c) ? !result : result && pear_result_is_ok(c, result));
+        pear_drop(c, result); c->error[0] = 0;
+    }
+    finish();
+}
+static void process_values(void) {
+    start();
+    PearValue *empty = O(pear_sequence(c, PEAR_LIST, 0, NULL));
+    PearValue *args = O(pear_sequence(c, PEAR_LIST, 4, (PearValue *[]){S("%s:%s:%s"), S("a b"), S(""), S("$HOME;*")}));
+    const PearValue *output = ok(B("std.process.run", S("printf"), args, N(5000)));
+    text(pear_field(c, output, "stdout"), "a b::$HOME;*");
+    text(pear_field(c, output, "stderr"), "");
+    CHECK(integer(pear_field(c, output, "exit_code")) == 0);
+    output = ok(B("std.process.run", S("cat"), empty, N(5000)));
+    text(pear_field(c, output, "stdout"), "");
+
+    PearValue *shell = S("/bin/sh"), *limit = N(5000);
+    PearValue *command = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){
+        S("-c"), S("head -c 131072 /dev/zero >&2; printf '🍐'; exit 7")}));
+    output = ok(B("std.process.run", shell, command, limit));
+    CHECK(integer(pear_field(c, output, "exit_code")) == 7);
+    text(pear_field(c, output, "stdout"), "🍐");
+    CHECK(pear_length(c, pear_field(c, output, "stderr")) == 131072);
+    PearValue *invalid = O(pear_sequence(c, PEAR_LIST, 1, (PearValue *[]){O(pear_string("a\0b", 3))}));
+    err(B("std.process.run", S("printf"), invalid, limit));
+    err(B("std.process.run", S(""), empty, limit));
+    err(B("std.process.run", S("/no/such/pear-program"), empty, limit));
+    err(B("std.process.run", S("true"), empty, N(0)));
+    const struct { const char *script, *error; unsigned timeout; } failures[] = {
+        {"printf '\\377' >&2", "process output is not UTF-8", 5000},
+        {"head -c 8388609 /dev/zero", "process output exceeds 8 MiB", 5000},
+        {"exec sleep 5", "process timed out", 30},
+        {"exec 1>&- 2>&-; exec sleep 5", "process timed out", 30},
+    };
+    for (size_t i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+        args = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){S("-c"), S(failures[i].script)}));
+        PearValue *result = B("std.process.run", shell, args, N(failures[i].timeout));
+        err(result);
+        text(pear_field(c, pear_result_value(c, result), "message"), failures[i].error);
+    }
+    args = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){S("-c"), S("printf A; printf B >&2")}));
+    PearValue *call[] = {shell, args, limit};
+    for (long failure = 0; failure < 22; ++failure) {
+        fail_allocation = failure;
+        PearValue *result = pear_builtin(c, "std.process.run", 3, call);
+        fail_allocation = -1;
+        CHECK(pear_context_failed(c) ? !result : result && pear_result_is_ok(c, result));
+        pear_drop(c, result); c->error[0] = 0;
+    }
+    finish();
+}
+static void program_arguments(void) {
+    char input[] = "first";
+    const char *args[] = {input, ""};
+    c = pear_context_new_with_args(2, args); CHECK(c); f = pear_frame_new(c); CHECK(f); ++cases;
+    input[0] = 'F';
+    PearContext *other = pear_context_new_with_args(0, NULL); CHECK(other);
+    PearValue *empty = pear_builtin(other, "pear.runtime.cli.args", 0, NULL);
+    CHECK(empty && !pear_length(other, empty) && !pear_context_failed(other));
+    text(pear_index(c, B("pear.runtime.cli.args"), N(0)), "first");
+    pear_drop(other, empty); pear_context_free(other);
+    finish();
+
+    const char *invalid[] = {"good", "\xff"};
+    c = pear_context_new_with_args(2, invalid);
+    CHECK(c && pear_context_failed(c) && strstr(pear_context_error(c), "UTF-8"));
+    pear_context_free(c); c = NULL;
+    for (long index = 0; index < 10; ++index) {
+        fail_allocation = index;
+        PearContext *context = pear_context_new_with_args(2, args);
+        int failed = fail_allocation == -1;
+        fail_allocation = -1;
+        CHECK((!context || pear_context_failed(context)) == failed);
+        pear_context_free(context);
+    }
 }
 static void bytes_hex(const PearValue *v, const char *expected) {
     CHECK(pear_tag(v) == PEAR_BYTES && strlen(expected) == pear_length(c, v) * 2);
@@ -477,6 +725,53 @@ static unsigned server_start(Server *server, pthread_t *thread, int http) {
     CHECK(!bind(server->fd, (struct sockaddr *)&address, sizeof(address))); CHECK(!listen(server->fd, 1));
     socklen_t n = sizeof(address); CHECK(!getsockname(server->fd, (struct sockaddr *)&address, &n));
     CHECK(!pthread_create(thread, NULL, server_run, server)); return ntohs(address.sin_port);
+}
+static void network_server(void) {
+    start();
+    PearValue *host = S("127.0.0.1");
+    err(B("std.net.tcp_listen", S(""), N(0)));
+    err(B("std.net.tcp_listen", S("0"), N(0)));
+    err(B("std.net.tcp_listen", O(pear_string("127.0.0.1\0x", 11)), N(0)));
+    err(B("std.net.tcp_listen", host, N(65536)));
+    PearValue *listener = (PearValue *)ok(B("std.net.tcp_listen", host, N(0)));
+    PearValue *port = (PearValue *)ok(B("std.net.tcp_local_port", listener));
+    CHECK(integer(port) > 0 && integer(port) <= 65535);
+    err(B("std.net.tcp_listen", host, port));
+    err(B("std.net.tcp_send", listener, B("std.data.bytes", S(""))));
+    err(B("std.net.tcp_receive", listener, N(1)));
+    for (long failure = 0; ; ++failure) {
+        CHECK(failure < 16);
+        PearValue *client = (PearValue *)ok(B("std.net.tcp_connect", host, port));
+        fail_allocation = failure;
+        PearValue *accepted = pear_builtin(c, "std.net.tcp_accept", 1, &listener);
+        fail_allocation = -1;
+        int success = accepted != NULL;
+        if (!accepted) {
+            clear_error();
+        } else {
+            PearValue *stream = (PearValue *)ok(accepted);
+            CHECK(pear_equal(ok(B("std.net.tcp_local_port", stream)), port));
+            err(B("std.net.tcp_accept", stream));
+            int options[] = {SO_RCVTIMEO, SO_SNDTIMEO};
+            for (size_t i = 0; i < 2; ++i) {
+                struct timeval timeout;
+                socklen_t n = sizeof(timeout);
+                CHECK(!getsockopt(stream->as.resource->descriptor, SOL_SOCKET, options[i], &timeout, &n));
+                CHECK(timeout.tv_sec == 5);
+            }
+            ok(B("std.net.close", listener));
+            err(B("std.net.tcp_accept", listener));
+            err(B("std.net.tcp_local_port", listener));
+            err(B("std.net.close", listener));
+            ok(B("std.net.tcp_send", stream, B("std.data.bytes", S("x"))));
+            bytes_hex(ok(B("std.net.tcp_receive", client, N(1))), "78");
+        }
+        pear_drop(c, accepted);
+        CHECK(pear_length(c, ok(B("std.net.tcp_receive", client, N(1)))) == 0);
+        ok(B("std.net.close", client));
+        if (success) break;
+    }
+    finish();
 }
 static void network(void) {
     start(); Server server; pthread_t thread; char url[128];
@@ -1098,6 +1393,12 @@ static void allocation_edges(void) {
         const PearType resource = {.kind = PEAR_TYPE_RESOURCE, .name = "std.concurrency.Lock"};
         boundary_value = pear_clone(c, lock);
         PearValue *live = pear_effect_call_typed(c, "Custom", "get", 0, NULL, &resource); CHECK(live); pear_drop(c, live);
+        const PearType regex = {.kind = PEAR_TYPE_RESOURCE, .name = "std.regex.Regex"};
+        boundary_value = pear_result_take(c, B("std.regex.compile", S("^pear$")));
+        live = O(pear_effect_call_typed(c, "Custom", "get", 0, NULL, &regex));
+        CHECK(pear_as_bool(c, B("std.regex.is_match", live, S("pear"))));
+        boundary_value = pear_result_take(c, B("std.regex.compile", S("x")));
+        CHECK(!pear_effect_call_typed(c, "Custom", "get", 0, NULL, &resource)); clear_error();
         pear_end_provide(c, scope);
         CHECK(!boundary_fixture("Custom", "get", &resource, "{\"Ok\":{}}")); clear_error();
         PearValue *allocation_object = O(pear_object(c, "example.Box", 2, object_names,
@@ -1391,6 +1692,13 @@ static void temporal_values(void) {
     finish();
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--regex")) {
+        regex_values(); capture_matches();
+        puts("runtime regex: syntax, captures, limits, Unicode, pathological cases and scan boundaries passed"); return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--arguments")) {
+        program_arguments(); puts("runtime arguments: context ownership, UTF-8 and allocation cleanup passed"); return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--prelude")) {
         primitive_values(); puts("runtime prelude: conversions, UTF-8 strings, domain errors and allocation cleanup passed"); return 0;
     }
@@ -1400,8 +1708,11 @@ int main(int argc, char **argv) {
     CHECK(!setenv("NO_PROXY", "*", 1));
     CHECK(!setenv("no_proxy", "*", 1));
     signal(SIGPIPE, SIG_IGN);
-    scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
-    filesystem_replay(); temporal_crypto(); network(); concurrency(); allocation_cleanup();
+    if (argc == 2 && !strcmp(argv[1], "--network")) {
+        network(); network_server(); puts("runtime network: loopback and socket cleanup passed"); return 0;
+    }
+    program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
+    regex_values(); capture_matches(); filesystem_replay(); temporal_crypto(); network(); network_server(); concurrency(); allocation_cleanup();
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
     printf("runtime: %u behavioral groups passed\n", cases);
     return 0;

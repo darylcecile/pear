@@ -1,99 +1,44 @@
 # Pear language reference
 
+Pear checks types, ownership and effects before it runs your program.
+Start with a script. Add functions for repeated calculations.
+Add a stronger rule when you need to prevent a specific error.
+
+| Task | Read |
+| --- | --- |
+| Write a script or calculate a value | [01. Functions](#01-scripts-functions-and-values), [operators and control flow](expressions.md) |
+| Store or transform data | [Collections](expressions.md#choose-a-collection), [lambdas](expressions.md#pass-a-function), [generics](expressions.md#reuse-code-for-different-types) |
+| Search text or check its format | [String methods](standard-library.md#value-methods), [regular expressions](regex.md) |
+| Share code or group data with methods | [02. Modules](#02-modules-and-names), [03. Classes and prototypes](#03-classes-and-prototypes) |
+| Describe a declaration or generate related functions | [Annotations and macros](macros.md) |
+| Control who can change or release a value | [04. Ownership](#04-ownership-and-borrows) |
+| Handle failure or replace live I/O | [05. Effects and errors](#05-effects-and-typed-errors), [Replay](#replay) |
+| Run independent operations together | [06. Tasks](#06-concurrent-tasks) |
+| Limit a value or the order of operations | [07. Refinements](#07-refinement-types-and-results), [08. State transitions](#08-state-transitions) |
+| Check a rule for every reachable state | [09. Finite models](#09-finite-models) |
+| Fix, run and check a program | [10. Diagnostics](#10-diagnostics), [11. Targets](#11-run-and-compile), [12. After an edit](#12-checks-after-an-edit) |
+
 ## Status
 
-[The proposal](../README.md) defines the required language.
-This reference explains all twelve proposal sections.
-It also records the small syntax choices needed to run complete examples.
-The Rust compiler implements the proposal example contracts.
-The saved local acceptance run passed all 49 migrated manifest cases:
-27 valid programs and 22 expected failures.
-LLVM ORC, native output, and WebAssembly each printed `55`.
-These are local observations, not final project acceptance.
-The consolidated verification run and full coverage gate remain pending.
-The integrated review accepted six additional boundary corrections.
-Opus and Grok closed the bounded correction review with no new findings.
-That closure covers N1, N2, and known-stage effects.
-It does not claim review of the separate collection-literal follow-up.
-The typed runtime boundary has separate passing component tests.
-The corrected checker passed 54 tests and its crate coverage gate.
-Earlier passing examples do not verify the corrected compiler snapshot.
-The new CLI run verifies canonical recordings and fatal Replay misses.
-It does not establish final whole-workspace acceptance.
-See [the correction record](../.groundwork/decisions/review-corrections.md).
-See [proposal coverage](proposal-coverage.md) for assertions and evidence.
-See [gap decisions](../.groundwork/decisions/language-gaps.md) for assumptions.
-See [Getting started](getting-started.md) to build Pear.
-See [Tools](tools.md), [LLVM backends](backends.md), and
-[Standard library](standard-library.md) for operational details.
-
-This document uses short sentences, active voice, and consistent terms.
-It aims to follow Simplified Technical English.
-It does not claim certified ASD-STE100 compliance.
+The section numbers follow the [language proposal](../README.md).
+This guide uses the compiler's [syntax decisions](../.groundwork/decisions/language-gaps.md)
+and [checked contracts](../.groundwork/decisions/review-corrections.md).
+See [proposal coverage](proposal-coverage.md) for evidence and limits.
 
 ## Example contract
 
-Run example commands from the repository root.
-Each example supplies its input values.
-The module examples also supply their imported user modules.
-Examples that import `std.files` require the standard library.
+[Install or build Pear](getting-started.md). Save each example separately as
+`main.pr` unless the instructions name another file. Run `pear run main.pr`.
+Run commands that use `examples/` from the repository root.
 
-[The example manifest](../examples/expected.json) separates valid programs from
-programs that must fail.
-Its `expected` fields are requirements, not observed results.
-The manifest keeps its initial `unverified` labels.
-It is not the results ledger.
-The coverage table links the saved run that checks each case.
-Never run an error example as a success test.
+The [example manifest](../examples/expected.json) gives expected results, not
+test reports. Some examples must fail. Check the stated error or proof result
+for those files. See [testing](testing.md) and the [agent guide](agents.md).
 
 ## 01. Scripts, functions, and values
 
-A script can contain top-level calls.
-`print` and `log` write a value to the console.
-Braces define a block.
-Indentation does not change the block.
-`//` starts a line comment.
-
-`fn` declares a function.
-Parameters have names and types.
-`->` gives the result type.
-`return` ends the function and supplies its result.
-Without `return`, the last expression supplies the result.
-A function with no result has type `Unit`.
-
-`let` prevents reassignment of a name.
-`var` permits reassignment.
-Neither declaration makes a class instance a deep immutable prototype.
-A name is visible in its block and inner blocks.
-A parameter is visible in its function.
-A name in an inner block can hide an outer name.
-The outer name keeps its value.
-
-`Nat` holds nonnegative 64-bit integers.
-`Int` holds signed 64-bit integers.
-`Bool` holds `true` or `false`.
-`String` holds text.
-This reference uses `Text` as an alias for `String`.
-These widths are implementation gap decisions.
-An overflow reports failure.
-It must not silently change the value.
-
-An expected collection type also applies to its fresh literal members.
-This includes nested lists, sets, maps, and tuples:
-
-```pear
-let values: List[Int] = [1, -2]
-let nested: List[List[Int]] = [[1], [-2]]
-let unique: Set[Int] = set { 1, -2 }
-let names: Map[Int, String] = { 1: "a", -2: "b" }
-let pair: (Int, Float) = (1, 2)
-```
-
-Fitting numeric literals use the expected member types.
-The rule also applies to fresh function arguments and result literals.
-It does not convert existing `List[Nat]` storage to `List[Int]`.
-A bound `Nat` value does not become `Int` merely by entering a typed list.
-Out-of-range literals and incompatible members are rejected.
+A script can contain just `print("Hello")`. No `main` function is necessary.
+Use top-level calls to start work. Use `print` or `log` for console output.
 
 ```pear
 fn fib(n: Nat) -> Nat {
@@ -104,26 +49,48 @@ fn fib(n: Nat) -> Nat {
   return a
 }
 
-log(fib(10))
+log(fib(10))  // 55
 ```
 
-`repeat n` runs the block `n` times.
-For zero, it does not run the block.
-A tuple groups values in order.
-Tuple assignment evaluates all right-hand values before it changes a target.
-Thus, the assignment above uses the old `a` and the old `b`.
+- `fn` declares a function. `n: Nat` accepts a nonnegative integer.
+  `-> Nat` specifies the result type. Omit `->` for a `Unit` result.
+- Use `return` to end a function. Otherwise, the final expression gives
+  the result. Use `return` without a value for an early `Unit` return.
+- Use `let` to prevent reassignment. Use `var` for values that change.
+  A block can hide an outer name without changing the outer binding.
+- `(a, b)` binds both parts of a tuple. The assignment reads both old
+  values before it changes either target.
+- `repeat n` runs the block `n` times. `fib(0)` skips the block and returns 0.
 
-Examples: [Fibonacci](../examples/fibonacci.pr),
-[zero repeats and tuple assignment](../examples/values.pr), and
-[a forbidden reassignment](../examples/error_let_assignment.pr).
-The required outputs are `55`, then `2`, `1`, and `0` in the second example.
+Use braces for blocks. Indentation does not define a block.
+Separate statements with a newline or `;`. You can break a line after an
+operator. Use `//` for one line and `/* ... */` for a block comment.
+Block comments can nest. Start names with a letter or `_`. You can also
+use digits after the first character. Do not use keywords as names.
+
+### Choose a programming style
+
+You can combine these styles in one script.
+
+- **Imperative:** use a loop for a sequence of updates, as in `fib`.
+- **Functional:** calculate a result from the inputs without changing them.
+  Pass a function as a value to let the caller choose a calculation.
+- **Object-oriented:** use a class when several operations need the same fields.
+- **Declarative:** use a state machine to specify permitted operations at
+  each stage. Use a model to specify a rule that must always hold.
+
+See [types](expressions.md#choose-a-type), [operators](expressions.md#combine-values),
+[branches](expressions.md#choose-a-branch), [loops](expressions.md#repeat-work)
+and [default and named arguments](expressions.md#call-a-function).
+Compare [Fibonacci](../examples/fibonacci.pr),
+[tuple assignment](../examples/values.pr) and [name scope](../examples/scopes.pr).
+Pear rejects [reassignment to `let`](../examples/error_let_assignment.pr).
 
 ## 02. Modules and names
 
-`module learning.quiz` names a module.
-Each module has a separate namespace.
-Declarations are private unless they have `export`.
-An import does not make private declarations public.
+Use a module to give related declarations a namespace.
+Keep names private unless another module needs them.
+Save this module as `learning/quiz.pr` below the directory that contains `main.pr`:
 
 ```pear
 module learning.quiz
@@ -131,145 +98,150 @@ module learning.quiz
 export type Score = Int{ 0 <= self <= 100 }
 
 export fn passed(s: Score) -> Bool {
-  return s >= 80
+  s >= 80
 }
 ```
 
-An alias imports a module name:
+`export` makes `Score` and `passed` public. The [refinement](#07-refinement-types-and-results)
+limits scores to 0 through 100.
+
+Use a module alias to show where a name comes from.
+This also prevents a conflict with another `passed` function.
+Save this entry file as `main.pr`:
 
 ```pear
 import learning.quiz as quiz
 
-log(quiz.passed(86))
+log(quiz.passed(86))  // true
 ```
 
-A named import selects public names:
+Alternatively, import just the names that you need:
 
 ```pear
 import learning.quiz.{Score, passed}
 
 let score: Score = 86
-log(passed(score))
+log(passed(score))  // true
 ```
 
-For the complete module examples, resolve `learning.quiz` to
-`learning/quiz.pr` below the entry file's directory.
-This path rule is an implementation choice.
-It is not a package registry or dependency manager.
-The standard-library resolver loads the bundled [Pear modules](standard-library.md#read-the-source).
-The compiler checks and compiles their source bodies.
+Pear maps the dots in a module name to directories.
+Use `pear check main.pr -I lib` to add a search directory. Use the same
+option for `run` or `compile`. This option does not download packages.
 
-Examples: [alias import](../examples/modules/alias.pr),
-[named import](../examples/modules/named.pr), and
-[private access](../examples/modules/error_private.pr).
-Both valid programs must print `true`.
-The [namespace example](../examples/modules/namespaces.pr) calls two functions
-with the same local name from separate modules.
+Pear bundles and compiles the [standard modules](standard-library.md#read-the-source).
+Standard imports work outside a checkout. A local file cannot replace
+a bundled module. Only bundled sources can use private runtime bindings.
+Do not copy `#runtime.bindings` directives into application code.
+Local names and explicit imports take precedence over implicit prelude names.
+
+Compare [aliases](../examples/modules/alias.pr), [named imports](../examples/modules/named.pr)
+and [separate namespaces](../examples/modules/namespaces.pr).
+An import cannot expose [private names](../examples/modules/error_private.pr).
 
 ## 03. Classes and prototypes
 
-A class defines fields and methods.
-A constructor initializes an instance.
-A destructor runs when its owner releases the instance.
-Both methods are optional.
-The gap rule makes constructor parameters into fields of the same name.
-A field used by a class method resolves to that instance's field.
-Method selection occurs at compile time.
+Use a class for values with named fields and methods.
+`construct` initializes an instance. Its parameters also declare fields.
+Inside a method, a field name refers to the current instance.
+Pear selects the method at compile time.
 
 ```pear
 class Label {
-  construct(name: Text, grams: Nat) { }
-  destruct() { }
+  construct(name: Text, grams: Nat) {}
   fn bulk() -> Bool { grams >= 500 }
 }
 
 prototype small = Label("Anjou", 250)
 let large = small with { grams: 750 }
 
-log(large.bulk())
-log(small.grams)
+log(large.bulk())  // true
+log(small.grams)   // 250
 ```
 
-`prototype small = ...` fixes every field, including nested fields.
-`with` creates an independent instance of the same class.
-The new instance shares no writable data with the source.
-Its changed fields do not change the prototype.
-`let large` fixes the name, not all fields of the new object.
-A write still needs the correct ownership permission.
+Use `prototype small = ...` for a fixed starting value.
+Pear freezes all its fields, including nested fields.
+`with` makes another instance of the same class. It shares no writable
+data with the source. `let large` fixes the name. It does not freeze
+the whole object. Writes still need [permission](#04-ownership-and-borrows).
 
-A class with a destructor cannot be copied implicitly.
-This rule also applies to a value that contains such a class.
-A constructor that stores that value needs a `take` parameter:
+If all fields have defaults, you can omit `construct`.
+Use a `var` field for state that a method must change.
+
+```pear
+class Counter {
+  var count: Nat = 0
+  fn increment() { count += 1 }
+}
+var counter = Counter()
+counter.increment()
+log(counter.count)  // 1
+```
+
+### Release an owned value
+
+Use an optional `destruct()` method for cleanup. Pear calls it when the
+owner releases the instance. A class with a destructor cannot be copied
+implicitly. The same rule applies to a value that contains that class.
 
 ```pear
 class Item {
-  construct(name: String) { }
+  construct(name: String) {}
   destruct() { log(name) }
 }
 class Shelf {
-  construct(take item: Item) { }
+  construct(take item: Item) {}
 }
 
 let item = Item("Anjou")
 let shelf = Shelf(take item)
 ```
 
-`Shelf` owns the original item.
-The constructor does not create a second item.
-`with` is an explicit request for an independent object.
-It can create a second destructor-bearing object when its fields can be copied.
-Each deliberate object runs its own destructor once.
-`with` rejects a resource field that has no independent copy operation.
-The [backend ownership tests](../crates/pear-backend/tests/ownership.rs)
-exercise constructor transfers and destructor identity.
+`Shelf` takes the original item. When Pear releases the shelf, the item
+prints `Anjou` once. Use a `take` parameter to store a noncopyable value.
+An explicit `with` can make a second instance with its own destructor.
+Each instance runs its destructor once. Pear rejects `with` if it cannot
+copy a resource field independently.
 
-`prototype String { ... }` has a different purpose.
-It declares methods for an existing type.
+### Add a method to a type
+
+Use `prototype String { ... }` to add methods, not to freeze a value.
 `self` names the receiver.
-The [standard prelude](../stdlib/prelude.pr) uses this pattern to define
-`String.replace` and `String.bytes` in Pear.
-You can add a different method:
 
 ```pear
 prototype String {
-  fn emphasize() -> String {
-    self + "!"
-  }
+  fn emphasize() -> String { self + "!" }
 }
+
+let name = "green pear"
+log(name.replace("green", "ripe").emphasize())  // ripe pear!
+log(name)                                       // green pear
 ```
 
-The supplied `replace` method changes the first literal match in a new string.
-It leaves the receiver unchanged.
-It does not use a regular expression.
-The runtime contract treats an empty search as the first empty match.
-It inserts the replacement once at the start.
+The [prelude](../stdlib/prelude.pr) defines `String.replace` and `String.bytes`
+in Pear. `replace` changes only the first literal match in a new string.
+It does not use a regular expression. An empty search inserts the replacement
+once at the start.
 
-Examples: [Label copy](../examples/prototypes.pr),
-[nested fields](../examples/prototype_nested.pr),
-[first string match](../examples/strings.pr), and
-[destructor ownership](../examples/destruction.pr).
+See [labels](../examples/prototypes.pr), [nested fields](../examples/prototype_nested.pr),
+[strings](../examples/strings.pr), [cleanup](../examples/destruction.pr)
+and the [ownership tests](../crates/pear-backend/tests/ownership.rs).
 
 ## 04. Ownership and borrows
 
-Each owned value has one owner.
-The owner keeps the value alive.
-Pear releases the value when its owner leaves the block or function.
-After an ownership transfer, the new owner controls cleanup.
+An owner keeps a value alive. Pear releases the value when its owner leaves
+the block or function. After a transfer, the new owner controls cleanup.
+Choose the least permission a function needs. Use the same mode in the
+declaration and the call.
 
-| Form | Permission | Ownership after the call |
+| Call | Permission | Can the caller use `photo` after the call? |
 | --- | --- | --- |
-| `inspect(ref photo)` | Read the value. | The caller keeps it. |
-| `crop(mut photo)` | Change the value with exclusive access. | The caller keeps it. |
-| `store(take photo)` | Own the value. | The caller loses it. |
-
-The declaration states the same permission as the call.
-Omitted `ref` means a read-only borrow.
-A borrow does not make a second owner.
-`take` does not copy the value.
+| `inspect(photo)` or `inspect(ref photo)` | Read only. | Yes. |
+| `crop(mut photo)` | Change the original with exclusive access. | Yes, with the changes. |
+| `store(take photo)` | Take ownership without a copy. | No. |
 
 ```pear
 class Image {
-  construct(width: Nat) { }
+  construct(width: Nat) {}
 }
 
 fn inspect(ref pic: Image) -> Nat { pic.width }
@@ -277,52 +249,27 @@ fn crop(mut pic: Image) { pic.width = 10 }
 fn store(take pic: Image) { log(pic.width) }
 
 var photo = Image(20)
-log(inspect(photo))
+log(inspect(photo))      // 20
 crop(mut photo)
-log(inspect(ref photo))
-store(take photo)
+log(inspect(ref photo))  // 10
+store(take photo)        // 10
 ```
 
-Several read-only borrows can be active together.
-A mutable borrow excludes all other access to the same value.
-A call cannot pass the same value as both `mut` and `ref`.
-A borrow ends after its last use.
-It cannot outlive its owner.
-Using `photo` after the final call above is a compile error.
+`ref` is the default in declarations and calls. A borrow creates no new owner.
+Several readers can borrow the same value at once.
+A `mut` borrow excludes every other access to that value.
+Do not pass the same value as both `mut` and `ref` in one call.
+Pear tracks access through aliases, fields and indices.
+If an index is unknown, it can overlap another index.
 
-A mutable argument must keep the destination's type valid.
-A refined value cannot be passed as a mutable base-type value that can break
-its rule.
-The place type must equal the instantiated mutable parameter type.
-This rule also applies inside containers.
-For compound assignment, the resulting value must satisfy the destination
-type.
-Checking only the right-hand operand is not sufficient.
-The checker proves identity updates or checks every value in a bounded integer
-domain of at most 4096 candidates.
-Otherwise, `P104` requires an explicit refinement check of the computed result.
-It suggests `try` only when the caller permits that refinement error.
-The edit replaces the full assignment and groups the right operand.
-Checker component tests pass these correction assertions.
-Consolidated verification remains separate.
+A borrow ends after its last use. It cannot outlive its owner.
+A [task](#06-concurrent-tasks) can keep a borrow active beyond the call.
+Do not read a value after `take`, even if only one branch moved it.
 
-Pear source has no raw pointers or `unsafe` blocks.
-Ownership rules do not remove the need to test compiler and runtime memory safety.
-The runtime uses ownership frames, not a tracing collector.
-It uses internal reference counts for shared task, lock, provider, and error
-records.
-Those records do not permit arbitrary writable aliases in Pear source.
+### Return an owner, not a borrow
 
-A value is noncopyable when it owns a destructor-bearing instance or a linear
-resource.
-The rule applies through nested fields and containers.
-Use `take` to move such an existing value into an owning parameter or result.
-For example, `Ok(take item)` moves the original item into its result.
-An implicit `Ok(item)` cannot copy a noncopyable item.
-
-`String` is copyable, but returning borrowed text does not silently copy it.
-`fn echo(s: String) -> String { s }` is rejected with `P203`.
-Use an operation that creates independent text, or transfer the owner:
+`String` permits independent copies. But `fn echo(s: String) -> String { s }`
+would return a borrow. Pear reports `P203`. Choose one of these operations:
 
 ```pear
 fn echo(s: String) -> String { s + "" }
@@ -335,270 +282,238 @@ log(copy)
 log(moved)
 ```
 
-Concatenation creates independent owned text.
-The caller keeps `word` after `echo`.
-The `own` call transfers `word`; the caller cannot use it again.
+Concatenation creates independent text. The caller keeps `word` after
+`echo` but loses it after `own`. Some values, such as open sockets,
+do not permit independent copies. This restriction applies through nested
+fields and containers. Use `Ok(take item)` to move such an item into a result.
 
-Examples: [legal calls](../examples/ownership.pr),
-[two read borrows](../examples/read_borrows.pr),
-[use after transfer](../examples/error_use_after_take.pr), and
-[conflicting borrows](../examples/error_borrow_overlap.pr).
+Pear source has no raw pointers or `unsafe` blocks.
+The runtime uses ownership frames, not a tracing garbage collector.
+It uses internal reference counts for shared task, lock, provider and error
+records. These counts do not grant shared write access.
+Memory safety still depends on the compiler, runtime and host.
+
+Compare [legal calls](../examples/ownership.pr) and [two readers](../examples/read_borrows.pr)
+with [use after transfer](../examples/error_use_after_take.pr)
+and [conflicting borrows](../examples/error_borrow_overlap.pr).
 
 ## 05. Effects and typed errors
 
-An effect declares operations.
-A provider implements those operations.
-A module only groups names.
-A module is not an effect.
+Use an **effect** to specify operations without choosing their implementation.
+Use a **provider** to implement them. Use a **typed error** when the caller
+can respond to a failure. A function can need an effect, return an error,
+do both or do neither.
 
-The standard library must export these declarations from `std.files`:
+| Keyword | Purpose |
+| --- | --- |
+| `import` | Bring public names into scope. This does not grant an effect. |
+| `effect` | Declare operations and their signatures without bodies. |
+| `uses` | List the effects that a function needs, not module names. |
+| `provide` | Select an implementation for a block and its calls. |
+| `fails` | List the errors that can reach the caller. |
+
+### Supply an operation
+
+Use a custom effect when the caller must choose how to get a value.
+Here the caller supplies a fixed price. The calculation does not need to
+know where the price came from.
 
 ```pear
-export effect Files {
-  fn read(path: String) -> String fails FileError
-  fn write(path: String, content: String) fails FileError
+effect Price {
+  fn cents(fruit: String) -> Nat
+}
+class Fixed {
+  construct(amount: Nat) {}
+  fn cents(fruit: String) -> Nat { amount }
+}
+export fn bill(count: Nat) -> Nat uses Price {
+  count * Price.cents("pear")
+}
+
+provide Price = Fixed(25) {
+  log(bill(4))  // 100
 }
 ```
 
-`FileError` is a separate exported type.
-An effect operation has no body in the effect declaration.
-`uses` lists effects that a function can call.
-`fails` lists errors that it can return.
-Private functions infer these lists.
-Exported functions must declare complete lists.
-Imports make names available.
-They do not grant an effect or select a provider.
-A provider must implement every operation in the declared effect.
-Its parameter modes and types must match exactly.
-Its result can be narrower only if it satisfies the declared result type.
-Its errors must be a subset of the effect's permitted errors.
-A generic operation must work for every declared type argument.
-A matching class-name suffix does not establish this contract.
-Only the actual builtin Replay provider uses runtime schema validation instead
-of static class-operation matching.
-Naming a user class `Replay` does not grant this exception.
-`uses` does not install a missing capability.
-A custom effect needs an available provider when the call occurs.
-The checker reports `P301` for a statically missing capability.
-The default live Files capability does not make every custom effect available.
-A lexical `provide` discharges its handled effect.
-Other effects used by the provider remain requirements at that site.
-Structural provider and missing-capability checks pass their checker regressions.
-Their consolidated verification remains separate.
-The [interface example](../examples/effect_interface.pr) declares a user effect.
-The [invalid effect example](../examples/modules/error_module_effect.pr)
-tries to use a module as an effect.
+Pear infers effect and error lists for private functions.
+Declare all required effects and propagated errors on exported functions.
+Separate multiple names with commas.
+`uses Price` does not install a provider. A missing custom provider can
+cause `P301`. Native Pear supplies a default provider for `std.files.Files`,
+not for every effect.
+
+`provide` handles the named effect only. Supply any other effects that
+the provider needs. Child tasks inherit the provider.
+Pear restores the previous provider on every exit from the block.
+
+The provider must implement every operation. Parameter types and ownership
+modes must match exactly. A narrower result must satisfy the declared type.
+The provider can return only declared errors. A generic operation must work
+for every permitted type argument. A class name alone proves none of this.
+
+See [an effect declaration](../examples/effect_interface.pr) and
+[a module used incorrectly as an effect](../examples/modules/error_module_effect.pr).
+
+### Handle or pass on an error
+
+A call to `fn ... -> T fails E` gives a `Result[T, E]`.
+Use `match` to handle both outcomes here. Use `try` to extract success or
+return the error to the caller. At script level, `try` stops the program
+with a nonzero status on failure.
+
+```pear
+class Problem {
+  construct(message: String) {}
+}
+
+fn divide(total: Nat, count: Nat) -> Nat fails Problem {
+  if count == 0 { return Err(Problem("empty box")) }
+  total / count
+}
+
+match divide(12, 0) {
+  Ok(value) => log(value)
+  Err(reason) => log(reason.message)
+}
+log(try divide(12, 3))
+```
+
+This prints `empty box` and then `4`. The explicit check prevents division
+by zero. A runtime arithmetic fault is not a `Problem` result.
+
+Use an ordinary class for a domain error. Pear wraps a successful value
+in `Ok` once. It does not wrap an explicit `Ok` or `Err` again.
+Error types include their module names. Two errors with the same short name
+can have different types.
+
+A result owns its payload. For a noncopyable payload, `try` and a consuming
+`match` move the payload. Do not reuse the consumed result.
+A copyable result can supply an independent copy.
+See [typed error propagation](../examples/typed_errors.pr).
+
+### Replay
+
+Use the built-in `Replay` provider to run real program logic with saved
+effect results. This example reads the recording, not a live `app.conf`.
+Run it from the repository root.
 
 ```pear
 import std.files.{Files, FileError}
 
 export fn readConfig(path: String) -> String uses Files fails FileError {
-  return try Files.read(path)
-}
-```
-
-`T fails E` returns `Ok(T)` or `Err(E)` at a call site.
-`try` extracts `Ok` or propagates `Err`.
-A function can propagate only an error allowed by its `fails` list.
-At script level, an unhandled error stops execution with nonzero status.
-
-A result owns its payload.
-For a noncopyable payload, `try` and a consuming `match` move that payload.
-They do not clone it.
-The consumed result binding cannot be used again.
-The new owner runs the destructor when it releases the payload.
-A copyable result can still supply an independent copied value.
-
-The gap rule uses a class for a user-defined error.
-It does not add a separate exception system.
-A successful result expression in a failing function supplies `Ok`.
-An explicit `Err(value)` supplies the error.
-An explicit `Ok(value)` is not wrapped a second time.
-Nominal error types use their full module names.
-Two error classes with the same short name are not the same type.
-
-```pear
-class Problem {
-  construct(message: String) { }
+  try Files.read(path)
 }
 
-fn reject() -> Int fails Problem {
-  return Err(Problem("rejected"))
-}
-
-match reject() {
-  Ok(value) => log(value)
-  Err(reason) => log(reason.message)
-}
-```
-
-### Replay
-
-`provide` selects a provider for its block and calls made from that block.
-Child tasks inherit that provider.
-Leaving the block restores the previous provider on every exit path.
-
-```pear
 provide Files = Replay("examples/expected.json") {
-  log(try readConfig("app.conf"))
+  log(try readConfig("app.conf"))  // theme=dark
 }
 ```
 
-The fixture manifest contains a version 1 recording.
-This is input data, not evidence from a real file read.
-Each `calls` entry has an effect, operation, arguments, and one result:
+The [Files module](../stdlib/std/files.pr) exports `Files` and `FileError`.
+The `read` operation returns text or a `FileError`.
+`try` in `readConfig` can pass that error on because `fails FileError` permits it.
+
+Replay consumes the next unused entry with the same effect, operation and
+arguments. Each identical call needs a separate entry.
+Concurrent calls share the recording. Do not assume which task gets the
+first identical entry. A version 1 recording can contain this call:
 
 ```json
-{
-  "effect": "std.files.Files",
-  "operation": "read",
-  "arguments": ["app.conf"],
-  "result": {"Ok": "theme=dark"}
-}
+{"version":1,"calls":[
+  {"effect":"std.files.Files","operation":"read",
+   "arguments":["app.conf"],"result":{"Ok":"theme=dark"}}
+]}
 ```
 
-A new error recording uses the canonical type name and complete fields:
+For a recorded failure, replace the `result` value with a typed error:
 
 ```json
-{"Err": {"type": "std.files.FileError", "fields": {"message": "not found"}}}
+{"Err":{"type":"std.files.FileError","fields":{"message":"not found"}}}
 ```
 
-The writer keeps the actual error message and all other declared error fields.
-Replay also accepts `{"type":"std.files.FileError","message":"not found"}`
-as an `Err` payload when the schema has exactly one `String` message field.
-This accepts an older data shape, not a short-name alias.
-Short names such as `FileError` are not accepted.
-The coordinator approved canonical-only version 1 recordings.
-This supersedes the earlier short-label compatibility choice.
-There is no Files-specific alias or field-validation bypass.
-Two error types do not become equal because their short names match.
+- A valid recorded `Err` reaches `try` or `match`.
+- A missing entry, an absent provider or invalid data stops execution
+  before error handling. Replay never uses live I/O to fill a gap.
+- Only the built-in Replay uses runtime decoding instead of static method
+  checks. Naming a user class `Replay` gives it no special access.
 
-The compiler supplies the checked result and error types for each effect call.
-Replay validates the complete value before user `try` or `match` code runs.
-It checks canonical class names, exact fields, nested values, and refinements.
-It reconstructs the declared `Int`, `Nat`, or `Float` type.
-A union must have exactly one matching alternative.
-For example, an untagged positive integer cannot choose between `Int` and `Nat`.
-Refinement checks run outside the Replay and recording locks.
-Malformed values and unknown type descriptors stop execution.
-They do not become fabricated success values or undeclared `Err` payloads.
-The native runtime test `typed_boundaries` checks this contract.
-Final integrated compiler verification remains separate.
+Use the full class name and every declared field. Replay also accepts an
+older `message` field beside `type` for errors with just one `String` message.
+It does not accept the short name `FileError`.
+It checks nested values and refinements and restores numeric types.
+A union must match exactly one alternative. For example, a positive integer
+alone cannot select between `Int` and `Nat`.
 
-Lists, tuples, and sets use JSON arrays.
-Bytes use `{"$bytes":[0,255]}`.
-String-key maps use JSON objects.
-Other maps use `{"$map":[[key,value]]}`.
-A map with only the string key `$map` also uses that pair form.
-Functions, tasks, and OS resources cannot be reconstructed from recordings.
-A known state uses its canonical machine name, exact stage, and typed payload:
+For a state result, use the exact machine, stage and payload:
 
 ```json
 {"Ok":{"type":"__main__.Machine","fields":{"__stage":"Full","__payload":[9]}}}
 ```
 
-For `Machine.Full` with one `Int` field, the payload must contain one integer.
-Another stage cannot satisfy that schema, even with the same payload shape.
-The compiler emits an exact-stage check and validates every payload value.
-Live valid state results keep their original ownership identity.
-An unspecified stage or unresolved generic schema causes a diagnostic.
-The backend does not invent a decoder for an unknown type.
-See [the standard-library recording contract](standard-library.md#record-and-replay)
-for the full format and ownership rules.
+Here `Machine.Full` holds one integer. A different stage cannot substitute
+for it. An unspecified stage or unresolved generic schema causes a diagnostic.
+Live results keep their ownership identity. Functions, tasks and operating
+system resources cannot be reconstructed.
+See [recording formats](standard-library.md#record-and-replay) for collections,
+bytes, maps and other values.
 
-Replay consumes the next unused entry with the same effect, operation, and
-arguments.
-It must coordinate concurrent access to the recording.
-The runtime stops execution for a missing entry or absent provider.
-It does not return an effect's declared `Err` value for those failures.
-An actual recorded and valid `Err` remains catchable.
-The accepted correction changes the original missing-entry fixture's outcome,
-not its requirement to avoid live I/O.
-Replay must not access a real file as a fallback.
-The recording format is a gap decision, not original proposal syntax.
+To capture real effects, run `pear run application.pr --record recording.json`.
+**Capture performs live I/O.** It does not undo writes.
+It saves arguments and results, including calls from tasks and global
+destructors. Review the data before sharing it. Open, serialization and
+save errors stop the run.
 
-Capture real effects with:
-
-```sh
-pear run application.pr --record recording.json
-```
-
-Capture performs live I/O.
-It saves actual arguments and results, including task and global-destructor
-effects.
-It does not undo file changes.
-Recording open, serialization, and save errors stop the run.
-An opaque resource cannot become an invented saved handle.
-See [record and replay](tools.md#record-and-replay-effects) for commands.
-The [capture tests](../crates/pear-cli/tests/recording.rs) compare saved results
-after live files change or disappear.
-They also check that replayed write operations do not change the filesystem.
-
-Examples: [recorded success](../examples/effects.pr),
-[recorded error](../examples/effects_error.pr),
-[missing recording entry](../examples/replay_missing.pr), and
-[typed error propagation](../examples/typed_errors.pr).
+See [capture commands](tools.md#record-and-replay-effects),
+[capture tests](../crates/pear-cli/tests/recording.rs),
+[saved success](../examples/effects.pr), [saved failure](../examples/effects_error.pr)
+and [a missing entry](../examples/replay_missing.pr).
 
 ## 06. Concurrent tasks
 
-`scope` creates a task group.
-`spawn` starts a task in that group.
-`await` waits for a task and obtains its result.
-The group must wait for all child tasks on every exit path.
-It must also wait for a task that has no explicit `await`.
+Use tasks for independent operations. Use a normal call if the next step
+needs the previous result. Start both tasks before you wait for either one.
+Run this example from the repository root on a native host:
 
 ```pear
-scope {
-  let a = spawn readConfig("app.conf")
-  let b = spawn readConfig("user.conf")
-  log(try await a)
-  log(try await b)
+import std.files.{Files, read}
+
+provide Files = Replay("examples/expected.json") {
+  scope {
+    let app = spawn read("app.conf")
+    let user = spawn read("user.conf")
+    log(try await app)
+    log(try await user)
+  }
 }
 log("Both files loaded")
 ```
 
-Both tasks use the caller's provider.
-The first failure requests cancellation of other tasks in the group.
-The group waits for all tasks to stop.
-For a domain error, it then reports the original error payload.
-The final log runs only after a successful scope exit.
-If tasks return domain errors at the same time, the group keeps the first one
-that it records.
-A failing scope-body `try` also requests cancellation.
-A later domain error or canceled sibling does not replace the first domain error.
-Runtime faults use a separate failure channel.
-An explicit `await` or implicit scope join propagates a child runtime fault
-before user `try` or `match` handling.
-It does not convert that fault to `ConcurrencyError`.
-A real runtime fault remains fatal, even if a domain error started cancellation.
-Cleanup clears only cooperative cancellation, not a real runtime fault.
-Cancellation is cooperative.
-Runtime calls and generated loop checks observe the request.
-A blocked host operation can delay task shutdown.
+`scope` creates a group. `spawn` starts a call in that group.
+`await` waits for its task and returns the outcome. `try` then handles
+the result of `read`. The log order does not tell you which task finished first.
 
-The gap rule requires `spawn` to occur in an active `scope`.
-A task handle cannot outlive its group.
-Awaiting a task does not create a second task.
-For a noncopyable task result, the first `await` transfers the original outcome.
-A second `await` of that consumed outcome is a compile error.
-Copyable outcomes can be read again as independent values.
+Every `spawn` needs an active `scope`. A task handle cannot leave its group.
+Pear waits for every child on every exit, even without an explicit `await`.
+The final log runs only after the group succeeds.
 
-A spawned `ref` argument uses an independent snapshot when its value is copyable.
-A destructor-bearing or other noncopyable `ref` argument stays borrowed.
-The task does not make another owner or run another destructor for that loan.
-The owner must live until the child completes and is awaited, or the scope joins.
-The checker rejects a loan that outlives that owner.
-Mutable task arguments stay exclusive loans.
-Task `take` arguments transfer their original owners.
-Two tasks cannot write to the same borrowed value at the same time.
-The checker must also reject a parent access that conflicts with a live task
-borrow.
+### Choose how to pass data
 
-The standard-library `thread` and `join` functions follow the same group,
-loan, and ownership rules as `spawn` and `await`.
-`thread` accepts a pure, nonfailing callback with no parameters.
-The callback's result determines the task result type.
-This includes a function value, not only a direct function name.
+| Task argument | Rule until `await` or the end of the group |
+| --- | --- |
+| `ref` to a copyable value | The task reads an independent snapshot. |
+| `ref` to a noncopyable value | Keep the original owner alive. Do not change or move the value. |
+| `mut` | Only the task can access that value. |
+| `take` | The task owns the original. The caller loses it at the call. |
+
+These rules also apply to captured data and stored callbacks.
+Awaiting a task does not start it again. You can read a copyable outcome
+again. The first `await` moves a noncopyable outcome. A second one is an error.
+
+### Run a callback
+
+Use `thread` for a pure, nonfailing callback with no arguments.
+Its result type determines the task result type. `thread` and `join`
+can themselves fail. They use the same group, borrow and transfer rules.
 
 ```pear
 import std.concurrency.{thread, join}
@@ -606,47 +521,35 @@ import std.concurrency.{thread, join}
 fn seven() -> Int { 7 }
 scope {
   let task = try thread(seven)
-  log(try join(task))
+  log(try join(task))  // 7
 }
 ```
 
-Calling `thread` outside a scope is a compile error.
-A callback loan remains active until its task joins or its scope exits.
-A linear task result can be extracted only once.
-Callable aliases must retain these rules.
-Stored callbacks retain capture permissions and owner roots.
-A function stored in an object field still carries its capture loans.
-Source tests and component runs do not replace final integrated verification.
+### Handle group failure
 
-Examples: [inherited Replay](../examples/tasks.pr),
-[implicit join](../examples/task_join.pr),
-[scope failure](../examples/error_task_failure.pr), and
-[conflicting task writes](../examples/error_task_overlap.pr).
-Console output alone does not establish parallel execution or cancellation.
-The runtime test `concurrency` checks an active-task peak of at least two.
-It also checks cancellation and completion before scope return.
-The runtime test `task_fault_boundaries` checks fatal child faults, both await
-ownership modes, implicit joins, and unchanged domain-error identity.
-The [runtime tests](../runtime/tests/runtime_test.c) and
-[ownership tests](../crates/pear-backend/tests/ownership.rs) cover these
-assertions separately from the manifest.
-The retained native runtime component runs passed task, ownership, sanitizer,
-and thread checks.
-The consolidated report still owns final current-source acceptance.
+The first task failure requests cancellation of the other tasks.
+A failing `try` in the group body also requests cancellation.
+Pear waits for all children and keeps the first domain error it recorded.
+A later domain error or canceled sibling does not replace it.
+Cancellation is cooperative. Runtime calls and loop checks observe the request.
+A blocked host operation can delay shutdown.
+
+A runtime fault remains fatal even if a domain error started cancellation.
+An explicit `await` or implicit join reports the fault before a user `try`
+or `match` can handle it. Pear does not turn it into `ConcurrencyError`.
+
+See [inherited Replay](../examples/tasks.pr), [implicit join](../examples/task_join.pr),
+[group failure](../examples/error_task_failure.pr) and
+[conflicting writes](../examples/error_task_overlap.pr).
+The [runtime tests](../runtime/tests/runtime_test.c) check overlap,
+cancellation and fault handling. See [services](services.md) for network I/O.
 
 ## 07. Refinement types and results
 
-A refinement adds a condition to a base type.
-In `Int{ 0 <= self <= 100 }`, `self` is the value.
-Both limits are inclusive.
-The compiler rejects a known value that violates the condition.
-Thus, `passed(104)` is invalid.
-
-Use `Score.check` for an input that has not been proved valid.
-The call returns `Ok(score)` or `Err(reason)`.
-The gap contract names the error `std.data.RefinementError`.
-Use `import std.data.{RefinementError}` to name that error in a `fails` list.
-Do not assume that the error value is a string.
+Use a refinement when only some values of a type are valid.
+In `Int{ 0 <= self <= 100 }`, `self` means the candidate value.
+Both limits are inclusive. Pear rejects a known invalid argument such as
+`passed(104)`. Check external input before you pass it to `passed`.
 
 ```pear
 type Score = Int{ 0 <= self <= 100 }
@@ -655,78 +558,98 @@ fn passed(s: Score) -> Bool { s >= 80 }
 let raw: Int = 42
 match Score.check(raw) {
   Ok(score) => log(passed(score))
-  Err(reason) => log(false)
+  Err(reason) => log("invalid score")
 }
 ```
 
-The result must be `false`.
-It means that 42 is a valid score below 80.
-An invalid score follows the `Err` arm.
-Each `match` must handle both result variants.
-An arm introduces its payload name only inside that arm.
-An expression match must produce a compatible type in each arm.
+This prints `false`: 42 is valid but below 80.
+Change `raw` to `104` to see `invalid score`.
+`Score.check` returns `Result[Score, std.data.RefinementError]`.
+Pear can remove a runtime check only if it proves the condition.
 
-Pear can remove a runtime check only after a proof establishes the condition.
-An incomplete proof cannot justify its removal.
+### Preserve a rule during an update
 
-Examples: [limits and invalid input](../examples/refinements.pr),
-[permitted propagation](../examples/refinement_try.pr),
-[invalid literal](../examples/error_score_literal.pr), and
-[missing result arm](../examples/error_match_incomplete.pr).
+Check the new value, not just the amount you add.
+Import `RefinementError` to name it in a `fails` list.
+
+```pear
+import std.data.{RefinementError}
+
+type Score = Int{ 0 <= self <= 100 }
+fn bonus(mut score: Score, delta: Int) fails RefinementError {
+  score = try Score.check(score + delta)
+}
+
+var current: Score = 95
+match bonus(mut current, 6) {
+  Ok(_) => log("added")
+  Err(error) => log("out of range")
+}
+log(current)  // 95
+```
+
+`Score.check(101)` fails before the assignment. `current` keeps its old value.
+A `mut` argument must have exactly the parameter type after substitution.
+Do not pass `Score` as `mut Int` or `List[Score]` as `mut List[Int]`.
+The function could write an invalid score.
+
+For a compound update, Pear can prove that the value stays the same.
+It can also check all candidates in a bounded integer range of at most 4096 values.
+Otherwise, `P104` requests a check of the whole computed value.
+For `s += x + y`, preserve the grouping in `Score.check(s + (x + y))`.
+
+See [limits](../examples/refinements.pr), [propagation](../examples/refinement_try.pr),
+[an invalid literal](../examples/error_score_literal.pr) and
+[a missing result arm](../examples/error_match_incomplete.pr).
 
 ## 08. State transitions
 
-A state declaration defines stages and events.
-`start` selects the initial stage.
-`on` names an event.
-`if` gives its guard.
-`->` gives its target stage.
-Stage data comes from event parameters or earlier stage data.
+Use a state machine when an operation is valid only at a specific stage.
+For example, a learner must submit a score before asking to continue.
+Save this script as `main.pr` for the next section.
 
 ```pear
+type Score = Int{ 0 <= self <= 100 }
+fn passed(s: Score) -> Bool { s >= 80 }
+
 state QuizAttempt {
   start Answering
   Answering on Submit(s: Score) -> Scored(s)
   Scored(s) on Continue if passed(s) -> Completed(s)
 }
-```
 
-The gap syntax `QuizAttempt()` constructs the initial stage.
-Use `QuizAttempt.Scored` to name a concrete stage in a type annotation.
-Its payload types come from the state declaration.
-An unknown stage is a compile error.
-Stage annotations do not take extra generic type arguments.
-`Submit(take attempt, 86)` consumes an attempt and records its score.
-This unguarded event returns the next stage directly.
-`Continue(take scored)` consumes a scored attempt.
-The guarded event returns a result:
-
-```pear
 let attempt = QuizAttempt()
-let scored = Submit(take attempt, 86)
+let scored: QuizAttempt.Scored = Submit(take attempt, 86)
 match Continue(take scored) {
-  Ok(completed) => log("You can continue to the next lesson")
-  Err(unchanged) => log("You need at least 80 to continue")
+  Ok(completed) => log("You can continue")
+  Err(unchanged) => log("You need at least 80")
 }
 ```
 
-On success, `Ok` owns the next stage.
-On refusal, `Err` owns the unchanged input stage.
-The old binding cannot be used in either case.
-An event that is invalid for a known stage is a compile error.
-`Continue` in `Answering` is not a guard refusal.
-It is an invalid transition.
+Read a rule from left to right: current stage, event, optional condition,
+next stage. The stage can carry data from the event or the previous stage.
 
-Examples: [a passing score](../examples/quiz_pass.pr),
-[a refused score with retained ownership](../examples/quiz_refused.pr), and
-[an invalid event](../examples/error_state_event.pr).
-The constructor and event call rules are gap decisions.
+1. `QuizAttempt()` creates the `start` stage, `Answering`.
+2. `Submit` consumes the attempt and stores the score. It has no guard,
+   so it returns `QuizAttempt.Scored` directly.
+3. `Continue` consumes the scored attempt. Its `if` condition is a guard.
+   `Ok` owns the next stage. `Err` owns the unchanged scored attempt.
+
+Change `86` to `42` to test refusal. To retry after refusal, use
+`Continue(take unchanged)` inside the `Err` arm. Do not reuse `scored`.
+A call to `Continue` in `Answering` is a compile error, not a refusal.
+
+Use `Machine.Stage` to require a concrete stage in a signature.
+Pear gets its payload types from the declaration. Do not add type arguments
+to the stage name. An unknown stage is an error.
+
+See [success](../examples/quiz_pass.pr), [refusal and retry](../examples/quiz_refused.pr)
+and [an invalid event](../examples/error_state_event.pr).
 
 ## 09. Finite models
 
-A model specifies a property of a state machine.
-The threshold below is separate from the `passed` function.
-This separation lets the checker detect a change in that function.
+Use a model to check a safety rule for all reachable states, not just
+the score in a test. Append this declaration to the previous script:
 
 ```pear
 model QuizCompletion for QuizAttempt {
@@ -734,220 +657,166 @@ model QuizCompletion for QuizAttempt {
 }
 ```
 
-For the example, the checker explores every score from 0 through 100.
-The intended guarded model has 123 reachable states:
-one `Answering`, 101 `Scored`, and 21 `Completed`.
-The saved local acceptance run observed these counts.
-It also observed 102 states and zero `Completed` states for the blocked model.
-See [proposal coverage](proposal-coverage.md) for the evidence.
-
-| Result | Meaning |
-| --- | --- |
-| `proved` | A complete search satisfies the property. |
-| `violation` | A reachable state violates the property. |
-| `incomplete` | The search cannot establish the property. |
-
-A violation must include a path to the failing state.
-Removing the guard permits a score below 80 to complete.
-Changing `passed` to accept 79 also violates the model.
-There can be more than one valid counterexample.
-A test must not require score 42 unless the search order guarantees it.
-
-An invariant is not a progress guarantee.
-If the guard rejects every score, the invariant still holds.
-The report must show zero reachable `Completed` states.
-If a limit stops the search, the result is `incomplete`, not `proved`.
-A parameter without a practical finite search domain also needs an explicit
-incomplete result.
-A 64-bit `Int` is finite, but it has too many values for this model search.
-The verifier API accepts a state limit.
-The CLI also exposes that limit:
+Specify `80` independently of `passed`. If you use `passed` in both places,
+an incorrect edit to that function could also change the rule.
 
 ```sh
-pear check examples/model_guarded.pr --proof-limit 2 --json
+pear check main.pr --json
 ```
 
-The result is `incomplete`.
-The saved CLI test also checks this result before each execution mode.
-Only `always` safety properties over supported finite expressions are proved.
-Unsupported expressions produce `incomplete`, not an assumed value.
-See [finite verification](verification.md) for exact domain and expression limits.
+The search covers scores 0 through 100. Inspect `proofs[].status`,
+`states`, `reachable`, `trace` and `reason`.
 
-Examples: [guarded model](../examples/model_guarded.pr),
-[missing guard](../examples/error_model_unguarded.pr),
-[changed threshold](../examples/error_model_threshold.pr),
-[unreachable completion](../examples/model_unreachable.pr), and
-[unrefined integer input](../examples/error_model_unbounded.pr).
+| Change | Result | Interpretation |
+| --- | --- | --- |
+| None | `proved` | 123 states: 1 `Answering`, 101 `Scored`, 21 `Completed`. |
+| Change `passed` to `s >= 79` | `violation` | `Answering` → `Scored(79)` → `Completed(79)` breaks the rule. |
+| Change `passed` to `s > 100` | `proved` | 102 states, **zero** `Completed`. No learner can finish. |
+| Keep the original and run `pear check main.pr --proof-limit 2 --json` | `incomplete` | The limit prevents a complete search. No general guarantee follows. |
+
+A safety proof does not guarantee progress. Inspect zero counts.
+A violation gives a path, not necessarily the only path.
+Removing the guard admits many failing scores. Do not require a specific
+score such as 42 in that test.
+
+Use `Bool`, `Unit` or bounded integer refinements for event inputs.
+An unrestricted `Int` is too large to search.
+Use pure functions and supported expressions in guards and properties.
+Only `always` safety properties are supported. Unsupported expressions or
+insufficient limits give `incomplete`. The default state limit is 100000.
+See [finite verification](verification.md) for the exact limits.
+
+Compare [the guarded model](../examples/model_guarded.pr),
+[no guard](../examples/error_model_unguarded.pr),
+[a changed threshold](../examples/error_model_threshold.pr),
+[unreachable completion](../examples/model_unreachable.pr) and
+[unbounded input](../examples/error_model_unbounded.pr).
 
 ## 10. Diagnostics
 
-Text and JSON reports describe the same diagnostic.
-The proposal assigns `P104` to the shown refinement mismatch.
-Other diagnostic codes come from the compiler contract.
-Do not treat an expected semantic category as an observed compiler code.
+Use text to read a diagnostic. Use `--json` to process the same diagnostic
+in a tool. Both commands below must fail because the input lacks a check:
 
-`pear check --json` uses one-based line and column positions.
-The range end is exclusive.
-The implementation contract counts Unicode code points, not bytes.
-A machine-readable diagnostic includes the source file and range.
-When an edit changes error handling, `review` is `true`.
+```sh
+pear check examples/error_score_input_try.pr
+pear check examples/error_score_input_try.pr --json
+```
+
+This extract from `diagnostics` identifies `raw`:
 
 ```json
 {
   "code": "P104",
-  "file": "quiz.pr",
-  "range": [16, 8, 16, 11],
+  "file": "examples/error_score_input_try.pr",
+  "range": [7, 17, 7, 20],
   "edit": "try Score.check(raw)",
   "review": true
 }
 ```
 
-This JSON is the proposal's illustrative diagnostic.
-It is not output from one of the complete fixtures.
-The compiler can suggest `try` only when the caller permits that error.
-Otherwise, it must suggest a complete `match`.
-Applying an edit does not remove the need to review the error path.
+Read the range as start line, start column, end line, end column.
+Positions start at one. Columns count Unicode code points, not bytes.
+The end is exclusive.
 
-Example: [unchecked input](../examples/error_score_input.pr).
-Its manifest requests a `match` edit because the caller has no `fails` list.
-The [permitted-error example](../examples/error_score_input_try.pr) declares
-`fails RefinementError`.
-Its expected edit is `try Score.check(raw)`.
+The [caller](../examples/error_score_input_try.pr) permits `RefinementError`,
+so Pear suggests `try`. For [a caller without that permission](../examples/error_score_input.pr),
+Pear suggests `match`. Fill in the error arm. Do not apply a placeholder
+as a fix. Review the new error path and check the program again.
+See [diagnostic output](tools.md#diagnostic-output).
 
 ## 11. Run and compile
 
-All execution modes use the same type, ownership, and proof checks.
-They pass the same checked program to LLVM.
+Use `run` while you edit. Use `compile` when you need a separate artifact.
+All modes use the same checked program. A required `violation` or `incomplete`
+proof stops `check`, `run` and `compile` with nonzero status.
 
 ```sh
 pear run examples/fibonacci.pr
-pear compile examples/fibonacci.pr
-pear compile examples/fibonacci.pr --target wasm
+pear compile examples/fibonacci.pr -o ./fib
+./fib
+pear compile examples/fibonacci.pr --target wasm -o fib.wasm
+wasmtime fib.wasm
 ```
 
-`run` requires LLVM ORC just-in-time compilation.
-User functions compile on demand.
-Launching a native subprocess is not an ORC implementation.
-Evaluating the source in an interpreter is not an ORC implementation.
+Each execution prints `55`. `run` uses LLVM ORC to compile user functions
+on demand. It does not interpret source. Native compilation makes an executable.
+WebAssembly uses `wasm-ld` and needs a WASI host with console output.
+Test each artifact on its target. A successful link is not an execution test.
 
-`compile` produces a native executable.
-The WebAssembly mode uses `wasm-ld`.
-A WebAssembly host must supply console output.
-The native executable and the WebAssembly module must execute before their
-output is considered verified.
-All three modes must print `55`.
-
-Measure startup time and execution time separately.
-Do not report a total command duration as both measurements.
-The [backend reference](backends.md) documents installation, artifact paths,
-and host commands.
-The saved local backend test executed all three outputs.
-It does not establish all host capabilities for every target.
-The current WebAssembly runtime rejects filesystem, network, task, lock,
-recording capture, and cryptographic operations with explicit capability errors.
-Replay can read saved data from an explicitly preopened WASI directory.
-This host permission does not enable live Files operations or fallback on a miss.
-It does not replace concurrent tasks with sequential execution.
+WebAssembly lacks live filesystem, network, task, lock, recording capture
+and cryptographic operations. It reports capability errors.
+Replay can load saved data from a directory that the WASI host explicitly
+opens for the program. This does not enable live Files calls.
+See [LLVM backends](backends.md) and [command-line programs](cli-programs.md).
 
 ## 12. Checks after an edit
 
 ```sh
-pear check
-pear lint
-pear fmt
+pear fmt main.pr
+pear check main.pr
+pear lint main.pr
 ```
 
-`check` checks the source without code generation.
-`lint` reports unused imports.
-`fmt` uses two spaces for each block level.
-Formatting must preserve meaning and comments.
-Running the formatter twice must not change its second output.
+`fmt` writes two spaces per block level. It preserves comments and meaning.
+Use `--check` instead of writing in automation. A second format should
+make no changes. `check` skips code generation. `lint` adds unused-import
+warnings. Warnings alone do not fail the command.
 
-Track dependencies for type checks, proofs, and compiled functions.
-A function body can change a proof without changing its type.
-If `passed` changes from `s >= 80` to `s >= 79`, compatible caller type checks
-can be reused.
-The `QuizCompletion` proof must run again.
-The new proof must report the violating score 79.
-A cache hit must mean that work was actually reused.
-A matching source hash alone is not evidence of skipped work.
+If the file uses [annotations or macros](macros.md), inspect the generated
+declarations with `pear expand main.pr`. Use `pear test main.pr` to run
+its [`@test` functions](testing.md).
 
-The implementation reuses checked function results and model results.
-The saved edit test reused the caller type check and repeated the proof.
-The backend also retains compiled artifacts in `llvm-artifacts` under the
-selected cache directory.
-ORC reuses each function's LLVM IR.
-It still materializes native code on demand in each new engine.
-It does not persist JIT machine code between runs.
-Native and WebAssembly builds reuse object files and link a new output.
+Without a path, `check`, `lint` and `fmt` select `.pr` files in the current
+directory only. `run` and `compile` use `main.pr`, or the sole `.pr` file
+if `main.pr` is absent. Use an explicit path in a directory with failing
+examples. See [tools](tools.md), [unused imports](../examples/modules/lint_unused.pr)
+and [format input](../examples/format_input.pr).
 
-An artifact key includes generated source, target options, runtime/compiler
-identity, and transitive code-dependency fingerprints.
-A body or dependency change invalidates the affected artifact.
-Fresh parser node IDs do not invalidate identical generated inputs.
-A cache hit skips that artifact's Clang compilation step.
-Tool discovery and linking still need the installed toolchain.
-The [cache tests](../crates/pear-backend/tests/support/cache.rs) exercise real
-hits and invalidations, not only equality of hashes.
+### Check what changed
 
-A required `violation` or `incomplete` proof stops `check`, `run`, and
-`compile` with nonzero status.
-JSON output must distinguish those proof results.
-No backend can bypass the proof gate.
+Changing `passed` from `s >= 80` to `s >= 79` keeps its signature.
+Pear can reuse a caller's type check. It must repeat the dependent
+`QuizCompletion` proof. Check `reused` and `repeated` in the JSON report.
+A matching source hash alone does not show that Pear skipped work.
 
-Examples: [unused import](../examples/modules/lint_unused.pr) and
-[format input](../examples/format_input.pr).
-The guarded and changed-threshold model files also form an edit test pair.
-Measure clean-check time and one-line-edit time separately.
-The saved benchmark contains five samples of each measurement.
-It reports process startup, ORC setup, generated execution, clean checks,
-unchanged checks, and edited checks separately.
-See [the benchmark method](../benchmarks/README.md).
+Pear caches compiled functions in `llvm-artifacts` under the cache directory.
+Keys include generated source, target options, compiler and runtime identity
+and transitive code dependencies. Fresh syntax node IDs alone do not force
+a rebuild. A hit skips that artifact's Clang compilation step.
 
-With no file path, `check`, `lint`, and `fmt` select `.pr` files in the current
-directory only.
-`run` and `compile` select `main.pr`, or the sole `.pr` file if no `main.pr`
-exists.
-See [Tools](tools.md) for source selection and error exit codes.
+ORC reuses LLVM IR, not machine code across runs.
+Native and WebAssembly builds reuse objects but still link each output.
+Keep the toolchain installed. See [cache tests](../crates/pear-backend/tests/support/cache.rs).
+Measure startup and execution separately. Compare clean checks with one-line
+edits. See [performance](performance.md) and the [benchmark method](../benchmarks/README.md).
 
 ## Required standard-library coverage
 
-The original request also requires a standard library.
-The table gives the required API groups.
-The [standard-library reference](standard-library.md) supplies implemented
-signatures, error types, host limits, and examples.
+Choose the module for the operation. See the [standard library](standard-library.md)
+for signatures, failure types, ownership and target limits.
 
-| Category | Required reference and test topics |
+| Need | Module |
 | --- | --- |
-| Filesystem | Read and write text; file and directory operations; missing paths; permissions; deterministic resource cleanup. |
-| Maths | Numeric operations; types; domain errors; precision; overflow. |
-| Net | Local client/server tests; connection lifetime; failures; cancellation; host capabilities. |
-| Data | Sorting; iterators; maps; sets; lists; element ownership; ordering; empty inputs. |
-| Temporal | Clock meaning; duration units; parsing and formatting; waits; invalid input. |
-| Concurrency | Threads; joining; locks; ownership; cancellation; race rejection. |
-| Crypto | Reviewed algorithm implementations; known test vectors; secure randomness; constant-time comparison contracts. |
+| Read arguments after `pear run main.pr --` | [`std.cli`](cli-programs.md) |
+| Run an executable or a shell command | [`std.process`](cli-programs.md#run-a-child-process) |
+| Check an assertion in a test | [`std.testing`](testing.md) |
+| Read or write text, list paths, create directories | [`std.files`](standard-library.md#filesystem) |
+| Compare numbers, round or calculate a square root | [`std.maths`](standard-library.md#maths) |
+| Make a request or manage a connection | [`std.net`](standard-library.md#net) |
+| Sort, iterate, look up a key or convert bytes | [`std.data`](standard-library.md#data) |
+| Read a clock, parse a time or wait | [`std.temporal`](standard-library.md#temporal), [DateTime](datetime.md) |
+| Start a callback, join a task or use a lock | [`std.concurrency`](standard-library.md#concurrency) |
+| Use standard cryptographic operations | [`std.crypto`](standard-library.md#crypto) |
 
-Only `std.files`, `Files`, `FileError`, and the String operation above are
-specified by the proposal.
-The gap contract also supplies `std.data.RefinementError` for runtime validation.
-Use the standard-library reference for the other module APIs.
-Native and WebAssembly capability support differs.
-Builtin generic types are not permission to pass every value type.
-Numeric, ordering, and copy rules must follow the operation's actual contract.
-Numeric operations accept `Int`, `Nat`, and `Float`.
-Ordered operations also accept `String` and `Bytes`.
-Refinements can supply these input domains.
-`abs` returns the base numeric type because its result can break a refinement.
-For example, the absolute value of a negative refined integer is not negative.
-Data operations that clone members require those members to be copyable.
-This does not prohibit an owning container or an explicit transfer.
-The rules remain in force through callable aliases, generic fields, and branch
-joins.
-The checker rejects unsupported contract erasure.
-These are accepted corrections, not unrestricted new generic capabilities.
-Builtin function values keep their runtime dispatch through aliases.
-ORC uses builtin fallback only for a known runtime operation.
-It does not hide a real unknown-function error or replace a compiled user function.
-Read the coverage table for their verification status.
-The full-project coverage gate remains separate from API documentation and
-local conformance results.
+A generic signature does not accept every type.
+Numeric operations accept `Int`, `Nat` and `Float`.
+Ordered library operations also accept `String` and `Bytes`.
+Refinements can supply these inputs. `abs` returns the base numeric type
+because a positive result need not satisfy a negative input rule.
+An operation that copies members requires copyable members.
+An owning container can still receive a valid transfer.
+
+These requirements apply through function aliases, generic fields and
+branches. Pear rejects conversions that would drop them.
+Aliases of built-in functions keep their dispatch. ORC uses runtime
+operations only for known built-ins, not for missing user functions.

@@ -1,5 +1,5 @@
 module std.temporal
-import pear.runtime.temporal as runtime
+#runtime.bindings.temporal
 
 export class TimeError {
   construct(message: String) {}
