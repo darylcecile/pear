@@ -29,13 +29,56 @@ The report keeps all samples and gives each median in milliseconds:
 | Clean check | Check in process with an empty result cache. |
 | Unchanged check | Check identical source with the saved cache. |
 | One-line edit check | Check after `s >= 80` changes to `s >= 79`. |
+| Native hello, cold / unchanged / edit | Fresh CLI process through native link for `print("Hello")`, then `print("Hallo")`. |
+| Native functions, cold / unchanged / edit | Fresh CLI process through native link for 32 functions and a caller, then one leaf-body edit. |
 
 Process startup is not program execution time.
 The execution sample includes first-call compilation.
 It is not a steady-state machine-code measurement.
-Build time is not part of these measurements.
-The harness does not claim native or Wasm execution timings.
-The acceptance test runs those targets and checks their output separately.
+Building the Rust compiler is not part of these measurements.
+The harness does not claim native or Wasm execution timings. Native executables
+are run only to check correctness, outside the compilation timer.
+The acceptance test checks Wasm output separately.
+
+## Native compilation
+
+For representative compiler performance, use a release-built CLI and harness:
+
+```sh
+cargo build --release -p pear-cli --bin pear --example pear-bench
+PEAR_BIN=target/release/pear target/release/examples/pear-bench \
+  --samples 5 --output target/compile-bench
+```
+
+The six `native-{hello,functions}-{cold,unchanged,edit}` metrics include process
+startup, parsing, checks, proof-cache access, tool discovery, lowering, artifact
+lookups, Clang compilation on misses, and linking at `-O 0`. Each workload and
+sample starts with a separate empty Pear cache. Its unchanged and edited builds
+reuse that cache and source path, but start new CLI processes. OS filesystem
+caches are not flushed. The 32-function workload sums `0` through `31`; the edit
+changes the final leaf to `32`, so output must change from `496` to `497`.
+
+`measurements.json` retains every duration, executable byte size, actual checked
+output, cache/output paths and both source revisions. `benchmark-result.json`
+contains medians. Use `PEAR_BIN` to compare a retained baseline compiler against
+the changed compiler with the same harness and different output directories.
+Keep toolchain, host, optimization and compiler build profile fixed. Do not run
+the two measurements concurrently or use a fixed speed ratio as a test gate.
+
+One five-sample Linux x86_64 comparison using release Pear, Clang/LLVM 20.1.2
+and `-O 0` measured the tool-digest cache change as follows:
+
+| Workload | Cold, before / after | Unchanged, before / after | Body edit, before / after |
+| --- | --- | --- | --- |
+| Hello | 3626 / 3608 ms | 374 / 194 ms | 492 / 306 ms |
+| 32 functions | 4680 / 4509 ms | 396 / 212 ms | 546 / 358 ms |
+
+Unchanged builds were 46-48% faster and edited builds 34-38% faster in this run.
+Cold timings differed by less than 4%; this is not a cold-build
+speedup claim. Executable sizes were identical before and after: 264,648 bytes
+for hello and 286,152 bytes for the function workload, including edited builds.
+These are local observations, not a Blood comparison, Apple Silicon
+measurement, or a performance guarantee.
 
 ## Regular expressions
 

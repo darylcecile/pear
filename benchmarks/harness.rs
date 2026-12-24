@@ -74,6 +74,7 @@ fn benchmark(args: &[String], output: &Path) -> Result<(), String> {
         "edit": {"before": model, "after": edited_model, "replacement": ["s >= 80", "s >= 79"]},
         "environment": {
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+            "pear_binary": pear,
             "pear_version": env!("CARGO_PKG_VERSION"),
             "driver_debug_assertions": cfg!(debug_assertions), "optimization": 0
         },
@@ -83,7 +84,8 @@ fn benchmark(args: &[String], output: &Path) -> Result<(), String> {
             "generated-execution": "Backend timer around generated entry. Includes first-call lazy compilation.",
             "clean-check": "In-process full check with an empty cache.",
             "unchanged-check": "In-process check of identical source with persisted results.",
-            "one-line-edit-check": "In-process check after one body expression changes from 80 to 79."
+            "one-line-edit-check": "In-process check after one body expression changes from 80 to 79.",
+            "native-compilation": "Fresh CLI process through native link at -O 0, including checking. Each workload/sample has an empty Pear cache for cold, then the same path/cache for unchanged and one body edit. OS filesystem caches are not flushed. Executable output is checked outside the timer."
         }
     });
     write_json(&output.join("measurements.json"), &raw)?;
@@ -101,7 +103,7 @@ fn benchmark(args: &[String], output: &Path) -> Result<(), String> {
         ));
     }
     let mut trials = vec![];
-    let mut measurements: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut measurements: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for sample in 0..samples {
         let start = Instant::now();
         let startup = io(Command::new(&pear).arg("--version").output())?;
@@ -181,8 +183,15 @@ fn benchmark(args: &[String], output: &Path) -> Result<(), String> {
             ("unchanged-check", warm_seconds),
             ("one-line-edit-check", edit_seconds),
         ] {
-            measurements.entry(name).or_default().push(seconds * 1000.0);
+            measurements
+                .entry(name.into())
+                .or_default()
+                .push(seconds * 1000.0);
         }
+        trials[sample]["native_compilation"] =
+            native_compilation(&pear, output, sample, &mut measurements)?;
+        raw["samples"] = json!(trials);
+        write_json(&output.join("measurements.json"), &raw)?;
     }
     let medians: Vec<Value> = measurements
         .into_iter()
@@ -202,15 +211,106 @@ fn benchmark(args: &[String], output: &Path) -> Result<(), String> {
         &json!({
             "observations": [{
                 "status": "passed",
-                "observed": "Every generated-code sample returned 550000. The body edit reused a caller type check, repeated the proof, and found a violation.",
+                "observed": "Every generated-code sample returned 550000. The body edit reused a caller type check, repeated the proof, and found a violation. Cold, unchanged and edited native hello and 32-function builds produced the expected output.",
                 "evidence": ["measurements.json", "workload.pr", "model-before.pr", "model-after.pr"]
             }],
             "measurements": medians,
-            "context": {"samples": samples, "iterations": 10000, "backend": "LLVM ORC", "statistic": "median"}
+            "context": {"samples": samples, "iterations": 10000, "backend": "LLVM ORC and native", "statistic": "median"}
         }),
     )?;
     println!("{}", output.join("benchmark-result.json").display());
     Ok(())
+}
+
+fn native_compilation(
+    pear: &Path,
+    output: &Path,
+    sample: usize,
+    measurements: &mut BTreeMap<String, Vec<f64>>,
+) -> Result<Value, String> {
+    let mut functions = String::new();
+    for n in 0..32 {
+        functions.push_str(&format!("fn value{n}() -> Nat {{ {n} }}\n"));
+    }
+    functions.push_str("fn total() -> Nat { ");
+    functions.push_str(
+        &(0..32)
+            .map(|n| format!("value{n}()"))
+            .collect::<Vec<_>>()
+            .join(" + "),
+    );
+    functions.push_str(" }\nlog(total())\n");
+    let edited_functions = functions.replacen("-> Nat { 31 }", "-> Nat { 32 }", 1);
+    let mut results = vec![];
+    for (name, before, after, expected, edited_expected) in [
+        (
+            "hello",
+            "print(\"Hello\")\n",
+            "print(\"Hallo\")\n",
+            "Hello\n",
+            "Hallo\n",
+        ),
+        (
+            "functions",
+            functions.as_str(),
+            edited_functions.as_str(),
+            "496\n",
+            "497\n",
+        ),
+    ] {
+        let directory = output.join(format!("compile-{name}-{}-{sample}", std::process::id()));
+        io(fs::create_dir(&directory))?;
+        let source = directory.join("main.pr");
+        let cache = directory.join("cache");
+        let executable = directory.join("program");
+        let mut phases = vec![];
+        for (phase, text, expected) in [
+            ("cold", before, expected),
+            ("unchanged", before, expected),
+            ("edit", after, edited_expected),
+        ] {
+            if phase != "unchanged" {
+                io(fs::write(&source, text))?;
+            }
+            let start = Instant::now();
+            let compiled = io(Command::new(pear)
+                .arg("compile")
+                .arg(&source)
+                .arg("--cache-dir")
+                .arg(&cache)
+                .args(["-O", "0", "-o"])
+                .arg(&executable)
+                .output())?;
+            let seconds = start.elapsed().as_secs_f64();
+            if !compiled.status.success() {
+                return Err(format!(
+                    "Native {name}/{phase} compilation failed ({}): {}{}",
+                    compiled.status,
+                    String::from_utf8_lossy(&compiled.stdout),
+                    String::from_utf8_lossy(&compiled.stderr)
+                ));
+            }
+            let run = io(Command::new(&executable).output())?;
+            if !run.status.success() || run.stdout != expected.as_bytes() || !run.stderr.is_empty()
+            {
+                return Err(format!("Native {name}/{phase} output mismatch: {run:?}"));
+            }
+            let bytes = io(fs::metadata(&executable))?.len();
+            phases.push(json!({
+                "phase": phase, "seconds": seconds, "executable_bytes": bytes,
+                "stdout": expected, "exit_code": run.status.code()
+            }));
+            measurements
+                .entry(format!("native-{name}-{phase}"))
+                .or_default()
+                .push(seconds * 1000.0);
+        }
+        results.push(json!({
+            "workload": name, "source": source, "cache": cache, "executable": executable,
+            "before": before, "after": after, "phases": phases
+        }));
+    }
+    Ok(json!(results))
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

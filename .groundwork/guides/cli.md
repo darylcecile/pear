@@ -75,6 +75,15 @@ code. It includes lazy compilation. No command duration substitutes for that
 execution timer. Clean and edited checks use the same source path and cache.
 The edit must reuse the caller type check and repeat the dependent model.
 
+The native compilation cases start a fresh CLI process for every cold,
+unchanged and edited build. Hello and a generated 32-function workload each
+get an isolated cache per sample, reused for the next two phases. Timings
+include checks and linking; executable runs are outside the timer. Each run
+must print the expected original or edited output. The report retains all
+durations, executable sizes and source revisions. Compare release-built
+compiler binaries with `PEAR_BIN` as described in the benchmark method; do not
+infer a cold-build improvement from warm-cache timings.
+
 `regex.log` records a separate optimized native matcher benchmark. It compares
 scalar and SIMD prefix searches on the same inputs. Apple Silicon must
 use NEON. x86_64 uses SSE2.

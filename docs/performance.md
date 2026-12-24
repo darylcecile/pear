@@ -8,6 +8,7 @@ Check the result before you compare times.
 | Goal | Measurement |
 | --- | --- |
 | Faster edits | Time `pear check` with an empty cache, an unchanged file and one edit. |
+| Faster compilation | Time fresh `pear compile` processes with cold, unchanged and edited inputs, using the same cache. |
 | Faster scripts | Compare `execution.startup_seconds` and `execution.execution_seconds` in `pear run --json`. |
 | Faster deployed programs | Compile once. Measure the executable separately from compilation. |
 | Faster services | Measure requests after startup. Record the response size and the number of clients. |
@@ -58,6 +59,28 @@ Use `pear check` while editing. It skips backend compilation.
 Keep the same entry path and cache directory between checks.
 Change a function body without changing its public contract when possible.
 Callers can reuse type checks even if a dependent proof must run again.
+
+For an edit-compile-run loop, keep the same backend cache as well:
+
+```sh
+pear compile main.pr --cache-dir .pear-cache -o ./main
+# Edit a function body, then repeat the same compile command.
+pear compile main.pr --cache-dir .pear-cache -o ./main
+./main
+```
+
+Pear reuses unchanged function artifacts and memoizes toolchain content digests
+across fresh compiler processes. It does not reread the large LLVM library on
+every warm build. Tool changes invalidate those digests; source and ABI changes
+still invalidate affected code. Type, ownership, effect and required-proof
+checks remain in force. See [persistent artifacts](backends.md#persistent-artifacts)
+for invalidation and cache recovery.
+
+The [compilation benchmark](../benchmarks/README.md#native-compilation) measures
+the complete command through linking, checks every executable's output and
+records its size. Report cold and warm results separately. This cache improves
+repeated builds, not the first runtime compilation, and does not trade larger
+executables for speed.
 
 Use `pear expand` to inspect repeated generated work.
 A macro can add many functions. It does not make their bodies free to run.

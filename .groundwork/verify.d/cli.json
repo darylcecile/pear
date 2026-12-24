@@ -10,7 +10,7 @@
     },
     "cli-benchmarks": {
       "command": "bash .groundwork/scripts/check-benchmarks.sh",
-      "expect": "Five CLI samples check output and query reuse. The regex benchmark checks every search and reports seven-batch medians for scalar and available accelerated paths.",
+      "expect": "Five CLI samples check output and query reuse. Fresh-process native hello and 32-function builds measure cold, unchanged and edited compilation with exact executable output checks and size records. The regex benchmark checks every search and reports seven-batch medians for scalar and available accelerated paths.",
       "kind": "performance",
       "paths": ["crates/**", "runtime/**", "benchmarks/**", ".groundwork/scripts/check-benchmarks.sh"],
       "covers": ["pear-benchmarks"],
@@ -22,7 +22,13 @@
         "generated-execution": {"unit": "ms"},
         "clean-check": {"unit": "ms"},
         "unchanged-check": {"unit": "ms"},
-        "one-line-edit-check": {"unit": "ms"}
+        "one-line-edit-check": {"unit": "ms"},
+        "native-hello-cold": {"unit": "ms"},
+        "native-hello-unchanged": {"unit": "ms"},
+        "native-hello-edit": {"unit": "ms"},
+        "native-functions-cold": {"unit": "ms"},
+        "native-functions-unchanged": {"unit": "ms"},
+        "native-functions-edit": {"unit": "ms"}
       }
     }
   },
@@ -40,7 +46,7 @@
       "guide": ".groundwork/guides/cli.md#acceptance"
     },
     "pear-benchmarks": {
-      "description": "Measure repeated startup, generated execution, incremental checks and regex matching with correctness assertions.",
+      "description": "Measure repeated startup, generated execution, incremental checks, cold/warm/edited native compilation and regex matching with correctness assertions.",
       "paths": ["benchmarks/**"],
       "entry": "bash .groundwork/scripts/check-benchmarks.sh",
       "guide": ".groundwork/guides/cli.md#benchmarks"

@@ -1,5 +1,4 @@
 use super::*;
-use crate::WorkDir;
 
 #[test]
 fn cache_hits_skip_clang_and_body_or_abi_changes_compile_again() {
@@ -33,7 +32,7 @@ fn cache_hits_skip_clang_and_body_or_abi_changes_compile_again() {
         .unwrap();
     assert!(compiled);
     assert_ne!(changed, path);
-    cache.identity.extend(b"changed-runtime-ABI");
+    cache.identity.update(b"changed-runtime-ABI");
     let (abi, compiled) = cache.artifact(first, "o", &work.path).unwrap();
     assert!(compiled);
     assert_ne!(abi, path);
@@ -152,6 +151,100 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
     let (new, compiled) = after.artifact(source, "o", &work.path).unwrap();
     assert!(compiled);
     assert_ne!(old, new);
+}
+
+#[test]
+fn tool_digests_reuse_bytes_but_detect_preserved_mtime_and_replacements() {
+    let options = BuildOptions {
+        cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-tool-digests"),
+        ..Default::default()
+    };
+    let work = WorkDir::new(&options).unwrap();
+    let path = work.path.join("tool");
+    fs::write(&path, b"original").unwrap();
+    let (original, hashed) = tool_digest(&path, &work.path).unwrap();
+    assert!(hashed);
+    assert_eq!(original.as_slice(), Sha256::digest(b"original").as_slice());
+    assert_eq!(tool_digest(&path, &work.path).unwrap(), (original, false));
+
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    // Separate writes on filesystems with coarser timestamp resolution.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::write(&path, b"modified").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    let (modified, hashed) = tool_digest(&path, &work.path).unwrap();
+    assert!(hashed);
+    assert_ne!(modified, original);
+    assert_eq!(modified.as_slice(), Sha256::digest(b"modified").as_slice());
+    assert_eq!(tool_digest(&path, &work.path).unwrap(), (modified, false));
+
+    let replacement = work.path.join("replacement");
+    fs::write(&replacement, b"replaced").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let (replaced, hashed) = tool_digest(&path, &work.path).unwrap();
+    assert!(hashed);
+    assert_ne!(replaced, modified);
+    let link = work.path.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    assert_eq!(tool_digest(&link, &work.path).unwrap(), (replaced, false));
+    fs::remove_file(&link).unwrap();
+    fs::write(&replacement, b"retarget").unwrap();
+    std::os::unix::fs::symlink(&replacement, &link).unwrap();
+    assert_ne!(tool_digest(&link, &work.path).unwrap().0, replaced);
+
+    fs::remove_file(&path).unwrap();
+    assert!(tool_digest(&path, &work.path).is_err());
+}
+
+#[test]
+fn invalid_tool_digest_records_fail_explicitly_and_concurrent_writers_agree() {
+    let options = BuildOptions {
+        cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-tool-writers"),
+        ..Default::default()
+    };
+    let work = WorkDir::new(&options).unwrap();
+    let path = work.path.join("tool");
+    fs::write(&path, [42; 128 * 1024]).unwrap();
+    let barrier = std::sync::Barrier::new(4);
+    let digests = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    tool_digest(&path, &work.path).unwrap().0
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(digests.iter().all(|digest| *digest == digests[0]));
+    assert_eq!(tool_digest(&path, &work.path).unwrap(), (digests[0], false));
+    let cached = fs::read_dir(&work.path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "sha256")
+        })
+        .unwrap();
+    fs::write(&cached, b"truncated").unwrap();
+    let diagnostics = tool_digest(&path, &work.path).unwrap_err();
+    assert!(diagnostics[0].message.contains("invalid tool digest cache"));
+    fs::remove_file(&cached).unwrap();
+    fs::create_dir(&cached).unwrap();
+    assert!(tool_digest(&path, &work.path).is_err());
+    assert!(tool_digest(&work.path, &work.path).is_err());
+    let unavailable = work.path.join("unavailable-digests");
+    assert!(tool_digest(&path, &unavailable).is_err());
+    assert!(!unavailable.exists());
 }
 
 #[test]
