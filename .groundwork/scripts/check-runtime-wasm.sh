@@ -24,6 +24,7 @@ run_build() {
   local status=0
   "$@" >> "$cache/build.log" 2>&1 || status=$?
   printf 'exit status: %s\n' "$status" >> "$cache/build.log"
+  if (( status != 0 )); then tail -40 "$cache/build.log" >&2; fi
   return "$status"
 }
 run_build "$clang" --version
