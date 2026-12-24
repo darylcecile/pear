@@ -21,6 +21,7 @@ target/debug/pear run examples/fibonacci.pr
 ```
 
 - [Language reference](docs/language.md)
+- [Visual Studio Code extension](editors/vscode/README.md)
 - [Values, operators, and control flow](docs/expressions.md)
 - [Annotations and macros](docs/macros.md)
 - [Write a command-line tool](docs/cli-programs.md)

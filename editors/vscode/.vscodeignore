@@ -1,0 +1,9 @@
+.vscode/**
+.vscode-test/**
+.gitignore
+.vscodeignore
+**/*.ts
+**/*.map
+**/test/**
+**/tests/**
+**/CHANGELOG.md

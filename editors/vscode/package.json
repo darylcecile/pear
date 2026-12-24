@@ -1,0 +1,70 @@
+{
+  "name": "pear-language",
+  "displayName": "Pear Language",
+  "description": "Syntax highlighting and language intelligence for Pear.",
+  "version": "0.1.0",
+  "publisher": "darylcecile",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/darylcecile/pear"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "pear",
+    "language",
+    "lsp"
+  ],
+  "activationEvents": [
+    "onLanguage:pear"
+  ],
+  "main": "./client/extension.js",
+  "scripts": {
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1"
+  },
+  "overrides": {
+    "minimatch": "11.0.22"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "pear",
+        "aliases": [
+          "Pear",
+          "pear"
+        ],
+        "extensions": [
+          ".pr"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "pear",
+        "scopeName": "source.pear",
+        "path": "./syntaxes/pear.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Pear",
+      "properties": {
+        "pear.serverPath": {
+          "type": "string",
+          "default": "pear-lsp",
+          "description": "Path to the Pear language-server executable."
+        }
+      }
+    }
+  }
+}
