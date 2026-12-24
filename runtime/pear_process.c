@@ -1,5 +1,9 @@
 /* Private part of pear_runtime.c. A call owns its child until waitpid. */
-#if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 34)
+#if defined(__APPLE__) || \
+    (defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 34))
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#endif
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -8,6 +12,30 @@
 
 enum { PROCESS_OUTPUT_LIMIT = 8 * 1024 * 1024 };
 typedef struct { char *data; size_t size, capacity; } ProcessBuffer;
+
+static int process_pipe(int ends[2]) {
+#if defined(__APPLE__)
+    if (pipe(ends)) return errno;
+#else
+    if (pipe2(ends, O_CLOEXEC)) return errno;
+#endif
+    int code = 0;
+    for (int i = 0; i < 2; ++i) {
+        /* Closed standard descriptors can be reused by pipe. Keep the
+           sources distinct from all three spawn redirection targets. */
+        if (ends[i] <= STDERR_FILENO) {
+            int fd = fcntl(ends[i], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (fd < 0) { code = errno; break; }
+            close(ends[i]);
+            ends[i] = fd;
+        }
+#if defined(__APPLE__)
+        else if (fcntl(ends[i], F_SETFD, FD_CLOEXEC) < 0) { code = errno; break; }
+#endif
+    }
+    if (code) { close(ends[0]); close(ends[1]); }
+    return code;
+}
 
 static int process_spawn(pid_t *pid, char **argv, int out, int err) {
     posix_spawn_file_actions_t files;
@@ -21,12 +49,21 @@ static int process_spawn(pid_t *pid, char **argv, int out, int err) {
     sigemptyset(&defaults);
     sigaddset(&defaults, SIGPIPE);
     code = posix_spawnattr_setsigdefault(&attr, &defaults);
-    if (!code) code = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+    short flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF;
+#if defined(__APPLE__)
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+    char **env = *_NSGetEnviron();
+#else
+    char **env = environ;
+#endif
+    if (!code) code = posix_spawnattr_setflags(&attr, flags);
     if (!code) code = posix_spawn_file_actions_addopen(&files, 0, "/dev/null", O_RDONLY, 0);
     if (!code) code = posix_spawn_file_actions_adddup2(&files, out, 1);
     if (!code) code = posix_spawn_file_actions_adddup2(&files, err, 2);
+#if !defined(__APPLE__)
     if (!code) code = posix_spawn_file_actions_addclosefrom_np(&files, 3);
-    if (!code) code = posix_spawnp(pid, argv[0], &files, &attr, argv, environ);
+#endif
+    if (!code) code = posix_spawnp(pid, argv[0], &files, &attr, argv, env);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&files);
     return code;
@@ -83,12 +120,12 @@ static const char *process_wait(PearContext *c, pid_t *pid, int out, int err, ui
 static const char *process_execute(PearContext *c, char **argv, uint64_t timeout,
                                    ProcessBuffer *buffers, int *status) {
     int out[2], err[2];
-    if (pipe2(out, O_CLOEXEC)) return strerror(errno);
-    if (pipe2(err, O_CLOEXEC)) {
-        int code = errno; close(out[0]); close(out[1]); return strerror(code);
-    }
+    int code = process_pipe(out);
+    if (code) return strerror(code);
+    code = process_pipe(err);
+    if (code) { close(out[0]); close(out[1]); return strerror(code); }
     pid_t pid;
-    int code = process_spawn(&pid, argv, out[1], err[1]);
+    code = process_spawn(&pid, argv, out[1], err[1]);
     close(out[1]); close(err[1]);
     const char *error = code ? strerror(code) : process_wait(c, &pid, out[0], err[0], timeout, buffers, status);
     close(out[0]); close(err[0]);

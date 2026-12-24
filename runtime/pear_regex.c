@@ -4,8 +4,14 @@
 #if defined(__SSE2__) && !defined(PEAR_REGEX_SCALAR)
 #include <emmintrin.h>
 #define RX_SIMD 1
+#define RX_SCANNER "SSE2"
+#elif defined(__AARCH64EL__) && defined(__ARM_NEON) && !defined(PEAR_REGEX_SCALAR)
+#include <arm_neon.h>
+#define RX_SIMD 1
+#define RX_SCANNER "NEON"
 #else
 #define RX_SIMD 0
+#define RX_SCANNER "scalar"
 #endif
 
 enum { RX_BYTES = 4096, RX_STATES = 512, RX_DEPTH = 32, RX_GROUPS = 16, RX_LOOK_WIDTH = 16 };
@@ -394,15 +400,26 @@ static size_t rx_prefix(const Regex *r, const unsigned char *s, size_t starts, i
     size_t last = r->prefix_size - 1, i = 0;
 #if RX_SIMD
     if (simd) {
-        __m128i first_byte = _mm_set1_epi8((char)prefix[0]);
-        __m128i last_byte = _mm_set1_epi8((char)prefix[last]);
+        unsigned char first_byte = prefix[0], last_byte = prefix[last];
         for (; starts - i >= 16; i += 16) {
+#if defined(__SSE2__)
             __m128i a = _mm_loadu_si128((const __m128i *)(s + i));
             __m128i b = _mm_loadu_si128((const __m128i *)(s + i + last));
-            __m128i hit = _mm_and_si128(_mm_cmpeq_epi8(a, first_byte), _mm_cmpeq_epi8(b, last_byte));
+            __m128i hit = _mm_and_si128(_mm_cmpeq_epi8(a, _mm_set1_epi8((char)first_byte)),
+                                        _mm_cmpeq_epi8(b, _mm_set1_epi8((char)last_byte)));
             unsigned mask = (unsigned)_mm_movemask_epi8(hit);
+            enum { bits_per_lane = 1 };
+#else
+            uint8x16_t a = vceqq_u8(vld1q_u8(s + i), vdupq_n_u8(first_byte));
+            uint8x16_t b = vceqq_u8(vld1q_u8(s + i + last), vdupq_n_u8(last_byte));
+            /* Narrow each pair of comparison bytes to two nibbles, then
+               keep one bit per lane so each candidate is visited once. */
+            uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(vandq_u8(a, b)), 4);
+            uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(packed), 0) & UINT64_C(0x1111111111111111);
+            enum { bits_per_lane = 4 };
+#endif
             while (mask) {
-                size_t at = i + (unsigned)__builtin_ctz(mask);
+                size_t at = i + (unsigned)__builtin_ctzll(mask) / bits_per_lane;
                 if (last < 2 || !memcmp(s + at, prefix, last + 1)) return at;
                 mask &= mask - 1;
             }

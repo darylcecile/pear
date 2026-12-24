@@ -179,6 +179,7 @@ fn compiler_reports_tool_io_and_library_load_failures() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn engine_rejects_an_unloadable_runtime_dependency() {
     if std::env::var_os("PEAR_MISSING_RUNTIME_LIBRARY").is_some() {
         let tools = toolchain::discover_toolchain(false).unwrap();

@@ -71,13 +71,20 @@ impl Engine {
             if LLVMLoadLibraryPermanently(library.as_ptr()) != 0 {
                 return Err(error("cannot load PEAR_LLVM_LIBRARY"));
             }
-            for library in [
+            // Darwin provides math, pthreads and dynamic loading through libSystem.
+            #[cfg(target_os = "macos")]
+            let crypto = toolchain::path_cstring(&toolchain::libcrypto())?;
+            #[cfg(target_os = "macos")]
+            let libraries = [c"/usr/lib/libcurl.4.dylib", crypto.as_c_str()];
+            #[cfg(not(target_os = "macos"))]
+            let libraries = [
                 c"libm.so.6",
                 c"libpthread.so.0",
                 c"libdl.so.2",
                 c"libcurl.so.4",
                 c"libcrypto.so.3",
-            ] {
+            ];
+            for library in libraries {
                 if LLVMLoadLibraryPermanently(library.as_ptr()) != 0 {
                     return Err(error(format!(
                         "cannot load runtime library {}",

@@ -110,6 +110,7 @@ fn transitive_body_edits_invalidate_an_unchanged_caller_object() {
 #[test]
 fn compiler_bytes_invalidate_with_the_same_path_and_version() {
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     let mut tools = toolchain::discover_toolchain(false).unwrap();
     let mut options = BuildOptions {
         cache_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -119,7 +120,14 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
     let work = WorkDir::new(&options).unwrap();
     options.cache_dir = work.path.join("artifacts");
     let compiler = work.path.join("clang");
-    fs::copy(&tools.clang, &compiler).unwrap();
+    // Change a forwarding script, not a signed Mach-O executable.
+    std::os::unix::fs::symlink(
+        tools.clang.canonicalize().unwrap(),
+        compiler.with_extension("real"),
+    )
+    .unwrap();
+    fs::write(&compiler, "#!/bin/sh\nexec \"$0.real\" \"$@\"\n").unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
     tools.clang = compiler.clone();
     let before = Cache::new(&tools, &options).unwrap();
     let source = "int unchanged(void){return 55;}";
@@ -128,12 +136,11 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
     let version = execute(Command::new(&compiler).arg("--version"))
         .unwrap()
         .stdout;
-    // ELF permits trailing data; retain the exact reported version and behavior.
     fs::OpenOptions::new()
         .append(true)
         .open(&compiler)
         .unwrap()
-        .write_all(b"\0compiler-content-regression")
+        .write_all(b"# compiler-content-regression\n")
         .unwrap();
     assert_eq!(
         version,

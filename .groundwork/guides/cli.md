@@ -76,7 +76,8 @@ execution timer. Clean and edited checks use the same source path and cache.
 The edit must reuse the caller type check and repeat the dependent model.
 
 `regex.log` records a separate optimized native matcher benchmark. It compares
-scalar and SSE2 prefix searches on the same inputs when SSE2 is available.
+scalar and SIMD prefix searches on the same inputs. Apple Silicon must
+use NEON. x86_64 uses SSE2.
 It also runs a separate scalar-only build to check the portable fallback.
 The general state-machine cases have no prefix to accelerate. The capture
 case includes the time to make, check and release the result. Check that every

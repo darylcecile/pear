@@ -2,9 +2,18 @@
 
 ## Build and documentation
 
-Pear uses a Rust compiler and LLVM backends.
-Install the toolchain described in [Getting started](docs/getting-started.md).
-Then build and run the command:
+Use a [snapshot](docs/releases.md) on Apple Silicon (macOS 15 or later)
+or Ubuntu 24.04 x86_64. On a Mac with Homebrew and Git access to this
+repository, you can also build `main`:
+
+```sh
+brew tap darylcecile/pear https://github.com/darylcecile/pear.git
+brew install --HEAD darylcecile/pear/pear
+pear --version
+```
+
+To build from a checkout, install the Rust and LLVM toolchain described
+in [Getting started](docs/getting-started.md). Then run:
 
 ```sh
 cargo build -p pear-cli --bin pear

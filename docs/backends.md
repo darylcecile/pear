@@ -67,12 +67,24 @@ Use LLVM 20 tools and the `llvm-sys` 201 build configuration. Set
 `LLVM_SYS_201_PREFIX` before building the Rust compiler when LLVM is not on
 `PATH`. A dynamic LLVM installation must also be visible to the host loader.
 
+On Apple Silicon, install the Xcode Command Line Tools and run:
+
+```sh
+brew install llvm@20 openssl@3
+export LLVM_SYS_201_PREFIX="$(brew --prefix llvm@20)"
+```
+
+The export is for Cargo builds. The installed CLI finds Homebrew's
+versioned tools before Apple Clang on `PATH`. It uses the macOS SDK,
+system libcurl and Homebrew OpenSSL 3. An explicit tool setting below
+takes priority. Install `lld@20` for WebAssembly.
+
 | Variable | Meaning |
 | --- | --- |
-| `PEAR_CLANG` | Clang 20 executable. The default is `clang-20` or `clang` on `PATH`. |
+| `PEAR_CLANG` | Clang 20 executable. Pear checks Homebrew `llvm@20` on macOS, then `clang-20` or `clang` on `PATH`. |
 | `PEAR_LLVM_LIBRARY` | LLVM 20 shared library. The default comes from `llvm-config --link-shared --libfiles`. |
 | `PEAR_LLVM_CONFIG` | Optional `llvm-config` executable override. |
-| `PEAR_WASM_LD` | Wasm linker. The default is `wasm-ld-20` or `wasm-ld` on `PATH`. |
+| `PEAR_WASM_LD` | Wasm linker. Pear checks Homebrew `lld@20` on macOS, then `wasm-ld-20` or `wasm-ld` on `PATH`. |
 | `PEAR_WASI_SYSROOT` | WASI SDK sysroot with `lib/wasm32-wasi/libc.a`. |
 | `PEAR_WASI_BUILTINS` | Optional wasm32 compiler-rt archive. By default, put `libclang_rt.builtins-wasm32.a` beside the WASI libc archive. |
 | `PEAR_WASM_HOST` | Real WASI host used by backend tests. The default is `wasmtime`. |

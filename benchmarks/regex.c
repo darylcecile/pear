@@ -46,7 +46,7 @@ static void measure_captures(PearContext *context, const char *input, size_t siz
     }
     qsort(times, SAMPLES, sizeof(double), compare_samples);
     printf("capture API         %7zu bytes x 32  %s %9.2f us (includes result handling)\n",
-           size, RX_SIMD ? "SSE2" : "scalar", times[SAMPLES / 2] * 1e6);
+           size, RX_SCANNER, times[SAMPLES / 2] * 1e6);
     pear_drop(context, index); pear_drop(context, text); pear_drop(context, rule);
     pear_drop(context, result); pear_drop(context, source);
 }
@@ -62,10 +62,11 @@ static void measure(PearContext *context, const char *name, const char *pattern,
     check(pear_as_bool(context, answer) == expected && !pear_context_failed(context), name);
     const Regex *compiled = rule->as.resource->regex;
     const unsigned char *bytes = (const unsigned char *)text->as.text.bytes;
+    int compare = RX_SIMD && compiled->prefix_size;
     double times[2][SAMPLES];
     for (int sample = -1; sample < SAMPLES; ++sample) {
-        for (int pass = 0; pass <= RX_SIMD; ++pass) {
-            int simd = RX_SIMD && ((sample + pass + 1) % 2);
+        for (int pass = 0; pass <= compare; ++pass) {
+            int simd = compare && ((sample + pass + 1) % 2);
             double begin = now();
             for (int i = 0; i < repetitions; ++i)
                 check(rx_search(context, compiled, bytes, size, simd) == expected, name);
@@ -74,13 +75,14 @@ static void measure(PearContext *context, const char *name, const char *pattern,
             if (sample >= 0) times[simd][sample] = elapsed / repetitions;
         }
     }
-    for (int path = 0; path <= RX_SIMD; ++path)
+    for (int path = 0; path <= compare; ++path)
         qsort(times[path], SAMPLES, sizeof(double), compare_samples);
     double scalar = times[0][SAMPLES / 2];
-    printf("%-19s %7zu bytes x %2d  scalar %9.2f us", name, size, repetitions, scalar * 1e6);
-    if (RX_SIMD) {
+    printf("%-19s %7zu bytes x %2d  %-6s %9.2f us", name, size, repetitions,
+           compiled->prefix_size ? "scalar" : "NFA", scalar * 1e6);
+    if (compare) {
         double vector = times[1][SAMPLES / 2];
-        printf("  SSE2 %9.2f us  %5.2fx", vector * 1e6, scalar / vector);
+        printf("  %s %9.2f us  %5.2fx", RX_SCANNER, vector * 1e6, scalar / vector);
     }
     putchar('\n');
     pear_drop(context, answer); pear_drop(context, text); pear_drop(context, rule);
@@ -88,16 +90,19 @@ static void measure(PearContext *context, const char *name, const char *pattern,
 }
 int main(void) {
     printf("regex matcher: %s, %d samples (median), %s\n", __VERSION__, SAMPLES,
-           RX_SIMD ? "scalar vs SSE2" : "scalar only");
+           RX_SIMD ? "scalar vs " RX_SCANNER : "scalar only");
     PearContext *context = pear_context_new();
     char *input = malloc(BYTES);
     check(context && input, "allocation failed");
     const char *pattern = "item-[0-9]+$";
     memset(input, 'a', BYTES);
     measure(context, "prefix miss", pattern, input, BYTES, 0, 32);
-    memcpy(input + BYTES - 7, "item-42", 7);
+    /* Put the hit in lane 15 of the last full vector, not the scalar tail. */
+    const char late[] = "item-123456789012";
+    size_t at = BYTES - (sizeof(late) - 1);
+    memcpy(input + at, late, sizeof(late) - 1);
     measure(context, "prefix late hit", pattern, input, BYTES, 1, 32);
-    for (size_t i = 0; i < BYTES; i += 16) memcpy(input + i, "iXXX-", 5);
+    for (size_t i = 0; i < at; i += 16) memcpy(input + i, "iXXX-", 5);
     measure(context, "false candidates", pattern, input, BYTES, 1, 32);
     const char code[] = "item-Δé42!";
     memset(input, 'a', BYTES);

@@ -114,9 +114,13 @@ struct WorkDir {
 
 impl WorkDir {
     fn new(options: &BuildOptions) -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         io(fs::create_dir_all(&options.cache_dir))?;
-        let root = io(options.cache_dir.canonicalize())?;
+        Self::in_dir(&options.cache_dir)
+    }
+
+    fn in_dir(directory: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = io(directory.canonicalize())?;
         loop {
             let path = root.join(format!(
                 "backend-{}-{}",
@@ -175,13 +179,19 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         })
     });
     protect_sources(result, &output)?;
-    if let Some(parent) = output
+    let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        io(fs::create_dir_all(parent))?;
-    }
-    let executable = work.path.join("program.out");
+        .unwrap_or(Path::new("."));
+    io(fs::create_dir_all(parent))?;
+    // macOS caches signatures by inode. Link on the destination volume so
+    // replacing a signed executable never rewrites its contents in place.
+    let staging = if cfg!(target_os = "macos") && options.target == Target::Native {
+        Some(WorkDir::in_dir(parent)?)
+    } else {
+        None
+    };
+    let executable = staging.as_ref().unwrap_or(&work).path.join("program.out");
     let mut objects = vec![];
     let target = if options.target == Target::Wasm {
         "wasm"
@@ -214,8 +224,12 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         command.arg("-o").arg(&executable);
         execute(&mut command)?;
     }
-    io(fs::copy(&executable, &output))?;
-    io(fs::remove_file(&executable))?;
+    if staging.is_some() {
+        io(fs::rename(&executable, &output))?;
+    } else {
+        io(fs::copy(&executable, &output))?;
+        io(fs::remove_file(&executable))?;
+    }
     work.retain = true;
     Ok(BuildArtifact {
         path: output,

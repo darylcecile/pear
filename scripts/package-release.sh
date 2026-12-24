@@ -10,9 +10,24 @@ tag=$1
 binary=$(realpath "$2")
 mkdir -p "$3"
 output=$(realpath "$3")
-name="pear-${tag}-linux-x86_64"
+flags=(-std=c11 -O2 -fPIC -D_POSIX_C_SOURCE=200809L -pthread)
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)
+    platform=linux-x86_64
+    clang=${PEAR_CLANG:-clang-20}
+    ;;
+  Darwin-arm64)
+    platform=macos-arm64
+    clang=${PEAR_CLANG:-"$(brew --prefix llvm@20)/bin/clang"}
+    flags+=(-isystem "$(brew --prefix openssl@3)/include")
+    lipo "$binary" -verify_arch arm64
+    codesign --verify --strict "$binary"
+    export COPYFILE_DISABLE=1
+    ;;
+  *) echo "Unsupported release host: $(uname -sm)" >&2; exit 1 ;;
+esac
+name="pear-${tag}-${platform}"
 stage="$output/.package-$tag"
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]
 [[ -x $binary ]]
 mkdir "$stage"
 trap 'rm -rf "$stage"' EXIT
@@ -20,12 +35,11 @@ mkdir -p "$stage/$name/bin" "$stage/$name/lib" "$stage/$name/share/pear/runtime"
   "$stage/$name/share/pear/tools" "$stage/scratch"
 export TMPDIR="$stage/scratch"
 toolkit="$stage/$name"
-clang=${PEAR_CLANG:-clang-20}
 "$clang" --version | grep -q 'clang version 20\.'
 cp "$binary" "$toolkit/bin/pear"
 cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
   "$toolkit/share/pear/runtime/"
-"$clang" -std=c11 -O2 -fPIC -D_POSIX_C_SOURCE=200809L -pthread \
+"$clang" "${flags[@]}" \
   -c "$toolkit/share/pear/runtime/pear_runtime.c" -o "$stage/pear_runtime.o"
 ar rcs "$toolkit/lib/libpear_runtime.a" "$stage/pear_runtime.o"
 cp -R "$root/stdlib" "$root/examples" "$root/docs" "$toolkit/share/pear/"
@@ -41,30 +55,47 @@ commit=$(git -C "$root" rev-parse HEAD)
   if [[ -n $(git -C "$root" status --porcelain) ]]; then
     echo 'Working tree: modified (local validation package)'
   fi
-  echo 'Platform: Ubuntu 24.04 x86_64'
+  echo "Platform: $platform"
   "$clang" --version | head -n 1
 } > "$toolkit/BUILD-INFO.txt"
 tar -czf "$output/$name.tar.gz" -C "$stage" "$name"
-(cd "$output" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+(cd "$output" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
 cat > "$output/RELEASE-NOTES.md" <<EOF
 This is an automated **main snapshot prerelease**, not a stable version.
 
 - Source commit: \`$commit\`
 - Compiler version: \`$version\`
 - Snapshot tag: \`$tag\`
-- Supported platform: **Ubuntu 24.04, Linux x86_64**.
+- Platforms: **Ubuntu 24.04 x86_64** and **macOS 15+ on Apple Silicon**.
 - Includes the Pear CLI/compiler, native runtime archive and C/header sources,
   embedded standard modules plus readable sources, examples and documentation.
 
-Install the system dependencies before running Pear:
+Read the [installation guide](https://github.com/darylcecile/pear/blob/$commit/docs/releases.md).
+Use the archive and checksum for your platform.
+
+On macOS, install the Xcode Command Line Tools and run:
+
+\`\`\`sh
+brew install llvm@20 openssl@3
+name=pear-$tag-macos-arm64
+shasum -a 256 -c "\$name.tar.gz.sha256"
+\`\`\`
+
+On Ubuntu, run:
 
 \`\`\`sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends -y \\
   build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
-sha256sum --check $name.tar.gz.sha256
-tar -xzf $name.tar.gz
-export PATH="\$PWD/$name/bin:\$PATH"
+name=pear-$tag-linux-x86_64
+sha256sum --check "\$name.tar.gz.sha256"
+\`\`\`
+
+Extract the archive and add its bin directory to PATH:
+
+\`\`\`sh
+tar -xzf "\$name.tar.gz"
+export PATH="\$PWD/\$name/bin:\$PATH"
 pear --version
 \`\`\`
 
@@ -74,9 +105,8 @@ installation smoke test and optional WASI prerequisites. LLVM and native system
 libraries are dependencies, not bundled assets. No Rust toolchain is needed to
 use this download. Checksums detect damaged downloads; they are not signatures.
 
-Every successful main push has its own run/attempt/commit tag. Rebuilding in a
-new attempt creates a distinct snapshot. Retrying only a failed test or publish
-job uses that build's existing candidate and never overwrites a published release.
+Every successful main push has its own run/attempt/commit tag. A full rerun
+creates a distinct snapshot. A partial retry keeps the original tag.
 These prereleases do not replace the repository's latest stable release.
 EOF
 printf 'Packaged %s\n' "$output/$name.tar.gz"

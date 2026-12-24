@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #endif
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
@@ -29,6 +32,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 typedef pthread_mutex_t Mutex;
 typedef pthread_cond_t Cond;
@@ -821,6 +825,27 @@ static PearValue *error_value(PearContext *c, const char *type, const char *mess
     pear_drop(c, text); return error;
 }
 static int is_number(const PearValue *v) { return v && (v->tag == PEAR_INT || v->tag == PEAR_NAT || v->tag == PEAR_FLOAT); }
+/* On Apple Silicon, even long double cannot represent every 64-bit integer.
+   Compare the whole part first and only convert back to resolve a fraction. */
+static int compare_float(double x, const PearValue *other) {
+    double y;
+    if (other->tag == PEAR_FLOAT) {
+        y = other->as.floating;
+    } else if (other->tag == PEAR_INT) {
+        if (x < -0x1p63) return -1;
+        if (x >= 0x1p63) return 1;
+        int64_t whole = (int64_t)x;
+        if (whole != other->as.integer) return whole < other->as.integer ? -1 : 1;
+        y = (double)whole;
+    } else {
+        if (x < 0) return -1;
+        if (x >= 0x1p64) return 1;
+        uint64_t whole = (uint64_t)x;
+        if (whole != other->as.natural) return whole < other->as.natural ? -1 : 1;
+        y = (double)whole;
+    }
+    return (x > y) - (x < y);
+}
 static int compare(const PearValue *a, const PearValue *b, int *valid) {
     *valid = 1;
     if (is_number(a) && is_number(b)) {
@@ -832,10 +857,9 @@ static int compare(const PearValue *a, const PearValue *b, int *valid) {
             uint64_t y = b->tag == PEAR_INT ? (uint64_t)b->as.integer : b->as.natural;
             return (x > y) - (x < y);
         }
-        long double x = a->tag == PEAR_FLOAT ? a->as.floating : a->tag == PEAR_INT ? (long double)a->as.integer : (long double)a->as.natural;
-        long double y = b->tag == PEAR_FLOAT ? b->as.floating : b->tag == PEAR_INT ? (long double)b->as.integer : (long double)b->as.natural;
-        if (isnan(x) || isnan(y)) { *valid = 0; return 0; }
-        return (x > y) - (x < y);
+        if ((a->tag == PEAR_FLOAT && isnan(a->as.floating)) ||
+            (b->tag == PEAR_FLOAT && isnan(b->as.floating))) { *valid = 0; return 0; }
+        return a->tag == PEAR_FLOAT ? compare_float(a->as.floating, b) : -compare_float(b->as.floating, a);
     }
     if (a && b && a->tag == b->tag && (a->tag == PEAR_STRING || a->tag == PEAR_BYTES)) {
         size_t n = a->as.text.size < b->as.text.size ? a->as.text.size : b->as.text.size;
@@ -2583,6 +2607,9 @@ static PearValue *tcp_listen(PearContext *c, const PearValue *host, uint64_t por
         addr.v6.sin6_family = AF_INET6; addr.v6.sin6_port = htons((uint16_t)port);
         length = sizeof(addr.v6);
     } else return error_result(c, type, "expected an IPv4 or IPv6 address");
+#ifdef __APPLE__
+    addr.address.sa_len = (uint8_t)length;
+#endif
     int fd = socket(addr.address.sa_family, SOCK_STREAM, 0);
     if (fd < 0) return error_result(c, type, strerror(errno));
     if (!tcp_timeouts(fd) || bind(fd, &addr.address, length) || listen(fd, SOMAXCONN)) {

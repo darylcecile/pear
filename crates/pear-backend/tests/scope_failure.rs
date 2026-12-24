@@ -7,17 +7,21 @@ use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
 #[test]
 fn a_body_error_cancels_and_joins_a_running_sibling() {
     if std::env::var_os("PEAR_SCOPE_FAILURE_CHILD").is_none() {
-        let output = Command::new("timeout")
-            .args(["60s"])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_body_error_cancels_and_joins_a_running_sibling",
-                "--nocapture",
-            ])
-            .env("PEAR_SCOPE_FAILURE_CHILD", "1")
-            .output()
-            .unwrap();
+        let output = Command::new(if cfg!(target_os = "macos") {
+            "gtimeout"
+        } else {
+            "timeout"
+        })
+        .args(["60s"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_body_error_cancels_and_joins_a_running_sibling",
+            "--nocapture",
+        ])
+        .env("PEAR_SCOPE_FAILURE_CHILD", "1")
+        .output()
+        .unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",

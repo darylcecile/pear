@@ -1,15 +1,62 @@
 # Install a Pear main snapshot
 
-Each successful push to `main` builds a **GitHub prerelease**.
-These are development snapshots, not stable releases.
-The first supported platform is **Ubuntu 24.04 on x86_64**.
-Other Linux distributions, macOS, Windows and ARM are not release targets yet.
+Pear publishes development snapshots, not stable releases.
+Choose the archive for your computer. Do not use Rosetta for the Mac build.
+
+| System | Archive suffix |
+| --- | --- |
+| macOS 15 or later on Apple Silicon | `macos-arm64.tar.gz` |
+| Ubuntu 24.04 on x86_64 | `linux-x86_64.tar.gz` |
+
+Intel Macs and Windows do not have release archives.
+
+## Homebrew on Apple Silicon
+
+Use this method to build `main` instead of downloading a snapshot.
+Install the Xcode Command Line Tools with `xcode-select --install`.
+Use native [Homebrew](https://brew.sh/) in `/opt/homebrew`.
+Git must have read access to the repository.
+
+```sh
+brew tap darylcecile/pear https://github.com/darylcecile/pear.git
+brew install --HEAD darylcecile/pear/pear
+pear --version
+brew test --HEAD darylcecile/pear/pear
+```
+
+The [formula](https://github.com/darylcecile/pear/blob/main/Formula/pear.rb)
+installs LLVM 20 and OpenSSL 3.
+It needs Rust only for the build. To update, run
+`brew upgrade --fetch-HEAD darylcecile/pear/pear`.
 
 ## Install
 
 Download the `.tar.gz` archive and its `.tar.gz.sha256` file from
 [GitHub Releases](https://github.com/darylcecile/pear/releases).
-Use the two assets from the same release.
+Use the two assets from the same release and platform.
+If the repository is private, sign in with an account that has access.
+
+### macOS
+
+Install the Xcode Command Line Tools and native Homebrew as described above.
+Then install the dependencies:
+
+```sh
+brew install llvm@20 openssl@3
+```
+
+In the download directory, use the actual archive name:
+
+```sh
+archive=pear-v0.1.0-main.RUN.ATTEMPT.gCOMMIT-macos-arm64.tar.gz
+shasum -a 256 -c "$archive.sha256"
+```
+
+The workflow checks the ARM64 executable's ad hoc signature. This is not
+a Developer ID signature or Apple notarization. If macOS blocks the
+download, use the Homebrew source build. Do not turn off Gatekeeper.
+
+### Ubuntu
 
 Install these packages from Ubuntu's repositories.
 Enable the standard `universe` repository if it is not already enabled.
@@ -20,17 +67,19 @@ sudo apt-get install --no-install-recommends -y \
   build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
 ```
 
-Pear needs the LLVM 20 shared library even for `--help` and `check`.
-`run` and native compilation also need Clang 20, a system linker, C headers,
-libcurl and OpenSSL 3 development files.
-The package manager installs the libraries that these packages require.
-Rust and Cargo are not required to use the download.
-
 In the download directory, set `archive` to the downloaded filename:
 
 ```sh
 archive=pear-v0.1.0-main.RUN.ATTEMPT.gCOMMIT-linux-x86_64.tar.gz
 sha256sum --check "$archive.sha256"
+```
+
+### Extract the toolkit
+
+Replace `RUN`, `ATTEMPT`, and `COMMIT` with the actual filename values
+before you check the archive. Continue only if the checksum is correct.
+
+```sh
 mkdir -p "$HOME/.local/opt"
 tar -xzf "$archive" -C "$HOME/.local/opt"
 toolkit="$HOME/.local/opt/${archive%.tar.gz}"
@@ -39,9 +88,11 @@ pear --version
 pear --help
 ```
 
-Replace `RUN`, `ATTEMPT`, and `COMMIT` with the actual filename values.
-Add the `PATH` setting to your shell configuration to keep it.
+To keep the setting, add the full path to `bin` to your shell configuration.
 Checksums detect damaged downloads. They are not publisher signatures.
+Pear needs the LLVM 20 shared library even for `--help` and `check`.
+`run` and native compilation also need Clang 20, a system linker, C headers,
+libcurl and OpenSSL 3. macOS supplies libcurl. The archive needs no Rust or Cargo.
 
 Keep the complete extracted directory.
 Do not copy only `bin/pear` to another location.
@@ -84,10 +135,11 @@ This test needs Bash, Python 3 and the native dependencies above.
 
 ## Optional WebAssembly support
 
-The archive does **not** bundle a WASI SDK or a WebAssembly host.
+Neither installation method includes a WASI SDK or a WebAssembly host.
 Native installation alone does not establish WASI support.
 The compiler also needs an LLVM 20-compatible `wasm-ld`, a WASI sysroot, and
-the WASI compiler builtins. The project tests use wasi-sdk 27 and Wasmtime 52.
+the WASI compiler builtins. On macOS, `brew install lld@20` supplies the
+linker. The project tests use wasi-sdk 27 and Wasmtime 52.
 Install those separately. Set `PEAR_WASM_LD`, `PEAR_WASI_SYSROOT` and
 `PEAR_WASI_BUILTINS` to their actual locations.
 Use `pear compile main.pr --target wasm -o main.wasm`, then `wasmtime main.wasm`.
@@ -101,29 +153,29 @@ The tag format is `v<VERSION>-main.<RUN_ID>.<ATTEMPT>.g<COMMIT_12>`.
 `pear --version` reports that base version, not the snapshot identity.
 Read `BUILD-INFO.txt` to identify the exact snapshot.
 
-Every build run and build attempt uses a distinct tag and distinct assets.
-Retrying only a failed test or publish job uses the original build's candidate.
+The workflow selects one tag for both platforms. A partial retry keeps
+that tag. A full rerun selects a new tag.
 An existing published release is never overwritten; rerun all jobs to build
 and publish a new snapshot.
 Tags target the pushed commit, not whatever commit is newest when publishing.
 Different main pushes can build in parallel without overwriting each other.
 Snapshots do not replace the latest stable release.
 
-The workflow builds the release CLI and native runtime on Ubuntu 24.04.
-A second job downloads and tests the archive without checking out the source.
-Publication runs only after that test passes.
+The workflow builds the CLI and runtime on Ubuntu 24.04 and macOS 15.
+On each platform, a fresh runner downloads and tests its archive without
+checking out the source. Both platforms must pass before publication.
 Only the publication job receives `contents: write`.
 Build and test jobs use read-only repository permissions.
 All artifact transfers stay in GitHub Actions and GitHub Releases.
 
-The workflow runs after a push to `main`, including a merged pull request.
-A feature-branch push or pull request does not publish a release.
-This feature-branch change does not publish a release before it reaches `main`.
+Pull requests to `main` run the checks. Only pushes to `main`, including
+merged pull requests, can publish a release.
 
 For a local packaging check with the build toolchain installed:
 
 ```sh
-export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
+# macOS: export LLVM_SYS_201_PREFIX="$(brew --prefix llvm@20)"
+# Ubuntu: export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
 cargo build --locked --release -p pear-cli --bin pear
 bash scripts/package-release.sh local-test target/release/pear dist
 ```
