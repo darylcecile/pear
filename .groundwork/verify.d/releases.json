@@ -2,7 +2,7 @@
   "checks": {
     "release-toolkit": {
       "command": "bash .groundwork/scripts/check-release.sh",
-      "expect": "The host archive has a valid checksum. Its CLI runs embedded modules, Unicode captures and a literal child argument in the JIT and a native executable. On macOS the CLI has a valid ARM64 signature.",
+      "expect": "The host archive has a valid checksum. Its CLI runs embedded modules, Unicode captures, a literal child argument and SHA-256 in the JIT and a native executable. On macOS the CLI has a valid ARM64 signature.",
       "kind": "workflow",
       "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "Formula/pear.rb", "crates/pear-backend/src/lib.rs", ".groundwork/scripts/check-release.sh", ".groundwork/scripts/check-macos.sh"],
       "covers": ["relocatable-toolkit"],

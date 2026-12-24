@@ -124,8 +124,9 @@ pear compile main.pr --target native -o ./main
 
 Both executions print `pear`.
 The archive also includes the exact release smoke test.
-It checks version, help, source checks, embedded imports, JIT output and a
-compiled native executable. Give it a new working directory:
+It checks version, help, source checks and embedded imports.
+It checks that JIT and native output match, including a SHA-256 digest.
+Give it a new working directory:
 
 ```sh
 bash "$toolkit/share/pear/tools/smoke-release.sh" "$toolkit" "$PWD/smoke"

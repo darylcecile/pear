@@ -32,6 +32,7 @@ cat > main.pr <<'EOF'
 import std.maths as maths
 import std.regex as regex
 import std.process as process
+import std.crypto as crypto
 
 fn fib(n: Nat) -> Nat {
   var (a, b) = (0, 1)
@@ -51,6 +52,7 @@ log(parts[1].text)
 let child = try process.run("printf", ["%s", "pear $HOME"])
 log(child.stdout)
 log(child.exit_code)
+log(try crypto.sha256("abc".bytes()))
 EOF
 "$pear" check main.pr --no-cache --json > "$work/check.json"
 "$pear" run main.pr --no-cache --json > "$work/run.json"
@@ -63,12 +65,14 @@ if [[ $(uname -s) == Darwin ]]; then
   [[ $(./main) == rebuilt ]]
 fi
 python3 - "$work" <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
 
 work = pathlib.Path(sys.argv[1])
 expected = "55\nripe pear\npear\ntrue\n42\npear $HOME\n0\n"
+expected += hashlib.sha256(b"abc").hexdigest() + "\n"
 for command in ("check", "run", "compile"):
     result = json.loads((work / f"{command}.json").read_text())
     assert result["ok"] and result["exit_code"] == 0, (command, result)

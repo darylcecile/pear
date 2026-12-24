@@ -27,9 +27,11 @@ check the ARM64 slice and code signature before and after packaging.
 Rebuild the native program at the same path and check its new output.
 
 Saved evidence includes build/package logs, checksums, archive contents, the version and help text,
-check/run/compile JSON reports, and exact native output. The required output
-is `55`, `ripe pear`, `pear`, `true`, `42`, `pear $HOME` and `0` on separate
-lines. Check the Unicode capture and that direct arguments are not expanded.
+check/run/compile JSON reports, and exact native output. The first seven lines
+are `55`, `ripe pear`, `pear`, `true`, `42`, `pear $HOME` and `0`.
+Check the Unicode capture and that direct arguments are not expanded.
+The final line must match the SHA-256 digest of `abc` from Python's `hashlib`.
+This exercises OpenSSL in both the installed JIT and the native executable.
 These observations establish the local native archive journey, not GitHub
 Actions execution or release publication.
 
