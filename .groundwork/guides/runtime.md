@@ -70,7 +70,10 @@ through six TCP connections. Check status, byte counts, bodies and shutdown.
 `support/cli.rs` checks argument order and isolation on real targets.
 For [child processes](../../docs/cli-programs.md#run-a-child-process),
 check literal arguments, concurrent output drains, nonzero status, timeout,
-output limits and cleanup. The compiled library journey checks a spawned
+output limits and cleanup. Check that a child cannot inherit unrelated
+descriptors, even when the parent closes standard streams. Darwin uses
+close-by-default spawning. Linux uses close-from file actions.
+The compiled library journey checks a spawned
 call with default arguments and an explicit shell pipeline. WASI must
 return a capability error without starting a command.
 Use the [regular expression guide](../../docs/regex.md) to compare accelerated
@@ -90,7 +93,10 @@ WASI Replay can read a saved recording from a host-preopened directory.
 Live Files operations and recording capture remain unsupported.
 Pure runtime operations execute in an actual Wasmtime process.
 
-The native driver runs ASan, UBSan, LSan, and a separate TSan execution.
+The [Apple Silicon journey](releases.md#journey) runs ASan and UBSan.
+Check large integer and Float comparisons without assuming extended
+precision for `long double`.
+The Linux native driver runs ASan, UBSan, LSan, and a separate TSan execution.
 `runtime/tests/lsan.supp` suppresses only the host libp11-kit constructor's
 29-byte locale allocation. It does not suppress Pear code.
 The log retains the suppression count.

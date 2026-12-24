@@ -167,9 +167,11 @@ this bound.
 Limit request and input sizes separately when accepting untrusted text.
 
 With a required leading ASCII literal, the matcher can skip to candidate
-starts when no earlier match remains active. On SSE2 targets it checks the
-first and last prefix bytes at 16 positions at once, then verifies each
-candidate. Short tails, WASI, and targets without SSE2 use scalar scanning.
+starts when no earlier match remains active. It uses NEON on little-endian
+ARM64 (including Apple Silicon) or SSE2 on x86 when enabled by the compiler.
+Both check the first and last prefix bytes at 16 positions at once, then
+verify each candidate in order. Short tails, WASI, and targets without
+either instruction set use scalar scanning.
 Patterns that start with an anchor, class or alternative use the general
 matcher. Do not expect a SIMD speedup on every pattern.
 
@@ -180,27 +182,40 @@ optimizing C compiler:
 
 ```sh
 mkdir -p target
-clang-20 -std=c11 -O3 -pthread benchmarks/regex.c -o target/regex-bench -lcurl -lcrypto -lm
+"${PEAR_CLANG:-clang-20}" -std=c11 -O3 -pthread benchmarks/regex.c -o target/regex-bench -lcurl -lcrypto -lm
+target/regex-bench
+```
+
+On macOS, use this command instead:
+
+```sh
+mkdir -p target
+openssl=$(brew --prefix openssl@3)
+"$(brew --prefix llvm@20)/bin/clang" -std=c11 -O3 -isystem "$openssl/include" \
+  benchmarks/regex.c -o target/regex-bench -lcurl "$openssl/lib/libcrypto.3.dylib"
 target/regex-bench
 ```
 
 The [benchmark](../benchmarks/regex.c) checks the public runtime result,
-then checks each timed search. It alternates the two prefix scanners in the
-same binary, warms them up, and prints the median of seven batches in
-microseconds per search. The 1 MiB cases use `item-[0-9]+$` with no match,
-a late match, and frequent false candidates. Two 32 KiB cases measure the
-general matcher: a near miss for `^(a|aa)+$` and a match with flags and
-lookahead. A separate 1 MiB case times `captures` with Unicode fields.
-It includes result construction, checks and cleanup.
+then checks each timed search. After a warmup it prints the median of seven
+batches in microseconds per search. The 1 MiB cases use `item-[0-9]+$` with
+no match, a late match, and frequent false candidates. They alternate scalar
+and native SIMD (NEON or SSE2) scans in the same binary when available.
+The ratio is scalar time divided by SIMD time. Two 32 KiB cases measure the
+general matcher (NFA): a near miss for `^(a|aa)+$` and a match with flags
+and lookahead. Neither has a prefix, so there is no SIMD comparison.
+A separate 1 MiB case times `captures` with Unicode fields using the build's
+default scanner. It includes result construction, checks and cleanup.
 
 Timing excludes pattern compilation, input validation, Pear call overhead
 and JIT startup. Compare runs on the same
 CPU with the same compiler and flags. A scalar-only build reports one column;
 add `-DPEAR_REGEX_SCALAR` to force it.
 The compiler can optimize this build differently. Compare its times with
-the SSE2 column as well as the scalar times from the same binary.
+both columns from the SIMD build on the same machine.
 
-Run `bash .groundwork/scripts/check-runtime.sh` for native sanitizer and
-boundary tests, `bash .groundwork/scripts/check-runtime-wasm.sh` for WASI,
+For native sanitizer tests, run `bash .groundwork/scripts/check-runtime.sh`
+on Linux. On macOS, follow the [Apple Silicon checks](https://github.com/darylcecile/pear/blob/main/.groundwork/guides/releases.md#journey).
+Use `bash .groundwork/scripts/check-runtime-wasm.sh` for WASI
 and `cargo test -p pear-backend --test stdlib regex_compiles_once` for
 the [Pear wrappers](../stdlib/std/regex.pr) on all three targets.

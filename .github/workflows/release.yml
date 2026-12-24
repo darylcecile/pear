@@ -3,6 +3,8 @@ name: Main snapshot release
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,41 +15,71 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  snapshot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     outputs:
-      tag: ${{ steps.package.outputs.tag }}
-      artifact: ${{ steps.package.outputs.artifact }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
-      - name: Check out the pushed commit
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
-      - name: Install native build dependencies
+      - name: Use one tag for both platforms, including partial retries
+        id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "tag=v${version}-main.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.g${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: snapshot
+    strategy:
+      fail-fast: false
+      matrix: &platforms
+        include:
+          - { runner: ubuntu-24.04, platform: linux-x86_64 }
+          - { runner: macos-15, platform: macos-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ needs.snapshot.outputs.tag }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install Ubuntu build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
-          rustup toolchain install 1.100.1 --profile minimal
-      - name: Build the release compiler
-        env:
-          LLVM_SYS_201_PREFIX: /usr/lib/llvm-20
-        run: cargo +1.100.1 build --locked --release -p pear-cli --bin pear
-      - name: Package the compiler and native runtime
-        id: package
-        env:
-          PEAR_CLANG: clang-20
+          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+      - name: Install Apple Silicon build and test dependencies
+        if: runner.os == 'macOS'
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          tag="v${version}-main.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.g${GITHUB_SHA:0:12}"
-          bash scripts/package-release.sh "$tag" target/release/pear dist
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "artifact=pear-linux-x86_64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          test "$(uname -m)" = arm64
+          brew install llvm@20 openssl@3 lld@20 coreutils
+          echo "LLVM_SYS_201_PREFIX=$(brew --prefix llvm@20)" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+      - name: Build the release compiler
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --release -p pear-cli --bin pear
+      - name: Exercise Apple Silicon, including JIT, processes, NEON and WASI
+        if: runner.os == 'macOS'
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          RUST_TEST_THREADS: 1
+        run: |
+          bash .groundwork/scripts/setup-wasm-tools.sh
+          export PEAR_WASI_SYSROOT="$PWD/.groundwork/backend-tools/wasi-sysroot-27.0"
+          export PEAR_WASM_HOST="$PWD/.groundwork/backend-tools/wasmtime-v52.0.1-aarch64-macos/wasmtime"
+          bash .groundwork/scripts/check-macos.sh
+          cargo test --locked --workspace
+      - name: Package the compiler and native runtime
+        run: bash scripts/package-release.sh "$RELEASE_TAG" target/release/pear dist
       - name: Retain release candidates
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ steps.package.outputs.artifact }}
+          name: pear-${{ matrix.platform }}-${{ env.RELEASE_TAG }}
           if-no-files-found: error
           retention-days: 7
           path: |
@@ -56,34 +88,42 @@ jobs:
             dist/RELEASE-NOTES.md
 
   smoke:
-    needs: build
-    runs-on: ubuntu-24.04
+    needs: [snapshot, build]
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       # No source checkout: build-agent paths cannot satisfy runtime lookups here.
       - name: Download the toolkit
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ needs.build.outputs.artifact }}
+          name: pear-${{ matrix.platform }}-${{ needs.snapshot.outputs.tag }}
           path: dist
-      - name: Install the documented user dependencies
+      - name: Install Ubuntu user dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
+      - name: Install macOS user dependencies
+        if: runner.os == 'macOS'
+        run: brew install llvm@20 openssl@3
       - name: Verify and exercise the unpacked toolkit
         env:
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          TOOLKIT: pear-${{ needs.snapshot.outputs.tag }}-${{ matrix.platform }}
         run: |
           cd dist
-          sha256sum --check "pear-${RELEASE_TAG}-linux-x86_64.tar.gz.sha256"
+          shasum -a 256 -c "$TOOLKIT.tar.gz.sha256"
           mkdir unpacked
-          tar -xzf "pear-${RELEASE_TAG}-linux-x86_64.tar.gz" -C unpacked
-          toolkit="$PWD/unpacked/pear-${RELEASE_TAG}-linux-x86_64"
+          tar -xzf "$TOOLKIT.tar.gz" -C unpacked
+          toolkit="$PWD/unpacked/$TOOLKIT"
           bash "$toolkit/share/pear/tools/smoke-release.sh" "$toolkit" "$PWD/smoke"
 
   publish:
-    needs: [build, smoke]
+    if: github.event_name == 'push'
+    needs: [snapshot, smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -92,21 +132,23 @@ jobs:
       - name: Download verified release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ needs.build.outputs.artifact }}
+          pattern: pear-*-${{ needs.snapshot.outputs.tag }}
           path: dist
       - name: Publish this main snapshot
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ needs.snapshot.outputs.tag }}
           RELEASE_COMMIT: ${{ github.sha }}
         run: |
           cd dist
-          sha256sum --check "pear-${RELEASE_TAG}-linux-x86_64.tar.gz.sha256"
+          for platform in linux-x86_64 macos-arm64; do
+            dir="pear-$platform-$RELEASE_TAG"
+            (cd "$dir" && sha256sum --check "pear-$RELEASE_TAG-$platform.tar.gz.sha256")
+          done
           gh release create "$RELEASE_TAG" \
             --target "$RELEASE_COMMIT" \
             --title "Pear $RELEASE_TAG (main snapshot)" \
-            --notes-file RELEASE-NOTES.md \
+            --notes-file "pear-linux-x86_64-$RELEASE_TAG/RELEASE-NOTES.md" \
             --prerelease --latest=false \
-            "pear-${RELEASE_TAG}-linux-x86_64.tar.gz" \
-            "pear-${RELEASE_TAG}-linux-x86_64.tar.gz.sha256"
+            */*.tar.gz */*.tar.gz.sha256

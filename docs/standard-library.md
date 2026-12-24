@@ -76,8 +76,8 @@ UTF-8, excess output or a timeout gives `ProcessError`. Use a positive
 timeout in milliseconds. On timeout or task cancellation, Pear stops the
 child's process group and waits for the child.
 
-Use Linux with glibc 2.34 or later. Other targets, including WASI, return a
-capability error. These commands run on the host. Replay does not replace
+Use macOS on Apple Silicon or Linux with glibc 2.34 or later.
+WASI returns a capability error. These commands run on the host. Replay does not replace
 them. See [examples](cli-programs.md#run-a-child-process).
 
 ## Regular expressions

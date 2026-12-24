@@ -4,10 +4,17 @@ root=$(pwd)
 cache="$root/.groundwork/cache/runtime-wasm-$$"
 mkdir -p "$cache/compiler-scratch"
 export TMPDIR="$cache/compiler-scratch"
-clang=${PEAR_CLANG:-clang}
-linker=${PEAR_WASM_LD:-wasm-ld}
+if [[ $(uname -sm) == 'Darwin arm64' ]]; then
+  clang=${PEAR_CLANG:-"$(brew --prefix llvm@20)/bin/clang"}
+  linker=${PEAR_WASM_LD:-"$(brew --prefix lld@20)/bin/wasm-ld"}
+  platform=aarch64-macos
+else
+  clang=${PEAR_CLANG:-clang}
+  linker=${PEAR_WASM_LD:-wasm-ld}
+  platform=x86_64-linux
+fi
 sysroot=${PEAR_WASI_SYSROOT:-"$root/.groundwork/backend-tools/wasi-sysroot-27.0"}
-host=${PEAR_WASMTIME:-"$root/.groundwork/backend-tools/wasmtime-v52.0.1-x86_64-linux/wasmtime"}
+host=${PEAR_WASMTIME:-${PEAR_WASM_HOST:-"$root/.groundwork/backend-tools/wasmtime-v52.0.1-$platform/wasmtime"}}
 test -f "$sysroot/lib/wasm32-wasi/crt1-command.o"
 test -x "$host"
 run_build() {
@@ -17,6 +24,7 @@ run_build() {
   local status=0
   "$@" >> "$cache/build.log" 2>&1 || status=$?
   printf 'exit status: %s\n' "$status" >> "$cache/build.log"
+  if (( status != 0 )); then tail -40 "$cache/build.log" >&2; fi
   return "$status"
 }
 run_build "$clang" --version

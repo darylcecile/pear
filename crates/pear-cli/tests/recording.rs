@@ -231,7 +231,7 @@ fn recording_open_and_save_failures_return_nonzero() {
             || !result["diagnostics"].as_array().unwrap().is_empty()
     );
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         std::os::unix::fs::symlink("/dev/full", fixture.0.join("full.json")).unwrap();
         let result = run(&source, Some(&fixture.0.join("full.json")));

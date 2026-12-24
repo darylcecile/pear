@@ -578,6 +578,13 @@ fn non_utf8_arguments_return_usage_error() {
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&result.stderr).contains("UTF-8"));
+}
+
+// APFS rejects invalid UTF-8 before the CLI can enumerate the directory.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn non_utf8_source_filenames_return_usage_error() {
+    use std::os::unix::ffi::OsStringExt;
     let fixture = Fixture::new();
     let invalid_name = std::ffi::OsString::from_vec(vec![0xff, b'.', b'p', b'r']);
     fs::write(fixture.0.join(invalid_name), "log(7)\n").unwrap();
@@ -764,7 +771,7 @@ fn benchmark_tool_rejects_wrong_workloads_and_incremental_results() {
         fs::read_to_string(root().join("benchmarks/workload.pr")).unwrap(),
     )
     .unwrap();
-    let result = benchmark(&arguments, &fixture.0, Path::new("/bin/false"));
+    let result = benchmark(&arguments, &fixture.0, Path::new("/usr/bin/false"));
     assert_eq!(result.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&result.stderr).contains("startup workload failed"));
     fs::write(&model, "fn {\n").unwrap();

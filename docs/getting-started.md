@@ -7,9 +7,12 @@ the result. You do not need a project file or a `main` function.
 
 Choose one installation method:
 
-- **Use a binary.** On Ubuntu 24.04 x86_64, follow the
+- **Use a binary.** On Apple Silicon with macOS 15 or later, or on
+  Ubuntu 24.04 x86_64, follow the
   [snapshot instructions](releases.md). Keep the complete bundle.
   This method does not need Rust.
+- **Use Homebrew.** On Apple Silicon, [install from `main`](releases.md#homebrew-on-apple-silicon).
+  Homebrew builds Pear and installs its dependencies.
 - **Build from source.** Install Rust and Cargo, LLVM 20.1 development
   files with `llvm-config`, Clang 20 and the
   [native dependencies](releases.md#install). From the repository root, run:
@@ -19,7 +22,7 @@ cargo build --locked -p pear-cli --bin pear
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-For either method, make sure the system can load the LLVM shared library.
+Make sure the system can load the LLVM shared library.
 If LLVM is outside the default paths, set `LLVM_SYS_201_PREFIX` before
 the build. See [backend tool paths](backends.md#tools).
 

@@ -71,13 +71,17 @@ impl Engine {
             if LLVMLoadLibraryPermanently(library.as_ptr()) != 0 {
                 return Err(error("cannot load PEAR_LLVM_LIBRARY"));
             }
-            for library in [
+            // Darwin provides math, pthreads and dynamic loading through libSystem.
+            #[cfg(target_os = "macos")]
+            let libraries = [c"/usr/lib/libcurl.4.dylib"];
+            #[cfg(not(target_os = "macos"))]
+            let libraries = [
                 c"libm.so.6",
                 c"libpthread.so.0",
                 c"libdl.so.2",
                 c"libcurl.so.4",
-                c"libcrypto.so.3",
-            ] {
+            ];
+            for library in libraries {
                 if LLVMLoadLibraryPermanently(library.as_ptr()) != 0 {
                     return Err(error(format!(
                         "cannot load runtime library {}",
@@ -88,14 +92,32 @@ impl Engine {
             let mut engine = ptr::null_mut();
             llvm_error(LLVMOrcCreateLLJIT(&mut engine, ptr::null_mut()))?;
             let engine = Self(engine);
-            let mut generator = ptr::null_mut();
-            llvm_error(LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
-                &mut generator,
-                LLVMOrcLLJITGetGlobalPrefix(engine.0),
+            let dylib = LLVMOrcLLJITGetMainJITDylib(engine.0);
+            let prefix = LLVMOrcLLJITGetGlobalPrefix(engine.0);
+
+            // Search OpenSSL first: macOS libcurl also exposes incompatible BoringSSL symbols.
+            #[cfg(target_os = "macos")]
+            let crypto = toolchain::path_cstring(&toolchain::libcrypto())?;
+            #[cfg(not(target_os = "macos"))]
+            let crypto = c"libcrypto.so.3";
+            let mut crypto_generator = ptr::null_mut();
+            llvm_error(LLVMOrcCreateDynamicLibrarySearchGeneratorForPath(
+                &mut crypto_generator,
+                crypto.as_ptr(),
+                prefix,
                 None,
                 ptr::null_mut(),
             ))?;
-            LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(engine.0), generator);
+            LLVMOrcJITDylibAddGenerator(dylib, crypto_generator);
+
+            let mut process_generator = ptr::null_mut();
+            llvm_error(LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
+                &mut process_generator,
+                prefix,
+                None,
+                ptr::null_mut(),
+            ))?;
+            LLVMOrcJITDylibAddGenerator(dylib, process_generator);
             Ok(engine)
         }
     }

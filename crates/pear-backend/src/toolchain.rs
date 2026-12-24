@@ -10,6 +10,20 @@ use std::{
 #[path = "../tests/support/toolchain.rs"]
 mod tests;
 
+#[cfg(target_os = "macos")]
+fn homebrew_opt() -> &'static Path {
+    Path::new(if cfg!(target_arch = "aarch64") {
+        "/opt/homebrew/opt"
+    } else {
+        "/usr/local/opt"
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn libcrypto() -> PathBuf {
+    homebrew_opt().join("openssl@3/lib/libcrypto.3.dylib")
+}
+
 fn find(variable: &str, candidates: &[&str]) -> Result<PathBuf> {
     if let Some(value) = env::var_os(variable) {
         if Path::new(&value).components().count() == 1 {
@@ -21,6 +35,22 @@ fn find(variable: &str, candidates: &[&str]) -> Result<PathBuf> {
             }
         }
         return Ok(PathBuf::from(value));
+    }
+    // Versioned Homebrew tools are not on PATH. Prefer them over Apple Clang.
+    #[cfg(target_os = "macos")]
+    {
+        let package = if variable == "PEAR_WASM_LD" {
+            "lld@20"
+        } else {
+            "llvm@20"
+        };
+        let bin = homebrew_opt().join(package).join("bin");
+        for candidate in candidates {
+            let path = bin.join(candidate);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
     }
     for candidate in candidates {
         for directory in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
@@ -97,11 +127,18 @@ pub(crate) fn clang(tools: &Toolchain, options: &BuildOptions) -> Command {
         }
     } else {
         command.arg("-D_POSIX_C_SOURCE=200809L");
+        #[cfg(target_os = "macos")]
+        command
+            .arg("-isystem")
+            .arg(homebrew_opt().join("openssl@3/include"));
     }
     command
 }
 
 pub(crate) fn link_flags(command: &mut Command) {
+    #[cfg(target_os = "macos")]
+    command.arg("-lcurl").arg(libcrypto());
+    #[cfg(not(target_os = "macos"))]
     command.args(["-pthread", "-lcurl", "-lcrypto", "-lm"]);
 }
 

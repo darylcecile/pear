@@ -40,6 +40,9 @@ The acceptance test runs those targets and checks their output separately.
 ## Regular expressions
 
 Use the [regex benchmark](../docs/regex.md#reproduce-the-comparison) to
-compare a scalar search with the SSE2 prefix search. It checks each result
-and reports median search times. The separate capture case includes result
-construction, checks and cleanup. Neither case times the CLI or compilation.
+compare scalar prefix scanning with NEON on Apple Silicon and other
+little-endian ARM64 targets, or SSE2 on x86. It checks each result and
+reports median search times. Patterns without a prefix report only the
+general matcher (NFA) time, without a SIMD comparison. The separate capture case
+includes result construction, checks and cleanup. Neither case times the CLI
+or compilation.

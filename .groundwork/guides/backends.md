@@ -72,6 +72,7 @@ These release archives were obtained from their authoritative GitHub releases:
 | wasi-sysroot-27.0.tar.gz | 7110ac48f5d0b1f6ab67d57aecf52450540dddd790cafdc45f0fdfb429bdab84 |
 | libclang_rt-27.0.tar.gz | 9e0f382110a3cf9196f02432c8f2e54d151515de36f9311c8c16073f6e6b16d3 |
 | wasmtime-v52.0.1-x86_64-linux.tar.xz | d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b |
+| wasmtime-v52.0.1-aarch64-macos.tar.xz | 3b4db97627b6f58737f9fda994a861a49a38044382eaf357625233361fa57ef3 |
 
 The ignored `.groundwork/backend-tools` directory contains this session's
 tools. It is not a portable product dependency. The product has no session

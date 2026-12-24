@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #define _DEFAULT_SOURCE
 #include <assert.h>
 #include <stdlib.h>
@@ -242,11 +245,26 @@ static void process_values(void) {
 
     PearValue *shell = S("/bin/sh"), *limit = N(5000);
     PearValue *command = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){
-        S("-c"), S("head -c 131072 /dev/zero >&2; printf '🍐'; exit 7")}));
+        S("-c"), S("dd if=/dev/zero bs=8192 count=16 >&2 2>/dev/null; printf '🍐'; exit 7")}));
     output = ok(B("std.process.run", shell, command, limit));
     CHECK(integer(pear_field(c, output, "exit_code")) == 7);
     text(pear_field(c, output, "stdout"), "🍐");
     CHECK(pear_length(c, pear_field(c, output, "stderr")) == 131072);
+
+    /* Force pipe to reuse stdin and stdout. The child must get its own
+       streams, not the saved descriptors or the parent's ignored SIGPIPE. */
+    int saved_in = dup(STDIN_FILENO), saved_out = fcntl(STDOUT_FILENO, F_DUPFD, 32);
+    CHECK(saved_in >= 0 && saved_out >= 0);
+    char probe[128];
+    snprintf(probe, sizeof(probe), "test -e /dev/fd/%d && exit 1; printf ok; kill -PIPE $$", saved_out);
+    args = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){S("-c"), S(probe)}));
+    CHECK(!close(STDIN_FILENO) && !close(STDOUT_FILENO));
+    output = ok(B("std.process.run", shell, args, limit));
+    CHECK(dup2(saved_in, STDIN_FILENO) == STDIN_FILENO && dup2(saved_out, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved_in); close(saved_out);
+    text(pear_field(c, output, "stdout"), "ok");
+    CHECK(integer(pear_field(c, output, "exit_code")) == -SIGPIPE);
+
     PearValue *invalid = O(pear_sequence(c, PEAR_LIST, 1, (PearValue *[]){O(pear_string("a\0b", 3))}));
     err(B("std.process.run", S("printf"), invalid, limit));
     err(B("std.process.run", S(""), empty, limit));
@@ -254,7 +272,7 @@ static void process_values(void) {
     err(B("std.process.run", S("true"), empty, N(0)));
     const struct { const char *script, *error; unsigned timeout; } failures[] = {
         {"printf '\\377' >&2", "process output is not UTF-8", 5000},
-        {"head -c 8388609 /dev/zero", "process output exceeds 8 MiB", 5000},
+        {"dd if=/dev/zero bs=8192 count=1024 2>/dev/null; printf x", "process output exceeds 8 MiB", 5000},
         {"exec sleep 5", "process timed out", 30},
         {"exec 1>&- 2>&-; exec sleep 5", "process timed out", 30},
     };
@@ -332,6 +350,13 @@ static void scalars(void) {
     CHECK(pear_equal(I(-1), I(-1)) && !pear_equal(I(-1), N(UINT64_MAX)));
     CHECK(pear_equal(N(UINT64_MAX), N(UINT64_MAX)));
     CHECK(!pear_equal(O(pear_float(NAN)), O(pear_float(NAN))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "<", N(UINT64_MAX), O(pear_float(0x1p64))))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, ">", O(pear_float(0x1p63)), I(INT64_MAX)))));
+    CHECK(pear_equal(I(INT64_MIN), O(pear_float(-0x1p63))));
+    CHECK(!pear_equal(I(INT64_MIN + 1), O(pear_float(-0x1p63))));
+    CHECK(!pear_equal(N(UINT64_C(9007199254740993)), O(pear_float(0x1p53))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "<", O(pear_float(-1.5)), I(-1)))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "<", N(1), O(pear_float(1.5))))));
     CHECK(pear_equal(O(pear_unit()), O(pear_unit())) && pear_equal(NULL, NULL));
     CHECK(!pear_equal(NULL, I(0)) && !pear_equal(S("0"), I(0)));
     CHECK(pear_equal(S("abc"), S("abc")) && !pear_equal(S("a"), S("b")));
@@ -722,6 +747,9 @@ static void *server_run(void *pointer) {
 static unsigned server_start(Server *server, pthread_t *thread, int http) {
     server->fd = socket(AF_INET, SOCK_STREAM, 0); CHECK(server->fd >= 0); server->http = http;
     struct sockaddr_in address = {0}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef __APPLE__
+    address.sin_len = sizeof(address);
+#endif
     CHECK(!bind(server->fd, (struct sockaddr *)&address, sizeof(address))); CHECK(!listen(server->fd, 1));
     socklen_t n = sizeof(address); CHECK(!getsockname(server->fd, (struct sockaddr *)&address, &n));
     CHECK(!pthread_create(thread, NULL, server_run, server)); return ntohs(address.sin_port);

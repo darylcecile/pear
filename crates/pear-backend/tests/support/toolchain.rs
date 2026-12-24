@@ -6,15 +6,29 @@ use std::{fs, os::unix::ffi::OsStringExt};
 fn discovery_checks_environment_and_wasi_link_inputs() {
     if let Ok(case) = env::var("PEAR_TOOLCHAIN_TEST") {
         match case.as_str() {
-            "path" => {
+            "path" | "automatic" => {
                 let tools = discover_toolchain(false).unwrap();
                 assert!(tools.clang.is_file());
+                assert!(tools.llvm_library.is_file());
             }
-            "no-path" => assert!(
+            "incompatible" => assert!(
                 discover_toolchain(false).unwrap_err()[0]
                     .message
-                    .contains("cannot find")
+                    .contains("LLVM 20 Clang is required")
             ),
+            "no-path" => {
+                #[cfg(target_os = "macos")]
+                {
+                    let tools = discover_toolchain(false).unwrap();
+                    assert!(tools.clang.starts_with(homebrew_opt().join("llvm@20/bin")));
+                }
+                #[cfg(not(target_os = "macos"))]
+                assert!(
+                    discover_toolchain(false).unwrap_err()[0]
+                        .message
+                        .contains("cannot find")
+                );
+            }
             "no-root" => assert!(
                 discover_toolchain(true).unwrap_err()[0]
                     .message
@@ -68,7 +82,14 @@ fn discovery_checks_environment_and_wasi_link_inputs() {
     }
     let tools = discover_toolchain(false).unwrap();
     let parent = tools.clang.parent().unwrap();
-    for case in ["path", "no-path", "no-root", "wasm-inputs"] {
+    for case in [
+        "path",
+        "automatic",
+        "incompatible",
+        "no-path",
+        "no-root",
+        "wasm-inputs",
+    ] {
         let mut child = Command::new(env::current_exe().unwrap());
         child
             .args([
@@ -84,8 +105,17 @@ fn discovery_checks_environment_and_wasi_link_inputs() {
                     .env("PEAR_CLANG", tools.clang.file_name().unwrap())
                     .env("PATH", parent);
             }
-            "no-path" => {
-                child.env_remove("PEAR_CLANG").env("PATH", "/nonexistent");
+            "automatic" | "no-path" => {
+                child
+                    .env_remove("PEAR_CLANG")
+                    .env_remove("PEAR_LLVM_CONFIG")
+                    .env_remove("PEAR_LLVM_LIBRARY");
+                if case == "no-path" {
+                    child.env("PATH", "/nonexistent");
+                }
+            }
+            "incompatible" => {
+                child.env("PEAR_CLANG", "/usr/bin/true");
             }
             "no-root" => {
                 child.env_remove("PEAR_WASI_SYSROOT");

@@ -12,6 +12,10 @@ mkdir "$work/project" "$work/tool-scratch"
 export TMPDIR="$work/tool-scratch"
 cd "$work/project"
 pear="$toolkit/bin/pear"
+if [[ $(uname -s) == Darwin ]]; then
+  lipo "$pear" -verify_arch arm64
+  codesign --verify --strict "$pear"
+fi
 test -s "$toolkit/lib/libpear_runtime.a"
 test -s "$toolkit/share/pear/runtime/pear_runtime.c"
 test -s "$toolkit/share/pear/runtime/pear_process.c"
@@ -27,6 +31,8 @@ grep -q 'Usage: pear' "$work/help.txt"
 cat > main.pr <<'EOF'
 import std.maths as maths
 import std.regex as regex
+import std.process as process
+import std.crypto as crypto
 
 fn fib(n: Nat) -> Nat {
   var (a, b) = (0, 1)
@@ -43,18 +49,30 @@ let code = try regex.compile("^\\p{Lu}{2}([0-9]+)$")
 log(regex.is_match(code, "AB42"))
 let parts = try regex.captures(code, "AB42")
 log(parts[1].text)
+let child = try process.run("printf", ["%s", "pear $HOME"])
+log(child.stdout)
+log(child.exit_code)
+log(try crypto.sha256("abc".bytes()))
 EOF
 "$pear" check main.pr --no-cache --json > "$work/check.json"
 "$pear" run main.pr --no-cache --json > "$work/run.json"
 "$pear" compile main.pr --no-cache --target native -o ./main --json > "$work/compile.json"
 ./main > "$work/native.txt"
+if [[ $(uname -s) == Darwin ]]; then
+  printf 'log("rebuilt")\n' > main.pr
+  "$pear" compile main.pr --target native -o ./main
+  codesign --verify --strict ./main
+  [[ $(./main) == rebuilt ]]
+fi
 python3 - "$work" <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
 
 work = pathlib.Path(sys.argv[1])
-expected = "55\nripe pear\npear\ntrue\n42\n"
+expected = "55\nripe pear\npear\ntrue\n42\npear $HOME\n0\n"
+expected += hashlib.sha256(b"abc").hexdigest() + "\n"
 for command in ("check", "run", "compile"):
     result = json.loads((work / f"{command}.json").read_text())
     assert result["ok"] and result["exit_code"] == 0, (command, result)
