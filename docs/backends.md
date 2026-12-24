@@ -124,6 +124,34 @@ target, optimization, debug settings, compiler and LLVM-library bytes, and
 runtime source and ABI bytes. Changing a body or an ABI invalidates the affected
 artifact. Compiler-byte changes invalidate even when its path and version stay
 the same.
+
+To keep repeated compiles fast, Pear retains SHA-256 digests of Clang, the LLVM
+library and WASI libc under `CACHE/llvm-artifacts/tool-digests-v1`. A fresh
+compiler process reuses a digest only when the resolved path, device, inode,
+size, modification time and change time still match. Both timestamps include
+nanoseconds. Same-size edits with a restored modification time still invalidate
+the digest through the change time. Replacing a file or retargeting a symlink
+also triggers a content check. Cold hashing reads in bounded chunks rather than
+loading the entire LLVM library into memory.
+
+Runtime sources are still read on each build. Their bytes and the tool digests
+seed a reusable hash state before per-function cache lookup, preserving existing
+artifact keys without rehashing that shared prefix for each function. Digest
+records are published atomically so concurrent compiler processes cannot read
+a partial write. An unreadable or malformed record is a build error; remove the
+record named in the diagnostic, or clear `CACHE/llvm-artifacts`, to rebuild it.
+As with compiled artifacts, keep this cache on a trusted local filesystem with
+reliable change timestamps. It is not a toolchain authenticity check.
+
+This fast path is automatic for `compile` and `run`; no daemon or new flag is
+needed. Keep the same `--cache-dir` between invocations (default `.pear-cache`).
+`--no-cache` disables proof-result caching, not backend artifacts.
+Existing compiled artifacts remain reusable.
+Unchanged native/Wasm builds still lower the checked program and link the
+executable; ORC still materializes machine code for each new engine. Cold builds
+still compile the runtime and functions. Optimization levels, emitted code and
+executable size are unchanged by digest reuse.
+
 Lambda names use stable source spans, not process-local NodeIds.
 Bundled module bodies participate in the same dependency graph.
 String prototype queries use canonical names such as `String.replace`.

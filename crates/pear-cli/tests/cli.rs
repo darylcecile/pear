@@ -677,6 +677,27 @@ fn benchmark_tool_measures_real_execution_and_preserves_failed_observations() {
             execution.push(seconds * 1000.0);
             assert!(sample["orc_startup_seconds"].as_f64().unwrap() > 0.0);
             assert_eq!(sample["one_line_edit"]["proofs"][0]["status"], "violation");
+            let native = sample["native_compilation"].as_array().unwrap();
+            assert_eq!(native.len(), 2);
+            for (workload, name, before, after) in [
+                (&native[0], "hello", "Hello\n", "Hallo\n"),
+                (&native[1], "functions", "496\n", "497\n"),
+            ] {
+                assert_eq!(workload["workload"], name);
+                let phases = workload["phases"].as_array().unwrap();
+                assert_eq!(phases.len(), 3);
+                for (phase, label, expected) in [
+                    (&phases[0], "cold", before),
+                    (&phases[1], "unchanged", before),
+                    (&phases[2], "edit", after),
+                ] {
+                    assert_eq!(phase["phase"], label);
+                    assert_eq!(phase["stdout"], expected);
+                    assert_eq!(phase["exit_code"], 0);
+                    assert!(phase["seconds"].as_f64().unwrap() > 0.0);
+                    assert!(phase["executable_bytes"].as_u64().unwrap() > 0);
+                }
+            }
         }
         execution.sort_by(f64::total_cmp);
         let expected_median = if samples.len() == 3 {
@@ -689,7 +710,7 @@ fn benchmark_tool_measures_real_execution_and_preserves_failed_observations() {
                 .unwrap();
         assert_eq!(result["observations"][0]["status"], "passed");
         let measurements = result["measurements"].as_array().unwrap();
-        assert_eq!(measurements.len(), 6);
+        assert_eq!(measurements.len(), 12);
         let median = measurements
             .iter()
             .find(|value| value["name"] == "generated-execution")

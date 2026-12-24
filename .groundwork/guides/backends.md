@@ -15,6 +15,15 @@ and measured output. The Groundwork driver sets it for the run's evidence.
 Tool failure tests run in child processes so their environment overrides cannot
 race another test.
 
+The cache unit tests check that persisted tool digests skip rereading bytes and
+invalidate on same-size writes with restored mtimes, file replacement and
+symlink retargeting. Missing tools and malformed/unreadable digest records must
+fail explicitly. Concurrent writers must publish the same complete digest.
+Existing compiler-byte and caller-body tests still require artifact misses
+when the relevant content changes. Run the native compilation measurements in
+the [CLI benchmark guide](cli.md#benchmarks) to compare complete fresh-process
+build times and executable sizes.
+
 `tests/stdlib.rs` executes all seven Pear source-library areas through ORC and
 native code. Its OS fixtures are local files and loopback sockets. It checks
 the materialized public functions, String methods, callable aliases and Files
