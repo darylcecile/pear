@@ -36,3 +36,10 @@ It is not a steady-state machine-code measurement.
 Build time is not part of these measurements.
 The harness does not claim native or Wasm execution timings.
 The acceptance test runs those targets and checks their output separately.
+
+## Regular expressions
+
+Use the [regex benchmark](../docs/regex.md#reproduce-the-comparison) to
+compare a scalar search with the SSE2 prefix search. It checks each result
+and reports median search times. The separate capture case includes result
+construction, checks and cleanup. Neither case times the CLI or compilation.

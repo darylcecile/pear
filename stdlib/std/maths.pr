@@ -1,5 +1,5 @@
 module std.maths
-import pear.runtime.maths as runtime
+#runtime.bindings.maths
 
 export class MathError {
   construct(message: String) {}

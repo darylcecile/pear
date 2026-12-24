@@ -1,0 +1,34 @@
+import router as http
+import std.net as net
+
+@http.controller
+class HomeController {
+  construct(greeting: String) {
+  }
+
+  @http.get("/")
+  fn home() -> String {
+    self.greeting + "\n"
+  }
+
+  @http.get("/health")
+  fn health() -> String {
+    "ok\n"
+  }
+}
+
+let app = HomeController("Hello, 🍐!")
+var listener = try net.tcp_listen("127.0.0.1", 0)
+let port = try net.tcp_local_port(listener)
+log("http://127.0.0.1:" + port.to_string())
+
+repeat 6 {
+  var peer = try net.tcp_accept(mut listener)
+  match app.handle(mut peer) {
+    Ok(done) => {
+      try net.close(mut peer)
+    }
+    Err(error) => log(error.message)
+  }
+}
+try net.close(mut listener)

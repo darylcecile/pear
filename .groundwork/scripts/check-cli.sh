@@ -6,4 +6,4 @@ mkdir -p .groundwork/tmp/cli-tool-temp
 export TMPDIR="$PWD/.groundwork/tmp/cli-tool-temp"
 export GROUNDWORK_EVIDENCE_DIR="$evidence"
 cargo build -p pear-cli --bin pear --example pear-bench 2>&1 | tee "$evidence/cli-build.log"
-cargo test -p pear-cli --test cli --test acceptance --test recording --no-fail-fast -- --nocapture 2>&1 | tee "$evidence/cli-tests.log"
+cargo test -p pear-cli --test cli --test macros --test acceptance --test recording --no-fail-fast -- --nocapture 2>&1 | tee "$evidence/cli-tests.log"

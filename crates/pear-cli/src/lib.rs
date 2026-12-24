@@ -2,6 +2,7 @@
 
 mod options;
 mod output;
+mod testing;
 
 use options::{Command, Options};
 use output::Report;
@@ -18,9 +19,11 @@ use std::{
 pub const HELP: &str = "\
 Pear — check and compile Pear source
 
-Usage: pear <check|run|compile|lint|fmt> [FILE ...] [OPTIONS]
+Usage: pear <check|expand|test|run|compile|lint|fmt> [FILE ...] [OPTIONS]
 
   check              Check types, ownership, effects, and required proofs.
+  expand             Show annotations and generated Pear declarations.
+  test               Run @test functions in files or directories with LLVM ORC.
   run                Run checked code with LLVM ORC.
   compile            Build a native executable or a WebAssembly module.
   lint               Check source and report unused imports.
@@ -44,7 +47,7 @@ Options:
   -h, --help         Show this help.
   -V, --version      Show the compiler version.
 
-With no file, check, lint, and fmt use .pr files in the current directory.
+With no file, check, expand, test, lint, and fmt use .pr files in the current directory.
 Run and compile use main.pr, or the sole .pr file in that directory.
 ";
 
@@ -54,10 +57,18 @@ pub fn check_file(path: &Path, options: &CheckOptions) -> Result<CheckResult, Ve
         .map_err(|message| vec![file_error(path, message)])?;
     let source = read_source(path)?;
     let program = pear_parser::parse(&source)?;
-    let entry = ModuleUnit { source, program };
+    check_entry(path, ModuleUnit { source, program }, options)
+}
+
+fn check_entry(
+    path: &Path,
+    mut entry: ModuleUnit,
+    options: &CheckOptions,
+) -> Result<CheckResult, Vec<Diagnostic>> {
     let mut search_paths = vec![path.parent().unwrap_or(Path::new(".")).to_path_buf()];
     search_paths.extend(options.search_paths.iter().cloned());
-    let modules = pear_checker::load_modules(&entry, &search_paths)?;
+    let mut modules = pear_checker::load_modules(&entry, &search_paths)?;
+    pear_checker::expand_macros(&mut entry, &mut modules)?;
     let mut cache = options
         .cache_dir
         .as_ref()
@@ -138,6 +149,10 @@ pub fn run_with_io(arguments: &[String], stdout: &mut dyn Write, stderr: &mut dy
         Err(message) => return output::usage_error(&message, options.json, stdout, stderr),
     };
     let mut report = Report::default();
+    if options.command == Command::Test {
+        testing::run(&paths, &options, &mut report);
+        return report.write(options.json, stdout, stderr);
+    }
     for path in paths {
         if options.command == Command::Format {
             format_file(&path, &options, &mut report);
@@ -195,6 +210,9 @@ fn check_and_execute(path: &Path, options: &Options, report: &mut Report) {
             .extend(pear_verifier::lint(&checked.program.entry.program));
     }
     report.add_check(&checked);
+    if options.command == Command::Expand {
+        report.add_expansions(&checked);
+    }
     if !checked.is_ok() {
         report.exit_code = report.exit_code.max(1);
         return;

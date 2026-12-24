@@ -1,5 +1,5 @@
 module std.concurrency
-import pear.runtime.concurrency as runtime
+#runtime.bindings.concurrency
 
 export class ConcurrencyError {
   construct(message: String) {}

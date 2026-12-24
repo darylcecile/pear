@@ -44,6 +44,42 @@ fn round_trip(text: &str) -> String {
 }
 
 #[test]
+fn annotations_and_directives_have_explicit_targets_and_stable_formatting() {
+    round_trip(
+        "export macro get(path:String) on function {fn get_$target()->String{$path + \"$target\"} }",
+    );
+    round_trip(
+        "macro routes on class { fn dispatch(path:String) { $each(get) { if path==$value(path) { self.$member() } } } }",
+    );
+    let source = "#runtime.bindings.net as sockets\n@note(\"water\") class Fruit { @key var id:Nat=0; @get(\"/\") fn home() -> Nat { id } }";
+    let formatted = round_trip(source);
+    assert!(formatted.contains("#runtime.bindings.net as sockets\n@note(\"water\")\nclass Fruit"));
+    assert!(formatted.contains("  @get(\"/\")\n  fn home()"));
+    for invalid in [
+        "#other.bindings.net",
+        "#runtime.bindings",
+        "fn f() { #runtime.bindings.net }",
+        "@tag let n = 1",
+        "class C { @note construct() {} }",
+        "fn f(){ @note fn g() {} }",
+        "macro tag on method {}",
+        "annotation note on anything",
+        "log($target)",
+        "macro x on function { fn empty() }",
+        "macro x on function { log(1) }",
+        "macro x on class { #runtime.bindings.net }",
+        "macro x on class { @x fn f() {} }",
+        "macro x on class { fn f() { $each(a) { $each(b) { log(1) } } } }",
+        "fn local() { class Hidden { @tag fn f() {} } }",
+    ] {
+        assert!(
+            parse(&SourceFile::new("invalid.pr", invalid)).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn declarations_preserve_the_shared_contract() {
     let ast = program(
         r#"module orchard.fruit

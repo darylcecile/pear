@@ -6,6 +6,7 @@ use pear_verifier::lint;
 fn import(alias: Option<&str>, names: &[&str]) -> Stmt {
     stmt(StmtKind::Import(Import {
         module: "library".into(),
+        runtime_binding: false,
         alias: alias.map(str::to_owned),
         names: names.iter().map(|name| (*name).into()).collect(),
     }))

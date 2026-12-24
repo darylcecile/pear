@@ -101,7 +101,7 @@ fn imports(unit: &ModuleUnit) -> Vec<(String, Span, bool)> {
             StmtKind::Import(import) => Some((
                 import.module.clone(),
                 statement.span.clone(),
-                trusted_standard(unit),
+                import.runtime_binding && trusted_standard(unit),
             )),
             _ => None,
         })

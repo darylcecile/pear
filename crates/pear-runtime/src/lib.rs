@@ -20,10 +20,20 @@ pub enum BuiltinBound {
 pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
     &[
         ("std.prelude", include_str!("../../../stdlib/prelude.pr")),
+        ("std.cli", include_str!("../../../stdlib/std/cli.pr")),
+        (
+            "std.process",
+            include_str!("../../../stdlib/std/process.pr"),
+        ),
         ("std.files", include_str!("../../../stdlib/std/files.pr")),
+        (
+            "std.testing",
+            include_str!("../../../stdlib/std/testing.pr"),
+        ),
         ("std.maths", include_str!("../../../stdlib/std/maths.pr")),
         ("std.net", include_str!("../../../stdlib/std/net.pr")),
         ("std.data", include_str!("../../../stdlib/std/data.pr")),
+        ("std.regex", include_str!("../../../stdlib/std/regex.pr")),
         (
             "std.temporal",
             include_str!("../../../stdlib/std/temporal.pr"),
@@ -43,6 +53,7 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         ($($target:literal),* $(,)?) => {
             match name {
                 $($target => Some(concat!("std.", $target)),)*
+                "cli.args" => Some("pear.runtime.cli.args"),
                 "string.replace_first" => Some("string_replace_first"),
                 "string.bytes" => Some("String.bytes"),
                 "string.starts_with" => Some("pear.runtime.string.starts_with"),
@@ -63,6 +74,7 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         };
     }
     targets!(
+        "process.run",
         "maths.abs",
         "maths.min",
         "maths.max",
@@ -76,6 +88,9 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "net.get",
         "net.request",
         "net.tcp_connect",
+        "net.tcp_listen",
+        "net.tcp_accept",
+        "net.tcp_local_port",
         "net.tcp_send",
         "net.tcp_receive",
         "net.close",
@@ -92,6 +107,9 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "data.iterator",
         "data.next",
         "data.text",
+        "regex.compile",
+        "regex.is_match",
+        "regex.captures",
         "temporal.now",
         "temporal.monotonic",
         "temporal.sleep",
@@ -124,6 +142,7 @@ fn primitive_name(target: &str) -> String {
 pub fn primitive_type(name: &str) -> Option<(usize, Type)> {
     Some(match name {
         "pear.runtime.net.Socket" => (0, Type::named("std.net.Socket")),
+        "pear.runtime.regex.Regex" => (0, Type::named("std.regex.Regex")),
         "pear.runtime.concurrency.Lock" => (0, Type::named("std.concurrency.Lock")),
         "pear.runtime.data.Iterator" => (
             1,
@@ -241,6 +260,17 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         add(name, vec![("value", t.clone(), Ref)], Unit, None);
     }
     add("len", vec![("value", t.clone(), Ref)], Nat, None);
+    add("pear.runtime.cli.args", vec![], list(String), None);
+    add(
+        "std.process.run",
+        vec![
+            ("program", String, Ref),
+            ("args", list(String), Ref),
+            ("timeout_ms", Nat, Ref),
+        ],
+        Type::named("std.process.Output"),
+        Some("std.process.ProcessError"),
+    );
     add(
         "Ok",
         vec![("value", t.clone(), Ref)],
@@ -340,6 +370,25 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         Float,
         Some("std.maths.MathError"),
     );
+    let regex = Type::named("std.regex.Regex");
+    add(
+        "std.regex.compile",
+        vec![("pattern", String, Ref)],
+        regex.clone(),
+        Some("std.regex.RegexError"),
+    );
+    add(
+        "std.regex.is_match",
+        vec![("regex", regex.clone(), Ref), ("text", String, Ref)],
+        Bool,
+        None,
+    );
+    add(
+        "std.regex.captures",
+        vec![("regex", regex, Ref), ("text", String, Ref)],
+        list(Type::named("std.regex.Capture")),
+        Some("std.regex.RegexError"),
+    );
     let socket = Named("std.net.Socket".into(), vec![]);
     for (name, args, ret) in [
         ("get", vec![("url", String, Ref)], String),
@@ -357,6 +406,17 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
             vec![("host", String, Ref), ("port", Nat, Ref)],
             socket.clone(),
         ),
+        (
+            "tcp_listen",
+            vec![("host", String, Ref), ("port", Nat, Ref)],
+            socket.clone(),
+        ),
+        (
+            "tcp_accept",
+            vec![("listener", socket.clone(), Mut)],
+            socket.clone(),
+        ),
+        ("tcp_local_port", vec![("socket", socket.clone(), Ref)], Nat),
         (
             "tcp_send",
             vec![("socket", socket.clone(), Mut), ("data", Bytes, Ref)],

@@ -1,5 +1,5 @@
 module std.net
-import pear.runtime.net as runtime
+#runtime.bindings.net
 
 export class NetError {
   construct(message: String) {}
@@ -18,6 +18,18 @@ export fn request(method: String, url: String, body: String) -> String fails Net
 
 export fn tcp_connect(host: String, port: Nat) -> Socket fails NetError {
   try runtime.tcp_connect(host, port)
+}
+
+export fn tcp_listen(host: String, port: Nat) -> Socket fails NetError {
+  try runtime.tcp_listen(host, port)
+}
+
+export fn tcp_accept(mut listener: Socket) -> Socket fails NetError {
+  try runtime.tcp_accept(mut listener)
+}
+
+export fn tcp_local_port(socket: Socket) -> Nat fails NetError {
+  try runtime.tcp_local_port(socket)
 }
 
 export fn tcp_send(mut socket: Socket, data: Bytes) -> Nat fails NetError {

@@ -12,6 +12,14 @@ struct Linter {
 pub fn lint(program: &Program) -> Vec<Diagnostic> {
     let mut linter = Linter::default();
     linter.statements(&program.statements);
+    for site in &program.annotations {
+        let head = site.name.split('.').next().unwrap();
+        for (name, _, used) in &mut linter.imports {
+            if name == head {
+                *used = true;
+            }
+        }
+    }
     linter
         .imports
         .into_iter()

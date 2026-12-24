@@ -10,6 +10,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "support/cli.rs"]
+mod cli;
+
 struct Directory(PathBuf);
 
 impl Directory {
@@ -475,9 +478,9 @@ fn invalid_options_and_output_paths_are_reported() {
     assert!(pear_backend::run(&result, &[], &options).is_err());
     options.optimize = 0;
     assert!(
-        pear_backend::run(&result, &["arg".into()], &options).unwrap_err()[0]
+        pear_backend::run(&result, &["before\0after".into()], &options).unwrap_err()[0]
             .message
-            .contains("arguments")
+            .contains("NUL")
     );
     options.target = Target::Jit;
     assert!(

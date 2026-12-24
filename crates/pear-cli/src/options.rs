@@ -4,6 +4,8 @@ use std::{collections::BTreeSet, fs, path::PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Check,
+    Expand,
+    Test,
     Run,
     Compile,
     Lint,
@@ -29,6 +31,8 @@ impl Options {
             None | Some("--help" | "-h" | "help") => Command::Help,
             Some("--version" | "-V") => Command::Version,
             Some("check") => Command::Check,
+            Some("expand") => Command::Expand,
+            Some("test") => Command::Test,
             Some("run") => Command::Run,
             Some("compile") => Command::Compile,
             Some("lint") => Command::Lint,
@@ -171,7 +175,7 @@ impl Options {
             "Source file paths must use UTF-8.",
         )?;
         require(
-            !paths.is_empty(),
+            self.command == Command::Test || !paths.is_empty(),
             "No .pr source file found. Supply a file path.",
         )?;
         require(

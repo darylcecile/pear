@@ -1,0 +1,15 @@
+import std.testing.{ assert, test }
+
+fn passed(score: Nat) -> Bool {
+  score >= 80
+}
+
+@test("A score of 80 passes")
+fn threshold() {
+  try assert(passed(80))
+}
+
+@test
+fn below_threshold() {
+  try assert(not passed(79))
+}

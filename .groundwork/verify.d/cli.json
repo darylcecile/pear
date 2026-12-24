@@ -10,11 +10,11 @@
     },
     "cli-benchmarks": {
       "command": "bash .groundwork/scripts/check-benchmarks.sh",
-      "expect": "Five samples retain separate startup, generated execution, clean check and one-line-edit measurements with output and real query-reuse assertions.",
+      "expect": "Five CLI samples check output and query reuse. The regex benchmark checks every search and reports seven-batch medians for scalar and available accelerated paths.",
       "kind": "performance",
       "paths": ["crates/**", "runtime/**", "benchmarks/**", ".groundwork/scripts/check-benchmarks.sh"],
       "covers": ["pear-benchmarks"],
-      "artifacts": ["build.log", "benchmark.log", "measurements.json", "workload.pr", "model-before.pr", "model-after.pr"],
+      "artifacts": ["build.log", "benchmark.log", "regex.log", "measurements.json", "workload.pr", "model-before.pr", "model-after.pr"],
       "result": "benchmark-result.json",
       "metrics": {
         "process-startup": {"unit": "ms"},
@@ -28,9 +28,9 @@
   },
   "behaviours": {
     "pear-cli": {
-      "description": "Use one checked pipeline for check, lint, run and compile, with text and JSON diagnostics and required-proof gates.",
-      "paths": ["crates/pear-cli/**"],
-      "entry": "pear check, run, compile, lint, fmt",
+      "description": "Inspect macro expansions, run imported Pear tests and pass program arguments through the checked CLI pipeline with proof gates.",
+      "paths": ["crates/pear-cli/**", "crates/pear-checker/src/macros.rs", "stdlib/std/testing.pr", "stdlib/std/cli.pr"],
+      "entry": "pear check, expand, test, run, compile, lint, fmt",
       "guide": ".groundwork/guides/cli.md#commands"
     },
     "proposal-conformance": {
@@ -40,7 +40,7 @@
       "guide": ".groundwork/guides/cli.md#acceptance"
     },
     "pear-benchmarks": {
-      "description": "Measure repeated startup, generated execution and incremental checks with correctness assertions.",
+      "description": "Measure repeated startup, generated execution, incremental checks and regex matching with correctness assertions.",
       "paths": ["benchmarks/**"],
       "entry": "bash .groundwork/scripts/check-benchmarks.sh",
       "guide": ".groundwork/guides/cli.md#benchmarks"

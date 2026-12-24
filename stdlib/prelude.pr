@@ -1,6 +1,6 @@
 module std.prelude
-import pear.runtime.string as runtime
-import pear.runtime.convert as conversion
+#runtime.bindings.string
+#runtime.bindings.convert as conversion
 import std.data.{DataError}
 import std.maths.{MathError}
 import std.temporal as temporal

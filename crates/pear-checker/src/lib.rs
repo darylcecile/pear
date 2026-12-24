@@ -4,11 +4,13 @@ mod call_contracts;
 mod declarations;
 mod expressions;
 mod flow;
+mod macros;
 mod ownership;
 mod refinement;
 mod resolver;
 mod statements;
 
+pub use macros::{expand_macros, is_test};
 pub use resolver::load_modules;
 
 use pear_core::{
@@ -149,7 +151,7 @@ impl Checker {
         let mut previous_functions = BTreeMap::new();
         let builtin_bounds = pear_runtime::builtin_bounds();
         let policy = BTreeSet::from([format!(
-            "source-stdlib-call-contracts-v2:{builtin_bounds:?}"
+            "source-stdlib-call-contracts-v4:{builtin_bounds:?}"
         )]);
         if let Some((previous, keys)) = reuse.filter(|(previous, _)| {
             previous.is_ok() && previous.dependencies.get("checker:contracts") == Some(&policy)
@@ -220,6 +222,10 @@ impl Checker {
     }
 
     fn run(mut self) -> CheckedProgram {
+        if let Err(diagnostics) = expand_macros(&mut self.result.entry, &mut self.result.modules) {
+            self.result.diagnostics = diagnostics;
+            return self.result;
+        }
         let mut units = self.result.modules.clone();
         let entry_name = module_name(&self.result.entry);
         if units.contains_key(&entry_name) {
@@ -314,6 +320,7 @@ impl Checker {
                 self.result.diagnostics.extend(errors);
             }
         }
+        macros::explain(&mut self.result);
         self.result
     }
 
@@ -330,6 +337,7 @@ impl Checker {
                     statements: unit.program.statements.clone(),
                     span: unit.program.span.clone(),
                 },
+                false,
                 false,
             );
             self.globals
@@ -611,12 +619,18 @@ fn error_union(types: &[Type]) -> Type {
     }
 }
 
-fn error_members(ty: &Type) -> Vec<Type> {
+fn error_members(ty: &Type) -> &[Type] {
     match ty {
-        Type::Named(name, values) if name == ERROR_UNION_NAME => values.clone(),
-        Type::Never => vec![],
-        ty => vec![ty.clone()],
+        Type::Named(name, values) if name == ERROR_UNION_NAME => values,
+        Type::Never => &[],
+        ty => std::slice::from_ref(ty),
     }
+}
+
+fn assertion_result(ty: &Type) -> bool {
+    matches!(ty, Type::Result(_, errors) if error_members(errors).iter().any(
+        |error| matches!(error, Type::Named(name, _) if name == "std.testing.AssertionError")
+    ))
 }
 
 fn expression_path(expression: &Expr) -> Option<String> {

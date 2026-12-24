@@ -12,6 +12,14 @@ target/debug/pear run examples/fibonacci.pr
 ```
 
 - [Language reference](docs/language.md)
+- [Values, operators, and control flow](docs/expressions.md)
+- [Annotations and macros](docs/macros.md)
+- [Write a command-line tool](docs/cli-programs.md)
+- [Match text with regular expressions](docs/regex.md)
+- [Build a service and an HTTP router](docs/services.md)
+- [Write tests in Pear](docs/testing.md)
+- [Write and check Pear with an agent](docs/agents.md)
+- [Measure and improve performance](docs/performance.md)
 - [Install a main snapshot](docs/releases.md)
 - [Command-line tools](docs/tools.md)
 - [LLVM backends](docs/backends.md)

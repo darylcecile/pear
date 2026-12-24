@@ -1,0 +1,6 @@
+module std.cli
+#runtime.bindings.cli as runtime
+
+export fn args() -> List[String] {
+  runtime.args()
+}

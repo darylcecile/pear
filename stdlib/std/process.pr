@@ -1,0 +1,20 @@
+module std.process
+#runtime.bindings.process
+
+export class ProcessError {
+  construct(message: String) {
+  }
+}
+
+export class Output {
+  construct(exit_code: Int, stdout: String, stderr: String) {
+  }
+}
+
+export fn run(program: String, args: List[String] = [], timeout_ms: Nat = 30000) -> Output fails ProcessError {
+  try runtime.run(program, args, timeout_ms)
+}
+
+export fn shell(command: String, timeout_ms: Nat = 30000) -> Output fails ProcessError {
+  try run("/bin/sh", ["-c", "--", command], timeout_ms)
+}

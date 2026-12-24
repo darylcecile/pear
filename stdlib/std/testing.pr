@@ -1,0 +1,14 @@
+module std.testing
+
+export annotation test(description: String = "") on function
+
+export class AssertionError {
+  construct(message: String) {
+  }
+}
+
+export fn assert(condition: Bool, message: String = "assertion failed") fails AssertionError {
+  if not condition {
+    return Err(AssertionError(message))
+  }
+}

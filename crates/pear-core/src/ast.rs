@@ -257,6 +257,8 @@ pub struct Import {
     pub module: String,
     pub alias: Option<String>,
     pub names: Vec<String>,
+    #[serde(default)]
+    pub runtime_binding: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -352,9 +354,68 @@ pub struct ModelDecl {
     pub required: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnnotationTarget {
+    Function,
+    Class,
+    Method,
+    Field,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub name: String,
+    pub arguments: Vec<Argument>,
+    pub kind: AnnotationTarget,
+    pub owner: Option<String>,
+    pub target: String,
+    pub span: Span,
+    pub expansion: Option<Expansion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Expansion {
+    #[serde(default)]
+    pub qualified_name: String,
+    pub definition: Span,
+    pub source: String,
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MacroDecl {
+    pub name: String,
+    pub exported: bool,
+    pub parameters: Vec<Parameter>,
+    pub target: AnnotationTarget,
+    /// A metadata declaration has no template.
+    pub template: Vec<TemplatePart>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TemplatePart {
+    Text(String),
+    Slot(String),
+    Members {
+        annotation: String,
+        parameter: Option<String>,
+    },
+    Each {
+        annotation: String,
+        body: Vec<TemplatePart>,
+    },
+    MemberValue(String),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub module: Option<String>,
     pub statements: Vec<Stmt>,
+    #[serde(default)]
+    pub macros: Vec<MacroDecl>,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
     pub span: Span,
 }

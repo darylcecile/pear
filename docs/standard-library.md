@@ -1,17 +1,18 @@
 # Standard library
 
-The public standard library is written in Pear.
-The compiler parses, checks, and compiles these modules like application modules.
-Their bodies call typed internal operations.
-Rust metadata describes those internal operations, not the public module APIs.
-The internal operations call `runtime/pear_runtime.c`.
-The runtime does not evaluate source code or an AST.
+Use a `std` module for a specific task. Import the module to qualify calls.
+Import a name when the module name adds no useful information.
+You can use the methods in the prelude without an import.
 
 ## Read the source
 
 | Area | Pear source |
 | --- | --- |
 | Int, Nat, Bool, String, and DateTime values | [prelude.pr](../stdlib/prelude.pr) |
+| Program arguments | [cli.pr](../stdlib/std/cli.pr) |
+| Child processes | [process.pr](../stdlib/std/process.pr) |
+| Test assertions | [testing.pr](../stdlib/std/testing.pr) |
+| Regular expressions | [regex.pr](../stdlib/std/regex.pr) |
 | Filesystem and the Files effect | [files.pr](../stdlib/std/files.pr) |
 | Maths and generic functions | [maths.pr](../stdlib/std/maths.pr) |
 | Network resources | [net.pr](../stdlib/std/net.pr) |
@@ -24,7 +25,7 @@ Start with `module`, `import`, and `export fn` in `maths.pr`.
 Read `files.pr` for an effect declaration and a function that uses it.
 Read `prelude.pr` for primitive type prototypes and their `self` receiver.
 String storage remains native. Its public methods are Pear functions.
-The `pear.runtime.*` imports are private to the bundled library.
+Only bundled sources can use [runtime bindings](macros.md#runtime-bindings).
 Applications use the public `std.*` modules and String methods.
 
 The compiler embeds these source files when it is built.
@@ -46,6 +47,58 @@ An omitted parameter mode means `ref`.
 `take` transfers its owner.
 `T fails E` returns `Ok(T)` or `Err(E)`.
 The tables below show the success type and the error type separately.
+
+## Program arguments and tests
+
+`std.cli.args() -> List[String]` returns the program arguments in order.
+It omits the program name. See [Write a command-line tool](cli-programs.md).
+
+Use `import std.testing.{assert, test}`. Put `@test` before a test function.
+`std.testing.assert(condition: Bool, message: String = "assertion failed")`
+returns `Unit` or fails with `std.testing.AssertionError`.
+Use `try assert(condition)` to report failure to the [test runner](testing.md).
+
+## Child processes
+
+| Call | Action |
+| --- | --- |
+| `process.run(program: String, args: List[String] = [], timeout_ms: Nat = 30000)` | Start the executable directly. Use a path or a name on `PATH`. |
+| `process.shell(command: String, timeout_ms: Nat = 30000)` | Run trusted shell code with `/bin/sh`. |
+
+Both calls return `process.Output` or fail with `process.ProcessError`.
+`exit_code: Int` is the exit status or the negative signal number.
+`stdout: String` and `stderr: String` keep the original line endings.
+
+The child inherits the working directory and environment. Its standard input
+is empty. Pear captures up to 8 MiB of UTF-8 output across both streams.
+A missing program, an empty program name, a NUL in an argument, invalid
+UTF-8, excess output or a timeout gives `ProcessError`. Use a positive
+timeout in milliseconds. On timeout or task cancellation, Pear stops the
+child's process group and waits for the child.
+
+Use Linux with glibc 2.34 or later. Other targets, including WASI, return a
+capability error. These commands run on the host. Replay does not replace
+them. See [examples](cli-programs.md#run-a-child-process).
+
+## Regular expressions
+
+Use `String.contains` to find fixed text. Use `std.regex` to match a pattern.
+For example, accept a product code with two letters and one or more digits:
+
+```pear
+import std.regex as regex
+
+let code = try regex.compile("^[A-Z]{2}([0-9]+)$")
+log(regex.is_match(code, "AB42"))   // true
+log(regex.is_match(code, "AB42x"))  // false
+```
+
+`compile(pattern: String)` returns a `Regex` or fails with `RegexError`.
+`is_match(regex: Regex, text: String)` returns a `Bool`.
+By default, it searches the text. Use `^` and `$` to check the complete string.
+Use `try regex.captures(code, "AB42")` to get a `List[Capture]`.
+Entry `0` contains `AB42`. Entry `1` contains `42`. No match gives an empty list.
+See [regular expressions](regex.md) for the supported syntax and limits.
 
 ## Value methods
 
@@ -226,6 +279,9 @@ Each operation can fail with `std.net.NetError`.
 | --- | --- |
 | `std.net.get` | `(url: String) -> String` |
 | `std.net.request` | `(method: String, url: String, body: String) -> String` |
+| `std.net.tcp_listen` | `(host: String, port: Nat) -> std.net.Socket` |
+| `std.net.tcp_local_port` | `(socket: std.net.Socket) -> Nat` |
+| `std.net.tcp_accept` | `(mut listener: std.net.Socket) -> std.net.Socket` |
 | `std.net.tcp_connect` | `(host: String, port: Nat) -> std.net.Socket` |
 | `std.net.tcp_send` | `(mut socket: std.net.Socket, data: Bytes) -> Nat` |
 | `std.net.tcp_receive` | `(mut socket: std.net.Socket, limit: Nat) -> Bytes` |
@@ -239,13 +295,15 @@ HTTP status 400 or greater returns an error.
 The connection timeout is 5 seconds. The HTTP timeout is 30 seconds.
 Redirects are not followed automatically.
 
-TCP uses host sockets and DNS.
-Ports must be from 1 to 65535.
+Use `tcp_connect` with a host name or address and a port from 1 to 65535.
+Use `tcp_listen` with a numeric IP address. Port `0` selects a free port.
+Read the port with `tcp_local_port`. Use `tcp_accept` to get a new connection.
+See [Build a TCP service](services.md) for an HTTP example.
 `tcp_send` sends the complete input or returns an error.
 `tcp_receive` returns at most `limit` bytes.
-An empty result indicates the end of the input.
+With a positive limit, an empty result indicates the end of the input.
 The receive limit must not exceed `INT_MAX`.
-Socket send and receive operations use a 5-second host timeout.
+Each blocking accept, send or receive has a 5-second host timeout.
 Dropping the last socket owner closes the socket.
 An explicit second close returns an error.
 
@@ -459,7 +517,7 @@ WebAssembly builds use Clang, wasm-ld, a WASI sysroot, and a real WASI host.
 Pure values, arithmetic, strings, and collections work in that target.
 Console and clock operations require host support.
 The current wasm runtime returns explicit capability errors for live filesystem,
-network, thread, lock, recording capture, and cryptographic operations.
+network, process, thread, lock, recording capture, and cryptographic operations.
 Replay can load a saved recording from a directory preopened by the WASI host.
 That access does not enable live `Files` operations or recording capture.
 It does not substitute fake success or sequential tasks.

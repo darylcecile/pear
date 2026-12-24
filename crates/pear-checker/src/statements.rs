@@ -75,7 +75,7 @@ impl Checker {
                 self.expect(&expected, &actual, default);
             }
         }
-        let outcome = self.check_block(body, false);
+        let outcome = self.check_block(body, false, true);
         if outcome.falls_through {
             if let Some(Stmt {
                 kind: StmtKind::Expression(expression),
@@ -140,7 +140,12 @@ impl Checker {
         self.environment = Environment::default();
     }
 
-    pub(crate) fn check_block(&mut self, block: &Block, scoped: bool) -> BlockResult {
+    pub(crate) fn check_block(
+        &mut self,
+        block: &Block,
+        scoped: bool,
+        use_tail: bool,
+    ) -> BlockResult {
         if scoped {
             self.environment.scopes.push(BTreeMap::new());
         }
@@ -157,10 +162,23 @@ impl Checker {
                 future.extend(inherited.iter().cloned());
             }
             self.future_names.push(future.clone());
-            outcome = self.statement(statement);
+            outcome = self.statement(statement, use_tail && index + 1 == block.statements.len());
             self.future_names.pop();
             self.release_last_uses(&future);
             self.result.types.insert(statement.id, outcome.ty.clone());
+        }
+        if outcome.falls_through && !self.environment.pending_assertions.is_empty() {
+            for binding in self.environment.scopes.last().unwrap().values() {
+                if let Some(span) = self
+                    .environment
+                    .pending_assertions
+                    .remove(&binding.identity)
+                {
+                    self.result
+                        .diagnostics
+                        .push(Self::assertion_diagnostic(&span));
+                }
+            }
         }
         if scoped {
             self.end_scope(&block.span);
@@ -190,7 +208,23 @@ impl Checker {
         self.environment.pop();
     }
 
-    fn statement(&mut self, statement: &Stmt) -> BlockResult {
+    fn assertion_diagnostic(span: &Span) -> Diagnostic {
+        Diagnostic::error(
+            "P302",
+            "Do not discard an assertion result. Use `try`, return it, or handle it with `match`.",
+            span.clone(),
+        )
+    }
+
+    pub(crate) fn discarded_assertion(&mut self, span: &Span) {
+        if self.emit {
+            self.result
+                .diagnostics
+                .push(Self::assertion_diagnostic(span));
+        }
+    }
+
+    fn statement(&mut self, statement: &Stmt, use_value: bool) -> BlockResult {
         let mut result = BlockResult {
             ty: Type::Unit,
             falls_through: true,
@@ -217,7 +251,11 @@ impl Checker {
         }
         match &statement.kind {
             StmtKind::Expression(expression) => {
-                result.ty = self.expression(expression);
+                result.ty = if use_value {
+                    self.result_expression(expression)
+                } else {
+                    self.expression(expression)
+                };
             }
             StmtKind::Binding {
                 pattern,
@@ -225,25 +263,36 @@ impl Checker {
                 annotation,
                 mutable,
             } => {
-                let mut ty = self.expression(value);
+                let mut ty = self.result_expression(value);
+                let assertion = self.emit && assertion_result(&ty);
                 if let Some(annotation) = annotation {
                     let expected = self.resolve_type(annotation);
                     self.expect(&expected, &ty, value);
                     ty = expected;
                 }
                 self.bind_pattern(pattern, &ty, *mutable, Some(value));
+                if assertion {
+                    if let PatternKind::Name(name) = &pattern.kind {
+                        let id = self.environment.get(name).unwrap().identity;
+                        self.environment
+                            .pending_assertions
+                            .insert(id, value.span.clone());
+                    } else {
+                        self.discarded_assertion(&value.span);
+                    }
+                }
             }
             StmtKind::Assignment {
                 target,
                 value,
                 operator,
             } => {
-                let actual = self.expression(value);
+                let actual = self.result_expression(value);
                 self.assign(target, value, &actual, operator);
             }
             StmtKind::Return(expression) => {
                 if let Some(expression) = expression {
-                    let ty = self.expression(expression);
+                    let ty = self.result_expression(expression);
                     self.check_return(expression, &ty);
                 } else if self
                     .context
@@ -251,6 +300,9 @@ impl Checker {
                     .is_some_and(|context| context.signature.returns != Type::Unit)
                 {
                     self.error("P101", "Return needs a value.", &statement.span);
+                }
+                for span in std::mem::take(&mut self.environment.pending_assertions).values() {
+                    self.discarded_assertion(span);
                 }
                 result.ty = Type::Never;
                 result.falls_through = false;
@@ -260,7 +312,7 @@ impl Checker {
                 then_block,
                 else_block,
             } => {
-                result = self.branch(condition, then_block, else_block.as_ref());
+                result = self.branch(condition, then_block, else_block.as_ref(), false);
                 if result.falls_through {
                     result.ty = Type::Unit;
                 }
@@ -269,22 +321,19 @@ impl Checker {
                 let ty = self.expression(count);
                 self.expect(&Type::Nat, &ty, count);
                 let before = self.environment.clone();
-                let at_most_once = matches!(
-                    refinement::evaluate(count, None),
-                    Some(refinement::Constant::Integer(0 | 1))
-                );
-                self.check_loop(body, None, !at_most_once);
-                if matches!(
-                    refinement::evaluate(count, None),
-                    Some(refinement::Constant::Integer(0))
-                ) {
+                let count = match refinement::evaluate(count, None) {
+                    Some(refinement::Constant::Integer(n)) => Some(n),
+                    _ => None,
+                };
+                self.check_loop(body, None, count);
+                if count == Some(0) {
                     self.environment = before;
                 }
             }
             StmtKind::While { condition, body } => {
                 let ty = self.expression(condition);
                 self.expect(&Type::Bool, &ty, condition);
-                self.check_loop(body, None, true);
+                self.check_loop(body, None, None);
             }
             StmtKind::For {
                 pattern,
@@ -313,7 +362,7 @@ impl Checker {
                         Type::Unknown
                     }
                 };
-                self.check_loop(body, Some((pattern, &element)), true);
+                self.check_loop(body, Some((pattern, &element)), None);
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_depth == 0 {
@@ -346,14 +395,14 @@ impl Checker {
                     self.provided_effects.insert(effect.clone());
                     self.check_provider(&effect, &ty, provider);
                 }
-                result = self.check_block(body, true);
+                result = self.check_block(body, true, false);
                 self.provided_effects = previous;
             }
             StmtKind::Scope(body) => {
                 let group = self.identity();
                 self.task_scopes.push(group);
                 self.environment.scopes.push(BTreeMap::new());
-                result = self.check_block(body, false);
+                result = self.check_block(body, false, false);
                 self.task_scopes.pop();
                 self.environment.loans.retain(|loan| {
                     loan.task
@@ -509,15 +558,16 @@ impl Checker {
         condition: &Expr,
         then_block: &Block,
         else_block: Option<&Block>,
+        use_tail: bool,
     ) -> BlockResult {
         let ty = self.expression(condition);
         self.expect(&Type::Bool, &ty, condition);
         let before = self.environment.clone();
-        let a = self.check_block(then_block, true);
+        let a = self.check_block(then_block, true, use_tail);
         let after_a = self.environment.clone();
         self.environment = before.clone();
         let b = else_block
-            .map(|block| self.check_block(block, true))
+            .map(|block| self.check_block(block, true, use_tail))
             .unwrap_or(BlockResult {
                 ty: Type::Unit,
                 falls_through: true,
@@ -539,7 +589,12 @@ impl Checker {
         }
     }
 
-    fn check_loop(&mut self, body: &Block, binding: Option<(&Pattern, &Type)>, repeats: bool) {
+    fn check_loop(
+        &mut self,
+        body: &Block,
+        binding: Option<(&Pattern, &Type)>,
+        count: Option<i128>,
+    ) {
         let before = self.environment.clone();
         self.loop_depth += 1;
         self.loop_frames.push(LoopFrame::default());
@@ -548,7 +603,7 @@ impl Checker {
             self.bind_pattern(pattern, ty, false, None);
         }
         self.future_names.push(flow::names(&body.statements));
-        let outcome = self.check_block(body, true);
+        let outcome = self.check_block(body, true, false);
         self.future_names.pop();
         self.end_scope(&body.span);
         let after = self.environment.clone();
@@ -557,7 +612,20 @@ impl Checker {
         if outcome.falls_through {
             continuing.push(after);
         }
-        if repeats {
+        if !matches!(count, Some(0 | 1)) {
+            for edge in &continuing {
+                for (id, span) in &edge.pending_assertions {
+                    if !before.pending_assertions.contains_key(id)
+                        && before
+                            .scopes
+                            .iter()
+                            .flat_map(|s| s.values())
+                            .any(|b| b.identity == *id)
+                    {
+                        self.discarded_assertion(span);
+                    }
+                }
+            }
             let carried = continuing.iter().any(|edge| {
                 edge.moved.difference(&before.moved).any(|place| {
                     before
@@ -589,6 +657,10 @@ impl Checker {
             }
         }
         let mut exits = vec![before.clone()];
+        if count.is_some_and(|n| n > 0) {
+            // Keep the existing conservative ownership edge, but the body runs at least once.
+            exits[0].pending_assertions.clear();
+        }
         exits.extend(frame.breaks);
         exits.extend(continuing);
         let visible = before
@@ -598,6 +670,13 @@ impl Checker {
             .map(|binding| binding.identity)
             .collect::<BTreeSet<_>>();
         for edge in &mut exits {
+            edge.pending_assertions.retain(|id, span| {
+                if visible.contains(id) {
+                    return true;
+                }
+                self.discarded_assertion(span);
+                false
+            });
             edge.scopes.truncate(before.scopes.len());
             edge.loans
                 .retain(|loan| loan.task.is_some() || visible.contains(&loan.borrower));
@@ -638,6 +717,26 @@ impl Checker {
             );
             return;
         };
+        if self.emit
+            && let Some(previous) = self
+                .environment
+                .pending_assertions
+                .remove(&binding.identity)
+        {
+            self.discarded_assertion(&previous);
+        }
+        if self.emit && assertion_result(actual) {
+            if matches!(target.kind, ExprKind::Name(_))
+                && place.projections.is_empty()
+                && (binding.global.is_none() || self.context.is_none())
+            {
+                self.environment
+                    .pending_assertions
+                    .insert(binding.identity, value.span.clone());
+            } else {
+                self.discarded_assertion(&value.span);
+            }
+        }
         if let ExprKind::Name(_) = target.kind
             && !binding.mutable
         {
@@ -815,6 +914,7 @@ impl Checker {
     fn check_class(&mut self, class: &ClassDecl, span: &Span) {
         let canonical = format!("{}.{}", self.module, class.name);
         let before = self.environment.clone();
+        self.environment.pending_assertions.clear();
         let before_context = self.context.take();
         let mut body_signature = self.result.functions[&canonical].clone();
         body_signature.returns = Type::Unit;
@@ -872,7 +972,7 @@ impl Checker {
             receiver.permission = Ownership::Mut;
             self.environment.insert("self".into(), receiver);
             if let Some(body) = &constructor.body {
-                self.check_block(body, true);
+                self.check_block(body, true, false);
             }
         }
         if let Some(destructor) = &class.destructor

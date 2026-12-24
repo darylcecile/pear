@@ -107,7 +107,12 @@ impl Lowered {
             ));
         }
         source.push_str(finish_source());
-        source.push_str("int main(void) {\nPearContext *ctx=pear_context_new();\n");
+        source.push_str(
+            "int main(int argc,char **argv) {\n\
+             PearContext *ctx=pear_context_new_with_args(argc>1?argc-1:0,argc>1?(const char *const *)(argv+1):NULL);\n\
+             if(!ctx){fputs(\"cannot allocate runtime context\\n\",stderr);return 1;}\n\
+             if(pear_context_failed(ctx))return pear_finish(ctx,NULL);\n",
+        );
         source.push_str(&self.registrations(false));
         source.push_str(
             "PearValue *out=pear_call(ctx,\"__pear_entry\",0,NULL);\nreturn pear_finish(ctx,out);\n}\n",

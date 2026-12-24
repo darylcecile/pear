@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
@@ -86,6 +89,8 @@ struct Shared {
     Cond resolved;
     Entry *entries;
     Global *globals;
+    PearValue **arguments;
+    size_t argument_count;
     PearResolver resolver;
     void *resolver_data;
     FILE *output, *errors;
@@ -114,7 +119,7 @@ struct PearFrame {
     PearValue **values;
     size_t count, capacity;
 };
-enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET };
+enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX };
 struct Resource {
     atomic_size_t references;
     enum ResourceKind kind;
@@ -122,7 +127,8 @@ struct Resource {
     PearValue *value;
     size_t position;
     unsigned char *used;
-    int descriptor;
+    struct Regex *regex;
+    int descriptor, listening;
 #if !defined(__wasm__)
     pthread_t lock_owner;
 #endif
@@ -288,6 +294,25 @@ PearContext *pear_context_new(void) {
 #endif
     return c;
 }
+PearContext *pear_context_new_with_args(size_t count, const char *const *args) {
+    PearContext *c = pear_context_new();
+    if (!c || !count) return c;
+    Shared *s = c->shared;
+    s->arguments = allocate(c, count, sizeof(PearValue *));
+    if (!s->arguments) return c;
+    for (size_t i = 0; i < count; ++i) {
+        if (!args || !args[i]) { pear_fail(c, "missing program argument"); break; }
+        size_t n = strlen(args[i]);
+        PearValue *arg = pear_string(args[i], n);
+        if (!arg) {
+            size_t scalars;
+            pear_fail(c, utf8_count(args[i], n, &scalars) ? "out of memory" : "program arguments must use UTF-8");
+            break;
+        }
+        s->arguments[s->argument_count++] = arg;
+    }
+    return c;
+}
 void pear_context_free(PearContext *c) {
     if (!c) return;
     while (c->groups) pear_drop(c, pear_scope_leave(c, c->groups));
@@ -297,6 +322,8 @@ void pear_context_free(PearContext *c) {
     if (atomic_fetch_sub(&s->references, 1) == 1) {
         globals_drop(c);
         record_close(c);
+        for (size_t i = 0; i < s->argument_count; ++i) pear_drop(c, s->arguments[i]);
+        free(s->arguments);
         while (s->entries) {
             Entry *e = s->entries; s->entries = e->next;
             free(e->name); free(e->modes); free(e);
@@ -1199,7 +1226,7 @@ static void resource_drop(PearContext *c, Resource *r) {
 #if !defined(__wasm__)
     if (r->kind == RESOURCE_SOCKET && r->descriptor >= 0) close(r->descriptor);
 #endif
-    pear_drop(c, r->value); free(r->used); mutex_free(&r->mutex); free(r);
+    pear_drop(c, r->value); free(r->used); free(r->regex); mutex_free(&r->mutex); free(r);
 }
 static Resource *get_resource(PearContext *c, const PearValue *v, enum ResourceKind kind) {
     if (!require(c, v, PEAR_RESOURCE)) return NULL;
@@ -1468,8 +1495,14 @@ static int typed_accepts(PearContext *c, const PearValue *v, const PearType *t, 
     }
     if (replay || v->tag != (PearTag)t->kind) return 0;
     if (t->kind == PEAR_TYPE_RESOURCE) {
-        const char *names[] = {"Replay", "std.data.Iterator", "std.concurrency.Lock", "std.net.Socket"};
-        return t->name && !strcmp(t->name, names[v->as.resource->kind]);
+        if (!t->name) return 0;
+        switch (v->as.resource->kind) {
+            case RESOURCE_REPLAY: return !strcmp(t->name, "Replay");
+            case RESOURCE_ITERATOR: return !strcmp(t->name, "std.data.Iterator");
+            case RESOURCE_LOCK: return !strcmp(t->name, "std.concurrency.Lock");
+            case RESOURCE_SOCKET: return !strcmp(t->name, "std.net.Socket");
+            case RESOURCE_REGEX: return !strcmp(t->name, "std.regex.Regex");
+        }
     }
     return t->kind == PEAR_TYPE_FUNCTION || t->kind == PEAR_TYPE_TASK;
 }
@@ -1964,6 +1997,8 @@ PearValue *pear_spawn(PearContext *c, PearTaskGroup *g, const char *name, size_t
     }
     task->count = argc;
     for (size_t i = 0; i < argc; ++i) {
+        /* Omitted arguments are evaluated by the callee, also in a task. */
+        if (!args[i]) continue;
         if (modes[i] == 'r' && noncopyable(args[i])) modes[i] = 'b';
         task->arguments[i] = modes[i] == 'r' ? pear_clone(c, args[i]) : args[i];
     }
@@ -2366,6 +2401,10 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
     pear_fail(c, "unknown Data operation"); return NULL;
 }
 
+#include "pear_regex.c"
+#include "pear_captures.c"
+#include "pear_process.c"
+
 static int temporal_leap(int64_t year) {
     return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
 }
@@ -2511,10 +2550,52 @@ static int http_progress(void *data, curl_off_t a, curl_off_t b, curl_off_t d, c
 }
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 static void initialize_curl(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+
+static int tcp_timeouts(int fd) {
+    struct timeval timeout = {5, 0};
+    return !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+           !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
+static PearValue *tcp_socket(PearContext *c, int fd, int listening) {
+    PearValue *value = resource_value(c, RESOURCE_SOCKET);
+    if (!value) { close(fd); return NULL; }
+    value->as.resource->descriptor = fd;
+    value->as.resource->listening = listening;
+    return primitive_result(c, 1, value);
+}
+typedef union TcpAddress {
+    struct sockaddr address;
+    struct sockaddr_in v4;
+    struct sockaddr_in6 v6;
+} TcpAddress;
+static PearValue *tcp_listen(PearContext *c, const PearValue *host, uint64_t port) {
+    const char *type = "std.net.NetError";
+    if (!require(c, host, PEAR_STRING) || pear_context_failed(c)) return NULL;
+    if (port > 65535) return error_result(c, type, "TCP port is out of range");
+    const char *ip = host->as.text.bytes;
+    if (memchr(ip, 0, host->as.text.size)) return error_result(c, type, "invalid TCP address");
+    TcpAddress addr = {0};
+    socklen_t length;
+    if (inet_pton(AF_INET, ip, &addr.v4.sin_addr) == 1) {
+        addr.v4.sin_family = AF_INET; addr.v4.sin_port = htons((uint16_t)port);
+        length = sizeof(addr.v4);
+    } else if (inet_pton(AF_INET6, ip, &addr.v6.sin6_addr) == 1) {
+        addr.v6.sin6_family = AF_INET6; addr.v6.sin6_port = htons((uint16_t)port);
+        length = sizeof(addr.v6);
+    } else return error_result(c, type, "expected an IPv4 or IPv6 address");
+    int fd = socket(addr.address.sa_family, SOCK_STREAM, 0);
+    if (fd < 0) return error_result(c, type, strerror(errno));
+    if (!tcp_timeouts(fd) || bind(fd, &addr.address, length) || listen(fd, SOMAXCONN)) {
+        int code = errno; close(fd); return error_result(c, type, strerror(code));
+    }
+    return tcp_socket(c, fd, 1);
+}
 #endif
 static PearValue *net_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     const char *type = "std.net.NetError";
-    size_t expected = !strcmp(op, "request") ? 3 : !strcmp(op, "get") || !strcmp(op, "close") ? 1 : 2;
+    int local_port = !strcmp(op, "tcp_local_port"), accepting = !strcmp(op, "tcp_accept");
+    size_t expected = !strcmp(op, "request") ? 3 :
+        !strcmp(op, "get") || !strcmp(op, "close") || local_port || accepting ? 1 : 2;
     if (!arity(c, count, expected)) return NULL;
 #if defined(__wasm__)
     (void)args;
@@ -2556,6 +2637,7 @@ static PearValue *net_call(PearContext *c, const char *op, size_t count, PearVal
         PearValue *text = pear_string(buffer.data, buffer.size); free(buffer.data);
         return text ? pear_result(1, text) : error_result(c, type, "HTTP body is not UTF-8");
     }
+    if (!strcmp(op, "tcp_listen")) return tcp_listen(c, args[0], pear_as_nat(c, args[1]));
     if (!strcmp(op, "tcp_connect")) {
         const char *host = c_string(c, args[0]);
         uint64_t port = pear_as_nat(c, args[1]);
@@ -2570,27 +2652,38 @@ static PearValue *net_call(PearContext *c, const char *op, size_t count, PearVal
         for (struct addrinfo *address = addresses; address; address = address->ai_next) {
             fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
             if (fd < 0) continue;
-            struct timeval timeout = {5, 0};
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-            if (!connect(fd, address->ai_addr, address->ai_addrlen)) break;
+            if (tcp_timeouts(fd) && !connect(fd, address->ai_addr, address->ai_addrlen)) break;
             close(fd); fd = -1;
         }
         freeaddrinfo(addresses);
         if (fd < 0) return error_result(c, type, "TCP connection failed");
-        PearValue *socket_value = resource_value(c, RESOURCE_SOCKET);
-        if (!socket_value) { close(fd); return NULL; }
-        socket_value->as.resource->descriptor = fd;
-        return pear_result(1, socket_value);
+        return tcp_socket(c, fd, 0);
     }
     Resource *r = get_resource(c, args[0], RESOURCE_SOCKET);
-    if (!r || !mutable(c, args[0])) return NULL;
+    if (!r || (!local_port && !mutable(c, args[0]))) return NULL;
     mutex_lock(&r->mutex);
     if (r->descriptor < 0) { mutex_unlock(&r->mutex); return error_result(c, type, "socket is closed"); }
     PearValue *result = NULL;
     if (!strcmp(op, "close")) {
         int code = close(r->descriptor); r->descriptor = -1;
         result = code ? error_result(c, type, strerror(errno)) : pear_result(1, pear_unit());
+    } else if (local_port) {
+        TcpAddress addr;
+        socklen_t length = sizeof(addr);
+        if (getsockname(r->descriptor, &addr.address, &length)) result = error_result(c, type, strerror(errno));
+        else {
+            uint16_t port = addr.address.sa_family == AF_INET ? addr.v4.sin_port : addr.v6.sin6_port;
+            result = primitive_result(c, 1, pear_nat(ntohs(port)));
+        }
+    } else if (accepting != r->listening) {
+        result = error_result(c, type, accepting ? "expected a TCP listener" : "expected a connected socket");
+    } else if (accepting) {
+        int fd;
+        do { fd = accept(r->descriptor, NULL, NULL); } while (fd < 0 && errno == EINTR && !pear_cancelled(c));
+        if (fd < 0) result = error_result(c, type, strerror(errno));
+        else if (!tcp_timeouts(fd)) {
+            int code = errno; close(fd); result = error_result(c, type, strerror(code));
+        } else result = tcp_socket(c, fd, 0);
     } else if (!strcmp(op, "tcp_send")) {
         if (require(c, args[1], PEAR_BYTES)) {
             size_t offset = 0, n = args[1]->as.text.size;
@@ -2708,6 +2801,9 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (!strcmp(name, "Ok") || !strcmp(name, "Err"))
         return arity(c, count, 1) ? pear_result(!strcmp(name, "Ok"), pear_clone(c, args[0])) : NULL;
     if (!strcmp(name, "Replay")) return arity(c, count, 1) ? replay_open(c, args[0]) : NULL;
+    if (!strcmp(name, "pear.runtime.cli.args"))
+        return arity(c, count, 0) ? pear_sequence(c, PEAR_LIST, c->shared->argument_count, c->shared->arguments) : NULL;
+    if (!strcmp(name, "std.process.run")) return process_run(c, count, args);
     if (!strcmp(name, "String.replace") || !strcmp(name, "string_replace_first")) return replace_first(c, count, args);
     if (!strcmp(name, "String.bytes")) return data_call(c, "bytes", count, args);
     if (!strncmp(name, "pear.runtime.string.", 20)) return primitive_string(c, name + 20, count, args);
@@ -2716,6 +2812,9 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (!strncmp(name, "std.files.", 10)) return pear_effect_call(c, "std.files.Files", name + 10, count, args);
     if (!strncmp(name, "std.maths.", 10)) return maths_call(c, name + 10, count, args);
     if (!strncmp(name, "std.data.", 9)) return data_call(c, name + 9, count, args);
+    if (!strcmp(name, "std.regex.compile")) return regex_compile(c, count, args);
+    if (!strcmp(name, "std.regex.is_match")) return regex_is_match(c, count, args);
+    if (!strcmp(name, "std.regex.captures")) return regex_captures(c, count, args);
     if (!strncmp(name, "std.temporal.", 13)) return temporal_call(c, name + 13, count, args);
     if (!strncmp(name, "std.net.", 8)) return net_call(c, name + 8, count, args);
     if (!strncmp(name, "std.crypto.", 11)) return crypto_call(c, name + 11, count, args);

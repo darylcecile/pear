@@ -1,0 +1,15 @@
+import std.cli as cli
+import std.data.{ DataError }
+
+fn sum(numbers: List[String]) -> Int fails DataError {
+  if len(numbers) == 0 {
+    return Err(DataError("usage: sum INTEGER ..."))
+  }
+  var total: Int = 0
+  for number in numbers {
+    total += try number.to_int()
+  }
+  total
+}
+
+print(try sum(cli.args()))

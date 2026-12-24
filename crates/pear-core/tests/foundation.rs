@@ -208,7 +208,7 @@ fn each_module_requires_its_own_canonically_named_proof() {
                 program: Program {
                     module: declared.map(str::to_owned),
                     statements: vec![model_statement(true)],
-                    span: Span::default(),
+                    ..Program::default()
                 },
             },
         );
@@ -549,7 +549,7 @@ fn syntax_roundtrip_preserves_owned_event_calls_and_model_guards() {
             state,
             Stmt::new(StmtKind::Expression(event), Span::default()),
         ],
-        span: Span::default(),
+        ..Program::default()
     };
     let restored: Program =
         serde_json::from_str(&serde_json::to_string(&program).unwrap()).unwrap();

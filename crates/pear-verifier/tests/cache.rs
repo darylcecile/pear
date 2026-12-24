@@ -154,6 +154,7 @@ fn fingerprints_ignore_ids_positions_and_include_refinement_and_import_dependenc
         0,
         stmt(StmtKind::Import(Import {
             module: "rules".into(),
+            runtime_binding: false,
             alias: Some("r".into()),
             names: vec![],
         })),
@@ -321,6 +322,7 @@ fn named_and_default_imports_resolve_actual_foreign_bodies() {
         stmt(StmtKind::Import(Import {
             module: "rules.nested".into(),
             alias: None,
+            runtime_binding: false,
             names: vec![],
         })),
     );
@@ -329,6 +331,7 @@ fn named_and_default_imports_resolve_actual_foreign_bodies() {
         stmt(StmtKind::Import(Import {
             module: "rules.nested".into(),
             alias: None,
+            runtime_binding: false,
             names: vec!["accept".into()],
         })),
     );

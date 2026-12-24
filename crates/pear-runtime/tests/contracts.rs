@@ -67,7 +67,11 @@ fn bundled_modules_and_opaque_types_have_stable_identities() {
         assert!(text.starts_with(&format!("module {name}\n")));
         assert!(text.contains("export "));
     }
-    assert_eq!(standard_sources().len(), 8);
+    assert_eq!(standard_sources().len(), 12);
+    assert_eq!(
+        primitive_type("pear.runtime.regex.Regex"),
+        Some((0, Type::named("std.regex.Regex")))
+    );
     assert_eq!(
         primitive_type("pear.runtime.net.Socket"),
         Some((0, Type::named("std.net.Socket")))

@@ -218,6 +218,152 @@ fn default_and_directory_source_selection_are_deterministic() {
 }
 
 #[test]
+fn pear_test_reports_each_case_and_keeps_an_earlier_failure() {
+    let pass = cli(&["test", "examples/testing", "--no-cache"]);
+    assert!(pass.status.success(), "{pass:?}");
+    let text = String::from_utf8(pass.stdout).unwrap();
+    assert!(text.contains("A score of 80 passes"), "{text}");
+    assert!(text.contains("below_threshold"), "{text}");
+    assert!(text.contains("2 passed; 0 failed"), "{text}");
+
+    let both = cli(&[
+        "test",
+        "examples/testing/pass.pr",
+        "examples/testing",
+        "examples/failing-tests/threshold.pr",
+        "--json",
+        "--no-cache",
+    ]);
+    let report = json(&both);
+    assert_eq!(both.status.code(), Some(4), "{report}");
+    assert_eq!(report["tests"]["passed"], 2);
+    assert_eq!(report["tests"]["failed"], 1);
+    let results = report["tests"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["name"], "wrong_threshold");
+    assert_eq!(results[0]["ok"], false);
+    let error = results[0]["stderr"].as_str().unwrap();
+    assert!(error.contains("AssertionError"), "{error}");
+    assert!(error.contains("The minimum score is 80"), "{error}");
+    assert_eq!(results[1]["description"], "A score of 80 passes");
+    assert_eq!(results[2]["name"], "below_threshold");
+    assert_eq!(results[2]["ok"], true);
+}
+
+#[test]
+fn pear_test_runs_only_annotated_functions_and_propagates_inferred_errors() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "other.pr",
+        "annotation test on function\n@test fn metadata() { log(\"local annotation\") }\n",
+    );
+    let path = fixture.write(
+        "suite.pr",
+        r#"
+module suite
+import std.testing.{assert, AssertionError, test}
+
+class Problem { construct(message: String) {} }
+fn reject() fails Problem { return Err(Problem("rejected")) }
+
+@test fn forwards() { try reject() }
+@test fn assertion() fails AssertionError { let result = assert(false); result }
+@test fn plain() { log("ran") }
+
+log("ordinary script")
+"#,
+    );
+    let script = cli(&["run", path.to_str().unwrap(), "--no-cache"]);
+    assert!(script.status.success(), "{script:?}");
+    assert_eq!(script.stdout, b"ordinary script\n");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .args(["test", "--json"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(4), "{report}");
+    assert_eq!(report["stdout"], "ran\n");
+    assert_eq!(report["tests"]["passed"], 1);
+    assert_eq!(report["tests"]["failed"], 2);
+    let results = &report["tests"]["results"];
+    assert!(results[0]["stderr"].as_str().unwrap().contains("rejected"));
+    assert!(
+        results[1]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("assertion failed")
+    );
+    assert_eq!(results[2]["stdout"], "ran\n");
+
+    fixture.write(
+        "suite.pr",
+        "import std.testing.{assert, test}\n@test fn ignored() { let r = assert(false); log(r) }\n",
+    );
+    let output = cli(&["test", path.to_str().unwrap(), "--json"]);
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(report["diagnostics"][0]["code"], "P302");
+    assert_eq!(report["tests"]["total"], 0);
+}
+
+#[test]
+fn pear_test_requires_real_tests_and_proved_models() {
+    let fixture = Fixture::new();
+    let directory = fixture.0.to_str().unwrap();
+    let empty = cli(&["test", directory]);
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("No tests found"));
+
+    fixture.write("none.pr", "log(\"@test\")\n// @test fn fake() {}\n");
+    let none = cli(&["test", directory, "--json"]);
+    assert_eq!(none.status.code(), Some(1));
+    assert_eq!(json(&none)["tests"]["total"], 0);
+
+    for source in [
+        "@test fn missing_import() {}\n",
+        "import std.testing.{test}\n@test(\"\") fn empty_description() {}\n",
+        "import std.testing.{test}\n@test fn invalid(n: Nat) { log(n) }\n",
+    ] {
+        let invalid = fixture.write("suite.pr", source);
+        let output = cli(&["test", invalid.to_str().unwrap(), "--json"]);
+        let report = json(&output);
+        assert_eq!(output.status.code(), Some(1), "{source}: {report}");
+        assert_eq!(
+            report["diagnostics"][0]["code"], "P070",
+            "{source}: {report}"
+        );
+    }
+
+    let model = fs::read_to_string(root().join("examples/error_model_threshold.pr")).unwrap();
+    fixture.write(
+        "suite.pr",
+        &format!("import std.testing.{{test}}\n{model}\n@test fn blocked() {{ log(1) }}\n"),
+    );
+    let blocked = cli(&["test", directory, "--json", "--no-cache"]);
+    let report = json(&blocked);
+    assert_eq!(blocked.status.code(), Some(1), "{report}");
+    assert_eq!(report["proofs"][0]["status"], "violation");
+    assert_eq!(report["tests"]["total"], 0);
+    assert_eq!(report["stdout"], "");
+}
+
+#[test]
+fn pear_test_checks_the_test_call_for_required_providers() {
+    let fixture = Fixture::new();
+    let suite = fixture.write(
+        "effect.pr",
+        "import std.testing as t\neffect Sensor { fn read() -> Int }\n@t.test fn measure() { log(Sensor.read()) }\nlet measure = fn() {}\n",
+    );
+    let output = cli(&["test", suite.to_str().unwrap(), "--json", "--no-cache"]);
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(report["diagnostics"][0]["code"], "P301");
+    assert_eq!(report["diagnostics"][0]["range"][0], 3);
+}
+
+#[test]
 fn formatting_writes_checks_and_reports_parse_errors() {
     let fixture = Fixture::new();
     let path = fixture.write(
@@ -350,21 +496,19 @@ fn backend_output_paths_options_arguments_and_failures() {
     ]);
     assert!(run.status.success(), "{}", json(&run));
     assert_eq!(json(&run)["stdout"], "7\n");
+    let args_source = fixture.write("args.pr", "import std.cli as cli\nlog(cli.args())\n");
     let arguments = cli(&[
         "run",
-        source.to_str().unwrap(),
-        "--json",
+        args_source.to_str().unwrap(),
         "--no-cache",
         "--",
         "--json",
+        "--help",
+        "--",
+        "a b",
     ]);
-    assert_eq!(arguments.status.code(), Some(3), "{}", json(&arguments));
-    assert!(
-        json(&arguments)["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("arguments")
-    );
+    assert!(arguments.status.success(), "{arguments:?}");
+    assert_eq!(arguments.stdout, b"[--json, --help, --, a b]\n");
     let output = cli(&[
         "compile",
         source.to_str().unwrap(),
@@ -394,6 +538,22 @@ fn backend_output_paths_options_arguments_and_failures() {
 }
 
 #[test]
+fn cli_example_writes_the_sum_or_fails_without_a_partial_result() {
+    let sum = cli(&["run", "examples/cli.pr", "--", "20", "-3", "25"]);
+    assert!(sum.status.success(), "{sum:?}");
+    assert_eq!(sum.stdout, b"42\n");
+    assert!(sum.stderr.is_empty());
+    let invalid = cli(&["run", "examples/cli.pr", "--", "20", "oops"]);
+    assert_eq!(invalid.status.code(), Some(4));
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("decimal")
+    );
+}
+
+#[test]
 fn check_does_not_discover_or_invoke_backend_tools() {
     let result = Command::new(env!("CARGO_BIN_EXE_pear"))
         .args(["check", "examples/hello.pr", "--json", "--no-cache"])
@@ -412,6 +572,7 @@ fn check_does_not_discover_or_invoke_backend_tools() {
 fn non_utf8_arguments_return_usage_error() {
     use std::os::unix::ffi::OsStringExt;
     let result = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .args(["run", "examples/cli.pr", "--"])
         .arg(std::ffi::OsString::from_vec(vec![0xff]))
         .output()
         .unwrap();

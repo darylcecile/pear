@@ -3,6 +3,7 @@ use pear_core::{Diagnostic, Position, SourceFile, Span};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
     Word,
+    Slot,
     Number,
     String(String),
     Symbol,
@@ -117,15 +118,25 @@ impl Lexer<'_> {
                     self.token(start, Kind::Comment);
                 }
                 '"' => self.string(start),
-                ch if ch.is_alphabetic() || ch == '_' => {
-                    self.bump();
+                ch if ch.is_alphabetic() || ch == '_' || ch == '$' => {
                     while self
                         .peek()
                         .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
                     {
                         self.bump();
                     }
-                    self.token(start, Kind::Word);
+                    if self.peek() == Some('$') {
+                        self.bump();
+                        while self
+                            .peek()
+                            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                        {
+                            self.bump();
+                        }
+                        self.token(start, Kind::Slot);
+                    } else {
+                        self.token(start, Kind::Word);
+                    }
                 }
                 ch if ch.is_ascii_digit() => self.number(start),
                 _ => {
@@ -141,7 +152,7 @@ impl Lexer<'_> {
                     } else {
                         self.bump();
                     }
-                    if pair.is_some() || "(){}[],:;.+-*/%<>=!".contains(ch) {
+                    if pair.is_some() || "(){}[],:;.+-*/%<>=!#@".contains(ch) {
                         self.token(start, Kind::Symbol);
                     } else {
                         self.error(start, "This character is not a Pear token.");

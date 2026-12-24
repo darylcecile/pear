@@ -4,19 +4,54 @@ mod formatter;
 mod lexer;
 mod parser;
 
-use pear_core::{Diagnostic, SourceFile, ast::Program};
+use pear_core::{
+    Diagnostic, SourceFile, Span,
+    ast::{Program, Stmt, StmtKind},
+};
 
 /// Parse a complete UTF-8 source file. An error never returns a partial program.
 pub fn parse(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
     let tokens = lexer::lex(source)?;
-    parser::Parser::new(&tokens)
+    parser::Parser::new(&tokens, &source.text)
         .program()
         .map(|(program, _)| program)
+}
+
+/// Generated code has fresh node IDs. Its diagnostics point at the annotation,
+/// never at synthetic byte offsets in the user's source file.
+pub fn parse_expansion(text: &str, site: &Span) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
+    let source = SourceFile::new(&site.file, text);
+    let mut tokens = lexer::lex(&source).map_err(|mut errors| {
+        for error in &mut errors {
+            error.span = site.clone();
+        }
+        errors
+    })?;
+    for token in &mut tokens {
+        token.span = site.clone();
+    }
+    let (program, _) = parser::Parser::new(&tokens, text).program()?;
+    if program.module.is_some()
+        || !program.macros.is_empty()
+        || !program.annotations.is_empty()
+        || program.statements.is_empty()
+        || program
+            .statements
+            .iter()
+            .any(|s| !matches!(&s.kind, StmtKind::Function(f) if f.body.is_some()))
+    {
+        return Err(vec![Diagnostic::error(
+            "P070",
+            "A macro can only add functions with bodies.",
+            site.clone(),
+        )]);
+    }
+    Ok(program.statements)
 }
 
 /// Format valid source without changing comments, literal spelling, or syntax.
 pub fn format(source: &SourceFile) -> Result<String, Vec<Diagnostic>> {
     let tokens = lexer::lex(source)?;
-    let (_, layout) = parser::Parser::new(&tokens).program()?;
-    Ok(formatter::format(source, &tokens, &layout))
+    let (_, layout) = parser::Parser::new(&tokens, &source.text).program()?;
+    Ok(formatter::format(&source.text, &tokens, &layout))
 }

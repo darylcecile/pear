@@ -54,6 +54,7 @@ pub(crate) struct Environment {
     pub scopes: Vec<BTreeMap<String, Binding>>,
     pub moved: BTreeSet<Place>,
     pub loans: Vec<Loan>,
+    pub pending_assertions: BTreeMap<u64, Span>,
 }
 
 impl Default for Environment {
@@ -62,6 +63,7 @@ impl Default for Environment {
             scopes: vec![BTreeMap::new()],
             moved: BTreeSet::new(),
             loans: vec![],
+            pending_assertions: BTreeMap::new(),
         }
     }
 }
@@ -98,8 +100,11 @@ impl Environment {
     pub fn join(&mut self, branches: &[Environment]) {
         self.moved.clear();
         self.loans.clear();
+        self.pending_assertions.clear();
         for branch in branches {
             self.moved.extend(branch.moved.iter().cloned());
+            self.pending_assertions
+                .extend(branch.pending_assertions.clone());
             for loan in &branch.loans {
                 if !self.loans.contains(loan) {
                     self.loans.push(loan.clone());

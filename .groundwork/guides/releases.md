@@ -26,7 +26,8 @@ JIT output, and a compiled native executable with fresh caches.
 
 Saved evidence includes build/package logs, checksums, archive contents, the version and help text,
 check/run/compile JSON reports, and exact native output. The required output
-is `55`, `ripe pear`, and `pear` on separate lines.
+is `55`, `ripe pear`, `pear`, `true` and `42` on separate lines. The last
+two values check a Unicode pattern and a captured group in the installed runtime.
 These observations establish the local native archive journey, not GitHub
 Actions execution or release publication.
 

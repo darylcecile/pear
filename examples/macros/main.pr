@@ -1,0 +1,22 @@
+import options as cli
+
+@cli.help
+class Options {
+  @cli.flag("--verbose")
+  @cli.inspect
+  let verbose: Bool = false
+
+  @cli.flag("--port")
+  let port: Nat = 8080
+
+  @cli.twice
+  fn timeout() -> Nat {
+    5
+  }
+}
+
+let config = Options()
+log(config.flags()[0])
+log(config.fields()[1])
+log(config.show_verbose())
+log(config.twice_timeout())

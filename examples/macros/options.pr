@@ -1,0 +1,25 @@
+module options
+
+export annotation flag(spelling: String) on field
+
+export macro help on class {
+  fn flags() -> List[String] {
+    $values(flag, spelling)
+  }
+
+  fn fields() -> List[String] {
+    $members(flag)
+  }
+}
+
+export macro inspect on field {
+  fn show_$target() -> String {
+    $name + "=" + self.$target.to_string()
+  }
+}
+
+export macro twice on method {
+  fn twice_$target() -> Nat {
+    self.$target() * 2
+  }
+}

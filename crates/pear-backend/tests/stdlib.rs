@@ -15,6 +15,8 @@ use std::{
 
 #[path = "support/datetime.rs"]
 mod datetime;
+#[path = "support/web.rs"]
+mod web;
 
 struct Directory(PathBuf);
 
@@ -205,6 +207,51 @@ fn prototype_source() -> String {
     )
 }
 
+const REGEX_SOURCE: &str = r#"
+import std.regex as regex
+let rule: regex.Regex = try regex.compile("item-[0-9]+$")
+let search = regex.is_match
+log(search(rule, "order item-42"))
+log(regex.is_match(rule, "item-42x"))
+log(regex.is_match(try regex.compile("^(🍐|é).\\w+$"), "🍐中_test"))
+match regex.compile("(a)\\1") {
+  Ok(unexpected) => log("unexpected")
+  Err(error) => log(error.message.is_empty())
+}
+log(regex.RegexError("bad pattern").message)
+let product_code = try regex.compile("(?i)\\bitem-(\\p{L}{2,4})([0-9]+)?\\b")
+let parts = try regex.captures(product_code, "🍐 ITEM-東京42!")
+log(parts[0].text)
+log(parts[1].begin)
+log(parts[1].end)
+log(parts[2].text)
+let missing = try regex.captures(product_code, "item-Ab")
+log(missing[2].matched)
+log(regex.Capture(true, "", 0, 0).matched)
+log(len(try regex.captures(product_code, "other")))
+"#;
+const REGEX_OUTPUT: &str =
+    "true\nfalse\ntrue\nfalse\nbad pattern\nITEM-東京42\n7\n9\n42\nfalse\ntrue\n0\n";
+
+#[test]
+fn regex_compiles_once_and_searches_through_pear_on_all_targets() {
+    let directory = Directory::new();
+    let result = checked(REGEX_SOURCE);
+    let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
+    assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
+    assert_eq!(jit.stdout, REGEX_OUTPUT);
+    for name in [
+        "std.regex.compile",
+        "std.regex.is_match",
+        "std.regex.captures",
+    ] {
+        assert!(jit.compiled_functions.iter().any(|entry| entry == name));
+    }
+    for target in [Target::Native, Target::Wasm] {
+        assert_eq!(compiled(&result, &directory, target), REGEX_OUTPUT);
+    }
+}
+
 #[test]
 fn beginner_prototypes_preserve_values_and_check_conversions_in_all_targets() {
     let source = prototype_source();
@@ -317,6 +364,7 @@ import std.temporal as time
 import std.concurrency as tasks
 import std.crypto as crypto
 import std.prelude as text
+import std.process as process
 let fixture = "{}"
 let path = fixture + "/fruit.txt"
 try files.write(path, "pear")
@@ -384,6 +432,18 @@ log(try data.text(try net.tcp_receive(mut socket, 4)))
 try net.close(mut socket)
 log(try net.get("http://127.0.0.1:{port}/fruit"))
 log(try net.request("POST", "http://127.0.0.1:{port}/fruit", "pear"))
+var listener = try net.tcp_listen("127.0.0.1", 0)
+let bound = try net.tcp_local_port(listener)
+var client = try net.tcp_connect("127.0.0.1", bound)
+var peer = try net.tcp_accept(mut listener)
+log(try net.tcp_local_port(peer) == bound)
+try net.close(mut listener)
+match net.tcp_accept(mut listener) {{ Ok(value) => log("unexpected accept"); Err(error) => log(error.message) }}
+try net.tcp_send(mut peer, "x".bytes())
+try net.close(mut peer)
+log(try data.text(try net.tcp_receive(mut client, 1)))
+log(len(try net.tcp_receive(mut client, 1)))
+try net.close(mut client)
 scope {{
   let launch = tasks.thread
   let finish = tasks.join
@@ -408,11 +468,28 @@ log(data.RefinementError("RefinementError").message)
 log(time.TimeError("TimeError").message)
 log(tasks.ConcurrencyError("ConcurrencyError").message)
 log(crypto.CryptoError("CryptoError").message)
+scope {{
+  let child = spawn process.run("printf", ["%s", "ripe $HOME;*"])
+  let pipeline = try process.shell("yes pear | head -n 1; printf warning >&2; exit 7")
+  let direct = try await child
+  log(direct.stdout)
+  log(pipeline.stdout.trim())
+  log(pipeline.stderr)
+  log(pipeline.exit_code)
+}}
+match process.run("/no/such/pear-program") {{
+  Ok(output) => log("unexpected child")
+  Err(error) => log(process.ProcessError(error.message).message.is_empty())
+}}
+let expected = process.Output(0, "", "")
+let actual = try process.run("true", timeout_ms: 5000)
+log(actual.exit_code == expected.exit_code)
 "#,
         directory.0.display(),
     );
     let source = format!("{source}\n{}", prototype_source());
     let source = format!("{source}\n{}", datetime::source());
+    let source = format!("{source}\n{REGEX_SOURCE}");
     let result = checked(&source);
     let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
     assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
@@ -420,13 +497,16 @@ log(crypto.CryptoError("CryptoError").message)
         "pear\ntrue\ntrue\nfalse\ntrue\nprovided\n3\n7\n2\n4\n0\n1\n1\n2\n2\n8\nmath error\n",
         "[1, 2, 3]\n[1, 2]\n0\n0\n4\n[pear]\n[4]\ntrue\ndata error\n4\n5\nend\n",
         "ripe pear green\nripe pear\nripe pear\nripe pear\npear\npear\n",
-        "2000-01-01T00:00:00.000Z\ntrue\ntrue\ntime error\n4\nripe\nlocal get\nlocal post\n42\nlock error\n",
+        "2000-01-01T00:00:00.000Z\ntrue\ntrue\ntime error\n4\nripe\nlocal get\nlocal post\n",
+        "true\nsocket is closed\nx\n0\n42\nlock error\n",
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
         "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8\n8\ntrue\nfalse\n",
-        "FileError\nMathError\nNetError\nDataError\nEndOfIteration\nRefinementError\nTimeError\nConcurrencyError\nCryptoError\n"
+        "FileError\nMathError\nNetError\nDataError\nEndOfIteration\nRefinementError\nTimeError\nConcurrencyError\nCryptoError\n",
+        "ripe $HOME;*\npear\nwarning\n7\nfalse\ntrue\n"
     );
     let expected = format!("{expected}{BEGINNER_OUTPUT}{PROTOTYPE_OUTPUT}");
     let expected = format!("{expected}{}", datetime::OUTPUT);
+    let expected = format!("{expected}{REGEX_OUTPUT}");
     assert_eq!(jit.stdout, expected);
     let mut exported_bodies = BTreeSet::new();
     let mut bodyless_exports = BTreeSet::new();
@@ -499,12 +579,14 @@ import std.data as data
 import std.temporal as time
 import std.concurrency as tasks
 import std.crypto as crypto
+import std.process as process
 log(try maths.sqrt(9.0))
 log(data.sort([3, 1, 2]))
 log("green pear".replace("green", "ripe"))
 log(try time.format(0))
 match files.read("unused") { Ok(value) => log(value); Err(error) => log("files capability") }
 match net.get("http://127.0.0.1:1") { Ok(value) => log(value); Err(error) => log("net capability") }
+match net.tcp_listen("127.0.0.1", 0) { Ok(value) => log("unexpected listener"); Err(error) => log(error.message) }
 scope {
   match tasks.thread(fn() -> Int { 42 }) {
     Ok(task) => log(try tasks.join(task))
@@ -512,12 +594,13 @@ scope {
   }
 }
 match crypto.sha256("abc".bytes()) { Ok(value) => log(value); Err(error) => log("crypto capability") }
+match process.shell("echo unexpected") { Ok(output) => log(output.stdout); Err(error) => log(error.message) }
 "#,
     );
     let output = compiled(&result, &Directory::new(), Target::Wasm);
     assert_eq!(
         output,
-        "3\n[1, 2, 3]\nripe pear\n1970-01-01T00:00:00.000Z\nfiles capability\nnet capability\nthread capability\ncrypto capability\n"
+        "3\n[1, 2, 3]\nripe pear\n1970-01-01T00:00:00.000Z\nfiles capability\nnet capability\ncapability unavailable: WebAssembly network\nthread capability\ncrypto capability\ncapability unavailable: process execution\n"
     );
     evidence("stdlib-wasi.json", serde_json::json!({"stdout": output}));
 }

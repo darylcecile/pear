@@ -1,4 +1,4 @@
-use crate::{Result, execute, io, runtime_dir, toolchain};
+use crate::{RUNTIME_FILES, Result, execute, io, runtime_dir, toolchain};
 use pear_core::contracts::{BuildOptions, Toolchain};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,11 +17,9 @@ pub(crate) struct Cache {
 impl Cache {
     pub fn new(tools: &Toolchain, options: &BuildOptions) -> Result<Self> {
         let mut identity = b"pear-llvm-cache-v1\0".to_vec();
-        for path in [
-            runtime_dir().join("pear_runtime.h"),
-            runtime_dir().join("pear_runtime.c"),
-        ] {
-            identity.extend(io(fs::read(path))?);
+        let runtime = runtime_dir();
+        for name in RUNTIME_FILES {
+            identity.extend(io(fs::read(runtime.join(name)))?);
             identity.push(0);
         }
         identity.extend(execute(Command::new(&tools.clang).arg("--version"))?.stdout);

@@ -68,12 +68,24 @@ fn execute(command: &mut Command) -> Result<std::process::Output> {
     Ok(output)
 }
 
+const RUNTIME_FILES: &[&str] = &[
+    "pear_runtime.h",
+    "pear_runtime.c",
+    "pear_process.c",
+    "pear_regex.c",
+    "pear_captures.c",
+    "pear_unicode.c",
+    "pear_categories.inc",
+];
+
 fn runtime_dir() -> PathBuf {
     if let Ok(executable) = std::env::current_exe()
         && let Some(bin) = executable.parent()
     {
         let installed = bin.join("../share/pear/runtime");
-        if installed.join("pear_runtime.c").is_file() && installed.join("pear_runtime.h").is_file()
+        if RUNTIME_FILES
+            .iter()
+            .all(|name| installed.join(name).is_file())
         {
             return installed;
         }
@@ -213,16 +225,14 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     })
 }
 
-/// Execute native code with LLVM ORC. User functions are compiled on first call.
+/// Execute native code with LLVM ORC. Arguments exclude the program name.
+/// User functions are compiled on first call.
 pub fn run(
     result: &CheckResult,
     arguments: &[String],
     options: &BuildOptions,
 ) -> Result<RunResult> {
     gate(result, options)?;
-    if !arguments.is_empty() {
-        return Err(error("script arguments have no language binding yet"));
-    }
     if let Some(path) = &options.record_path {
         let mut path = path.as_os_str().to_owned();
         if !path.to_string_lossy().ends_with(".json") {
@@ -230,5 +240,5 @@ pub fn run(
         }
         protect_sources(result, Path::new(&path))?;
     }
-    jit::run(result, options)
+    jit::run(result, arguments, options)
 }

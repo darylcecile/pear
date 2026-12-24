@@ -23,13 +23,14 @@ toolkit="$stage/$name"
 clang=${PEAR_CLANG:-clang-20}
 "$clang" --version | grep -q 'clang version 20\.'
 cp "$binary" "$toolkit/bin/pear"
-cp "$root/runtime/pear_runtime.c" "$root/runtime/pear_runtime.h" "$toolkit/share/pear/runtime/"
+cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
+  "$toolkit/share/pear/runtime/"
 "$clang" -std=c11 -O2 -fPIC -D_POSIX_C_SOURCE=200809L -pthread \
   -c "$toolkit/share/pear/runtime/pear_runtime.c" -o "$stage/pear_runtime.o"
 ar rcs "$toolkit/lib/libpear_runtime.a" "$stage/pear_runtime.o"
 cp -R "$root/stdlib" "$root/examples" "$root/docs" "$toolkit/share/pear/"
 mkdir "$toolkit/share/pear/benchmarks"
-cp "$root/benchmarks/README.md" "$toolkit/share/pear/benchmarks/"
+cp "$root/benchmarks/README.md" "$root/benchmarks/regex.c" "$toolkit/share/pear/benchmarks/"
 cp "$root/scripts/smoke-release.sh" "$toolkit/share/pear/tools/"
 cp "$root/docs/releases.md" "$toolkit/README.md"
 chmod 755 "$toolkit/bin/pear"

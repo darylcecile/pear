@@ -13,16 +13,22 @@ pub(crate) struct Layout {
     pub tight_after: BTreeSet<usize>,
 }
 
-pub(crate) struct Parser {
+pub(crate) struct Parser<'a> {
+    source: &'a str,
     tokens: Vec<Token>,
     at: usize,
     depth: usize,
     layout: Layout,
+    annotations: Vec<Annotation>,
+    in_template: bool,
 }
 
-impl Parser {
-    pub fn new(tokens: &[Token]) -> Self {
+impl<'a> Parser<'a> {
+    pub fn new(tokens: &[Token], source: &'a str) -> Self {
         Self {
+            source,
+            annotations: vec![],
+            in_template: false,
             tokens: tokens
                 .iter()
                 .filter_map(|token| match token.kind {
@@ -84,7 +90,9 @@ impl Parser {
     }
 
     fn name(&mut self) -> Result<String> {
-        if self.token().kind == Kind::Word && !reserved(&self.token().text) {
+        if (self.token().kind == Kind::Word && !reserved(&self.token().text))
+            || (self.in_template && self.token().kind == Kind::Slot)
+        {
             Ok(self.bump().text)
         } else {
             Err(self.error("Expected a name."))
@@ -182,13 +190,34 @@ impl Parser {
                 None
             };
             let mut statements = vec![];
+            let mut macros = vec![];
             while !self.end() {
-                statements.push(self.statement()?);
+                let index = self.at + usize::from(self.is("export"));
+                if matches!(self.tokens[index].text.as_str(), "macro" | "annotation")
+                    && self.tokens[index + 1].kind == Kind::Word
+                {
+                    macros.push(self.macro_declaration()?);
+                } else {
+                    let annotations = self.annotations()?;
+                    let statement = self.statement()?;
+                    if !annotations.is_empty() {
+                        let (kind, name) = match &statement.kind {
+                            StmtKind::Function(f) => (AnnotationTarget::Function, &f.name),
+                            StmtKind::Class(c) => (AnnotationTarget::Class, &c.name),
+                            _ => return Err(self.error("Annotate a function or class.")),
+                        };
+                        self.attach(annotations, kind, None, name);
+                    }
+                    statements.push(statement);
+                }
                 self.finish()?;
             }
+            self.annotations.sort_by_key(|site| site.span.start.offset);
             Ok(Program {
                 module,
                 statements,
+                macros,
+                annotations: std::mem::take(&mut self.annotations),
                 span: Span {
                     end: self.token().span.end,
                     ..start
@@ -200,6 +229,171 @@ impl Parser {
             .map_err(|error| vec![error])
     }
 
+    fn annotations(&mut self) -> Result<Vec<Annotation>> {
+        let mut annotations = vec![];
+        while self.is("@") {
+            self.begin_item();
+            let start = self.bump().span;
+            let name = self.qualified_name()?;
+            let arguments = if self.is("(") {
+                self.arguments()?
+            } else {
+                vec![]
+            };
+            annotations.push(Annotation {
+                name,
+                arguments,
+                kind: AnnotationTarget::Function,
+                owner: None,
+                target: String::new(),
+                span: self.span_from(&start),
+                expansion: None,
+            });
+            self.end_item();
+            self.lines();
+        }
+        Ok(annotations)
+    }
+
+    fn attach(
+        &mut self,
+        annotations: Vec<Annotation>,
+        kind: AnnotationTarget,
+        owner: Option<&str>,
+        name: &str,
+    ) {
+        self.annotations
+            .extend(annotations.into_iter().map(|annotation| Annotation {
+                kind,
+                owner: owner.map(str::to_owned),
+                target: name.into(),
+                ..annotation
+            }));
+    }
+
+    fn macro_declaration(&mut self) -> Result<MacroDecl> {
+        self.begin_item();
+        let start = self.token().span.clone();
+        let exported = self.eat("export");
+        let generates = self.bump().text == "macro";
+        let name = self.qualified_name()?;
+        let parameters = if self.is("(") {
+            self.parameters()?
+        } else {
+            vec![]
+        };
+        self.expect("on")?;
+        let target = match self.token().text.as_str() {
+            "function" => AnnotationTarget::Function,
+            "class" => AnnotationTarget::Class,
+            "field" => AnnotationTarget::Field,
+            "method" => AnnotationTarget::Method,
+            _ => return Err(self.error("Specify function, class, field, or method after on.")),
+        };
+        self.bump();
+        let mut template = vec![];
+        if generates {
+            self.lines();
+            self.open()?;
+            self.separators();
+            let begin = self.at;
+            self.in_template = true;
+            while !self.is("}") {
+                self.begin_item();
+                let public = target == AnnotationTarget::Function && self.eat("export");
+                self.expect("fn")?;
+                if self.function(public, None)?.body.is_none() {
+                    return Err(self.error("A generated function needs a body."));
+                }
+                self.end_item();
+                self.finish()?;
+            }
+            self.in_template = false;
+            if self.at == begin {
+                return Err(self.error("Use annotation for metadata without a generated function."));
+            }
+            // Capture tokens, not substrings in comments or string literals.
+            let body =
+                crate::formatter::format(self.source, &self.tokens[begin..self.at], &self.layout);
+            let tokens = crate::lexer::lex(&pear_core::SourceFile::new(&start.file, &body))
+                .map_err(|_| self.error("Invalid macro template."))?;
+            template = Parser::new(&tokens, &body)
+                .template_parts(false)
+                .map_err(|e| self.error(e.message))?;
+            self.close()?;
+        }
+        self.end_item();
+        Ok(MacroDecl {
+            name,
+            exported,
+            parameters,
+            target,
+            template,
+            span: self.span_from(&start),
+        })
+    }
+
+    fn template_parts(&mut self, member: bool) -> Result<Vec<TemplatePart>> {
+        let mut parts = vec![];
+        let mut offset = self.token().span.start.offset;
+        let mut depth = 0;
+        while !self.end() {
+            if self.is("}") && depth == 0 {
+                break;
+            }
+            let token = self.bump();
+            match token.text.as_str() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            if token.kind != Kind::Slot {
+                continue;
+            }
+            parts.push(TemplatePart::Text(
+                self.source[offset..token.span.start.offset].into(),
+            ));
+            if token.text == "$each" {
+                if member {
+                    return Err(self.error("Do not nest $each blocks."));
+                }
+                self.expect("(")?;
+                let annotation = self.qualified_name()?;
+                self.expect(")")?;
+                self.expect("{")?;
+                let body = self.template_parts(true)?;
+                self.expect("}")?;
+                parts.push(TemplatePart::Each { annotation, body });
+            } else if token.text == "$value" && self.is("(") {
+                self.expect("(")?;
+                let parameter = self.name()?;
+                self.expect(")")?;
+                parts.push(TemplatePart::MemberValue(parameter));
+            } else if matches!(token.text.as_str(), "$members" | "$values") {
+                self.expect("(")?;
+                let annotation = self.qualified_name()?;
+                let parameter = if token.text == "$values" {
+                    self.expect(",")?;
+                    Some(self.name()?)
+                } else {
+                    None
+                };
+                self.expect(")")?;
+                parts.push(TemplatePart::Members {
+                    annotation,
+                    parameter,
+                });
+            } else {
+                parts.push(TemplatePart::Slot(token.text));
+            }
+            offset = self.tokens[self.at - 1].span.end.offset;
+        }
+        parts.push(TemplatePart::Text(
+            self.source[offset..self.token().span.start.offset].into(),
+        ));
+        Ok(parts)
+    }
+
     fn block(&mut self) -> Result<Block> {
         self.nested(|parser| {
             parser.lines();
@@ -207,7 +401,17 @@ impl Parser {
             parser.separators();
             let mut statements = vec![];
             while !parser.is("}") && !parser.end() {
-                statements.push(parser.statement()?);
+                if parser.in_template && parser.is("$each") {
+                    parser.begin_item();
+                    parser.bump();
+                    parser.expect("(")?;
+                    parser.qualified_name()?;
+                    parser.expect(")")?;
+                    parser.block()?;
+                    parser.end_item();
+                } else {
+                    statements.push(parser.statement()?);
+                }
                 parser.finish()?;
             }
             parser.close()?;
@@ -321,6 +525,25 @@ impl Parser {
                 self.bump();
                 StmtKind::Model(self.model()?)
             }
+            "#" if self.depth == 0 => {
+                self.bump();
+                self.expect("runtime")?;
+                self.expect(".")?;
+                self.expect("bindings")?;
+                self.expect(".")?;
+                let module = format!("pear.runtime.{}", self.name()?);
+                let alias = if self.eat("as") {
+                    self.name()?
+                } else {
+                    "runtime".into()
+                };
+                StmtKind::Import(Import {
+                    module,
+                    alias: Some(alias),
+                    names: vec![],
+                    runtime_binding: true,
+                })
+            }
             "import" => {
                 self.bump();
                 let module = self.qualified_name()?;
@@ -339,6 +562,7 @@ impl Parser {
                     module,
                     alias,
                     names,
+                    runtime_binding: false,
                 })
             }
             "let" | "var" => {
@@ -642,8 +866,17 @@ impl Parser {
             destructor: None,
         };
         while !self.is("}") && !self.end() {
+            let annotations = self.annotations()?;
+            if !annotations.is_empty() && self.depth != 0 {
+                return Err(self.error("Annotate members of a top-level class only."));
+            }
             self.begin_item();
             let start = self.token().span.clone();
+            if !annotations.is_empty()
+                && !matches!(self.token().text.as_str(), "fn" | "let" | "var")
+            {
+                return Err(self.error("Annotate a field or method."));
+            }
             match self.bump().text.as_str() {
                 "construct" => {
                     if class.constructor.is_some() {
@@ -657,9 +890,24 @@ impl Parser {
                     }
                     class.destructor = Some(self.function(false, Some("destruct"))?);
                 }
-                "fn" => class.methods.push(self.function(false, None)?),
+                "fn" => {
+                    let method = self.function(false, None)?;
+                    self.attach(
+                        annotations,
+                        AnnotationTarget::Method,
+                        Some(&class.name),
+                        &method.name,
+                    );
+                    class.methods.push(method);
+                }
                 keyword @ ("let" | "var") => {
                     let name = self.name()?;
+                    self.attach(
+                        annotations,
+                        AnnotationTarget::Field,
+                        Some(&class.name),
+                        &name,
+                    );
                     self.expect(":")?;
                     let annotation = self.type_expr(true)?;
                     let default = if self.eat("=") {

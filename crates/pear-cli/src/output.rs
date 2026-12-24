@@ -13,6 +13,8 @@ pub(crate) struct Report {
     pub files: Vec<Value>,
     pub artifact: Option<Value>,
     pub execution: Option<Value>,
+    pub tests: Option<Value>,
+    expansions: Option<Vec<Value>>,
     diagnostics: Vec<Diagnostic>,
     proofs: Vec<ProofResult>,
     reused: Vec<String>,
@@ -44,9 +46,55 @@ impl Report {
             .push(json!({"file": result.program.entry.source.path, "ok": result.is_ok()}));
     }
 
+    pub fn add_expansions(&mut self, result: &CheckResult) {
+        let expansions = self.expansions.get_or_insert_default();
+        for unit in std::iter::once(&result.program.entry).chain(result.program.modules.values()) {
+            for site in &unit.program.annotations {
+                let Some(expansion) = &site.expansion else {
+                    continue;
+                };
+                let target = match &site.owner {
+                    Some(owner) => format!("{owner}.{}", site.target),
+                    None => site.target.clone(),
+                };
+                let source = if expansion.source.is_empty() {
+                    String::new()
+                } else {
+                    let generated = SourceFile::new(&site.span.file, &expansion.source);
+                    match pear_parser::format(&generated) {
+                        Ok(source) => source,
+                        Err(errors) => return self.fail(errors),
+                    }
+                };
+                self.stdout.push_str(&format!(
+                    "// {}:{} @{} on {target}\n",
+                    site.span.file, site.span.start.line, site.name
+                ));
+                if !source.is_empty() {
+                    self.stdout.push_str(source.trim_end());
+                    self.stdout.push('\n');
+                }
+                let arguments: Vec<_> = site
+                    .arguments
+                    .iter()
+                    .map(|arg| {
+                        let span = &arg.value.span;
+                        &unit.source.text[span.start.offset..span.end.offset]
+                    })
+                    .collect();
+                expansions.push(json!({
+                    "annotation": site.name, "target": target, "kind": site.kind,
+                    "arguments": arguments, "file": site.span.file, "range": site.span.range(),
+                    "definition": { "name": expansion.qualified_name, "file": expansion.definition.file, "range": expansion.definition.range() },
+                    "names": expansion.names, "source": source,
+                }));
+            }
+        }
+    }
+
     pub fn write(self, json_output: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         let output = if json_output {
-            let result = json!({
+            let mut result = json!({
                 "ok": self.exit_code == 0,
                 "exit_code": self.exit_code,
                 "diagnostics": self.diagnostics.iter().map(Diagnostic::to_json).collect::<Vec<_>>(),
@@ -59,6 +107,12 @@ impl Report {
                 "artifact": self.artifact,
                 "execution": self.execution
             });
+            if let Some(tests) = self.tests {
+                result["tests"] = tests;
+            }
+            if let Some(expansions) = self.expansions {
+                result["expansions"] = expansions.into();
+            }
             writeln!(stdout, "{result}")
         } else {
             let mut messages = self.stderr;

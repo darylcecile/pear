@@ -2,9 +2,8 @@ use crate::{
     lexer::{Kind, Token},
     parser::Layout,
 };
-use pear_core::SourceFile;
 
-pub(crate) fn format(source: &SourceFile, tokens: &[Token], layout: &Layout) -> String {
+pub(crate) fn format(source: &str, tokens: &[Token], layout: &Layout) -> String {
     let mut output = String::new();
     let mut depth = 0usize;
     let mut previous: Option<&Token> = None;
@@ -50,7 +49,7 @@ pub(crate) fn format(source: &SourceFile, tokens: &[Token], layout: &Layout) -> 
         let space = previous.is_some_and(|previous| needs_space(previous, token, layout));
         append(
             &mut output,
-            &source.text[start..token.span.end.offset],
+            &source[start..token.span.end.offset],
             depth,
             space,
         );
@@ -86,7 +85,7 @@ fn needs_space(previous: &Token, token: &Token, layout: &Layout) -> bool {
     if previous.kind == Kind::Comment {
         return true;
     }
-    if matches!(right, ")" | "]" | "," | ":" | ".") || matches!(left, "(" | "[" | ".") {
+    if matches!(right, ")" | "]" | "," | ":" | ".") || matches!(left, "(" | "[" | "." | "#" | "@") {
         return false;
     }
     if layout.tight_after.contains(&previous.span.end.offset) {
@@ -97,7 +96,7 @@ fn needs_space(previous: &Token, token: &Token, layout: &Layout) -> bool {
         );
     }
     if right == "(" {
-        return !matches!(previous.kind, Kind::Word) && !matches!(left, ")" | "]")
+        return !matches!(previous.kind, Kind::Word | Kind::Slot) && !matches!(left, ")" | "]")
             || matches!(
                 left,
                 "return"

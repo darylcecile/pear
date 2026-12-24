@@ -1,5 +1,5 @@
 module std.crypto
-import pear.runtime.crypto as runtime
+#runtime.bindings.crypto
 
 export class CryptoError {
   construct(message: String) {}

@@ -11,7 +11,8 @@ Bool, and String prototypes plus the DateTime class and its factories. Direct
 they do not call the filesystem loader.
 The loader uses stable `stdlib/...` diagnostic paths and does not consult the
 working directory for standard sources. Only exact bundled source units can
-import `pear.runtime.*`. A declared module name alone grants no permission.
+use `#runtime.bindings.*`. A declared module name alone grants no permission.
+Ordinary imports cannot grant primitive access.
 The prelude imports the source DataError, MathError, and Temporal definitions. Its native
 conversion helpers retain declared failures. Primitive methods have checked
 `self` parameters, including static calls and callable aliases.
@@ -21,7 +22,9 @@ Private prelude helpers stay private. Resolution records the ordinary canonical
 symbol and dependency, so implicit factories follow the same cache and callable
 contracts as explicit imports.
 
-`pear_checker::check` preserves the input AST and its node IDs. It builds
+`pear_checker::expand_macros` adds functions with fresh IDs before cache
+preparation. Direct `check` clients use the same pass. `pear_checker::check`
+preserves the original declarations and their node IDs. It builds
 canonical declarations, resolves types and imports, computes private effect and
 error signatures to a fixed point, and checks bodies and script statements.
 The result contains diagnostics, expression types, canonical symbols,
@@ -108,7 +111,11 @@ Stored callable values retain their capture contracts through aliases and
 generic class fields. Nested calls release only their own temporary loans.
 They do not discard a nested thread's active loans. Wrapped task handles cannot
 escape their scope through tuples, objects or results.
-Result matches must cover both variants. A guarded state event returns the next
+Result matches must cover both variants. Track pending assertion results by
+binding identity. A branch join keeps the obligation if any path still has it.
+`try`, `match` and returned results transfer control of the error. A read or
+write alone cannot discharge the obligation.
+A guarded state event returns the next
 stage on success and the unchanged current stage on refusal.
 Module declarations stay at module scope. A local function uses a lambda.
 Unsupported local declarations produce a diagnostic instead of being ignored.
