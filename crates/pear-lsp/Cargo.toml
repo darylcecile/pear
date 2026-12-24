@@ -1,0 +1,15 @@
+[package]
+name = "pear-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pear-core.workspace = true
+pear-parser = { path = "../pear-parser" }
+pear-checker = { path = "../pear-checker" }
+serde_json.workspace = true
+
+[[bin]]
+name = "pear-lsp"
+path = "src/main.rs"

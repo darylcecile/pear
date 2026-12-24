@@ -1,0 +1,1920 @@
+use pear_core::{
+    Diagnostic, Position, SourceFile, Span,
+    ast::{self, Block, Pattern, PatternKind, Program, Stmt, StmtKind, TypeExpr},
+    contracts::ModuleUnit,
+    types::FunctionType,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+};
+
+const KEYWORDS: &[&str] = &[
+    "always",
+    "and",
+    "as",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "construct",
+    "destruct",
+    "effect",
+    "else",
+    "export",
+    "fails",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "implies",
+    "import",
+    "in",
+    "let",
+    "match",
+    "model",
+    "module",
+    "mut",
+    "not",
+    "on",
+    "or",
+    "provide",
+    "prototype",
+    "ref",
+    "repeat",
+    "return",
+    "scope",
+    "self",
+    "spawn",
+    "start",
+    "state",
+    "take",
+    "true",
+    "try",
+    "type",
+    "uses",
+    "var",
+    "while",
+];
+const BUILTIN_TYPES: &[&str] = &[
+    "Bool", "Bytes", "Float", "Int", "List", "Map", "Nat", "Never", "Option", "Result", "Set",
+    "String", "Text", "Tuple", "Unit",
+];
+const TOKEN_TYPES: &[&str] = &[
+    "keyword",
+    "type",
+    "function",
+    "variable",
+    "parameter",
+    "property",
+    "number",
+    "string",
+    "comment",
+    "operator",
+];
+const TOKEN_MODIFIERS: &[&str] = &["declaration", "readonly", "defaultLibrary"];
+
+#[derive(Clone, Debug)]
+struct Declaration {
+    name: String,
+    detail: String,
+    kind: u32,
+    uri: String,
+    selection: Value,
+    container: Option<String>,
+}
+
+#[derive(Clone)]
+struct Document {
+    uri: String,
+    source: SourceFile,
+    version: Option<i64>,
+    declarations: Vec<Declaration>,
+    diagnostics: Vec<Diagnostic>,
+    function_signatures: BTreeMap<String, String>,
+}
+
+impl Document {
+    fn new(
+        uri: String,
+        text: String,
+        version: Option<i64>,
+        check: bool,
+        search_paths: &[PathBuf],
+    ) -> Self {
+        let path = uri_to_path(&uri)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| uri.clone());
+        let source = SourceFile::new(path, text);
+        let (program, diagnostics, function_signatures) = match pear_parser::parse(&source) {
+            Ok(program) => {
+                let (diagnostics, function_signatures) = if check {
+                    check_source(&source, &program, search_paths)
+                } else {
+                    (vec![], BTreeMap::new())
+                };
+                (Some(program), diagnostics, function_signatures)
+            }
+            Err(diagnostics) => (None, diagnostics, BTreeMap::new()),
+        };
+        let declarations = program
+            .as_ref()
+            .map(|program| collect_declarations(&uri, &source, program))
+            .unwrap_or_default();
+        Self {
+            uri,
+            source,
+            version,
+            declarations,
+            diagnostics,
+            function_signatures,
+        }
+    }
+}
+
+fn check_source(
+    source: &SourceFile,
+    program: &Program,
+    search_paths: &[PathBuf],
+) -> (Vec<Diagnostic>, BTreeMap<String, String>) {
+    let mut entry = ModuleUnit {
+        source: source.clone(),
+        program: program.clone(),
+    };
+    let mut paths = vec![];
+    if let Some(parent) = Path::new(&source.path).parent() {
+        paths.push(parent.to_path_buf());
+    }
+    paths.extend(search_paths.iter().cloned());
+    let mut modules = match pear_checker::load_modules(&entry, &paths) {
+        Ok(modules) => modules,
+        Err(diagnostics) => return (diagnostics, BTreeMap::new()),
+    };
+    if let Err(diagnostics) = pear_checker::expand_macros(&mut entry, &mut modules) {
+        return (diagnostics, BTreeMap::new());
+    }
+    let checked = pear_checker::check(entry, modules);
+    let function_signatures = checked
+        .functions
+        .iter()
+        .map(|(name, signature)| (name.clone(), format_function_type(name, signature)))
+        .collect();
+    (checked.diagnostics, function_signatures)
+}
+
+pub fn run() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    let mut server = Server::default();
+    while let Some(message) = read_message(&mut input)? {
+        let responses = server.handle(message);
+        for response in responses {
+            write_message(&mut output, &response)?;
+        }
+        if server.exit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_message(input: &mut impl BufRead) -> io::Result<Option<Value>> {
+    let mut content_length = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.trim_end().split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = Some(value.trim().parse::<usize>().map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Content-Length: {error}"),
+                )
+            })?);
+        }
+    }
+    let length = content_length.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LSP message has no Content-Length header",
+        )
+    })?;
+    if length > 16 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LSP message exceeds the 16 MiB limit",
+        ));
+    }
+    let mut body = vec![0; length];
+    input.read_exact(&mut body)?;
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
+    let body = serde_json::to_vec(message).map_err(io::Error::other)?;
+    write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
+    output.write_all(&body)?;
+    output.flush()
+}
+
+#[derive(Default)]
+struct Server {
+    documents: HashMap<String, Document>,
+    roots: Vec<PathBuf>,
+    exit: bool,
+}
+
+impl Server {
+    fn handle(&mut self, message: Value) -> Vec<Value> {
+        let id = message.get("id").cloned();
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                self.initialize(&params);
+                vec![response(id, initialize_result())]
+            }
+            "initialized" | "$/cancelRequest" => vec![],
+            "shutdown" => vec![response(id, Value::Null)],
+            "exit" => {
+                self.exit = true;
+                vec![]
+            }
+            "textDocument/didOpen" => self.did_open(&params),
+            "textDocument/didChange" => self.did_change(&params),
+            "textDocument/didSave" => self.did_save(&params),
+            "textDocument/didClose" => self.did_close(&params),
+            "workspace/didChangeWatchedFiles" => {
+                self.refresh_workspace();
+                vec![]
+            }
+            "textDocument/completion" => vec![response(id, self.completion(&params))],
+            "textDocument/hover" => vec![response(id, self.hover(&params))],
+            "textDocument/signatureHelp" => vec![response(id, self.signature_help(&params))],
+            "textDocument/definition" => vec![response(id, self.definition(&params))],
+            "textDocument/references" => vec![response(id, self.references(&params))],
+            "textDocument/rename" => vec![response(id, self.rename(&params))],
+            "textDocument/documentHighlight" => {
+                vec![response(id, self.document_highlights(&params))]
+            }
+            "textDocument/documentSymbol" => vec![response(id, self.document_symbols(&params))],
+            "workspace/symbol" => vec![response(id, self.workspace_symbols(&params))],
+            "textDocument/formatting" => vec![response(id, self.formatting(&params))],
+            "textDocument/semanticTokens/full" => {
+                vec![response(id, self.semantic_tokens(&params))]
+            }
+            "textDocument/codeAction" => vec![response(id, self.code_actions(&params))],
+            _ if id.is_some() => vec![json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            })],
+            _ => vec![],
+        }
+    }
+
+    fn initialize(&mut self, params: &Value) {
+        self.roots = params
+            .get("workspaceFolders")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|folder| folder.get("uri").and_then(Value::as_str))
+            .filter_map(uri_to_path)
+            .collect();
+        if self.roots.is_empty()
+            && let Some(root) = params
+                .get("rootUri")
+                .and_then(Value::as_str)
+                .and_then(uri_to_path)
+        {
+            self.roots.push(root);
+        }
+        self.refresh_workspace();
+    }
+
+    fn refresh_workspace(&mut self) {
+        let open: HashSet<_> = self
+            .documents
+            .iter()
+            .filter(|(_, document)| document.version.is_some())
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        let mut disk = HashMap::new();
+        for root in &self.roots {
+            index_directory(root, 0, &mut disk);
+        }
+        for uri in open {
+            disk.remove(&uri);
+        }
+        self.documents
+            .retain(|_, document| document.version.is_some());
+        self.documents.extend(disk);
+    }
+
+    fn did_open(&mut self, params: &Value) -> Vec<Value> {
+        let Some(document) = params.get("textDocument") else {
+            return vec![];
+        };
+        let Some(uri) = document.get("uri").and_then(Value::as_str) else {
+            return vec![];
+        };
+        let text = document
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let version = document.get("version").and_then(Value::as_i64);
+        let doc = Document::new(uri.to_owned(), text, version, true, &self.roots);
+        let notifications = vec![diagnostics_notification(&doc)];
+        self.documents.insert(uri.to_owned(), doc);
+        notifications
+    }
+
+    fn did_change(&mut self, params: &Value) -> Vec<Value> {
+        let Some(document) = params.get("textDocument") else {
+            return vec![];
+        };
+        let Some(uri) = document.get("uri").and_then(Value::as_str) else {
+            return vec![];
+        };
+        let Some(text) = params
+            .get("contentChanges")
+            .and_then(Value::as_array)
+            .and_then(|changes| changes.last())
+            .and_then(|change| change.get("text"))
+            .and_then(Value::as_str)
+        else {
+            return vec![];
+        };
+        let version = document.get("version").and_then(Value::as_i64);
+        let doc = Document::new(uri.to_owned(), text.to_owned(), version, true, &self.roots);
+        let notifications = vec![diagnostics_notification(&doc)];
+        self.documents.insert(uri.to_owned(), doc);
+        notifications
+    }
+
+    fn did_save(&mut self, params: &Value) -> Vec<Value> {
+        let Some(document) = params.get("textDocument") else {
+            return vec![];
+        };
+        let Some(uri) = document.get("uri").and_then(Value::as_str) else {
+            return vec![];
+        };
+        let Some(text) = document
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| uri_to_path(uri).and_then(|path| fs::read_to_string(path).ok()))
+        else {
+            return vec![];
+        };
+        let version = self.documents.get(uri).and_then(|doc| doc.version);
+        let doc = Document::new(uri.to_owned(), text, version, true, &self.roots);
+        let notifications = vec![diagnostics_notification(&doc)];
+        self.documents.insert(uri.to_owned(), doc);
+        notifications
+    }
+
+    fn did_close(&mut self, params: &Value) -> Vec<Value> {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|document| document.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return vec![];
+        };
+        self.documents.remove(uri);
+        if let Some(path) = uri_to_path(uri)
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            let doc = Document::new(uri.to_owned(), text, None, false, &self.roots);
+            self.documents.insert(uri.to_owned(), doc);
+        }
+        vec![json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": uri, "diagnostics": [] }
+        })]
+    }
+
+    fn completion(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return json!([]);
+        };
+        let prefix = word_prefix_at(&document.source, position);
+        let mut items = BTreeMap::<String, Value>::new();
+        for keyword in KEYWORDS {
+            if keyword.starts_with(&prefix) {
+                items.insert(
+                    (*keyword).to_owned(),
+                    json!({"label": keyword, "kind": 14, "detail": "Pear keyword"}),
+                );
+            }
+        }
+        for ty in BUILTIN_TYPES {
+            if ty.starts_with(&prefix) {
+                items.insert(
+                    (*ty).to_owned(),
+                    json!({"label": ty, "kind": 7, "detail": "Pear built-in type"}),
+                );
+            }
+        }
+        for declaration in self.all_declarations() {
+            if declaration.name.starts_with(&prefix) {
+                items.entry(declaration.name.clone()).or_insert_with(|| {
+                    json!({
+                        "label": declaration.name,
+                        "kind": declaration.kind,
+                        "detail": declaration.detail,
+                        "sortText": format!("1-{}", declaration.name)
+                    })
+                });
+            }
+        }
+        for (name, signature) in &document.function_signatures {
+            let short_name = name.rsplit('.').next().unwrap_or(name);
+            if short_name.starts_with(&prefix) {
+                items.entry(short_name.to_owned()).or_insert_with(|| {
+                    json!({
+                        "label": short_name,
+                        "kind": 3,
+                        "detail": signature,
+                        "sortText": format!("2-{short_name}")
+                    })
+                });
+            }
+        }
+        json!({
+            "isIncomplete": false,
+            "items": items.into_values().collect::<Vec<_>>()
+        })
+    }
+
+    fn hover(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return Value::Null;
+        };
+        let word = word_at(&document.source, position);
+        if word.is_empty() {
+            return Value::Null;
+        }
+        let declaration = self
+            .all_declarations()
+            .into_iter()
+            .find(|declaration| declaration.name == word);
+        let signature = document
+            .function_signatures
+            .iter()
+            .find(|(name, _)| name.rsplit('.').next().unwrap_or(name) == word)
+            .map(|(_, signature)| signature);
+        declaration.map_or_else(
+            || {
+                signature.map_or(Value::Null, |signature| {
+                    json!({"contents": {"kind": "markdown", "value": format!("```pear\n{signature}\n```")}})
+                })
+            },
+            |declaration| {
+            json!({
+                "contents": { "kind": "markdown", "value": format!("```pear\n{}\n```", declaration.detail) },
+                "range": declaration.selection
+            })
+            },
+        )
+    }
+
+    fn signature_help(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return Value::Null;
+        };
+        let Some((callee, active_parameter)) = call_context(&document.source, position) else {
+            return Value::Null;
+        };
+        let declaration = self
+            .all_declarations()
+            .into_iter()
+            .find(|declaration| declaration.name == callee && declaration.kind == 3);
+        let label = declaration
+            .map(|declaration| declaration.detail.clone())
+            .or_else(|| {
+                document
+                    .function_signatures
+                    .iter()
+                    .find(|(name, _)| name.rsplit('.').next().unwrap_or(name) == callee)
+                    .map(|(_, signature)| signature.clone())
+            });
+        let Some(label) = label else {
+            return Value::Null;
+        };
+        let params = signature_parameters(&label);
+        let active_parameter = active_parameter.min(params.len().saturating_sub(1));
+        json!({
+            "signatures": [{
+                "label": label,
+                "parameters": params.into_iter().map(|label| json!({"label": label})).collect::<Vec<_>>(),
+                "activeParameter": active_parameter
+            }],
+            "activeSignature": 0,
+            "activeParameter": active_parameter
+        })
+    }
+
+    fn definition(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return Value::Null;
+        };
+        let word = word_at(&document.source, position);
+        if word.is_empty() {
+            return Value::Null;
+        }
+        let locations = self
+            .all_declarations()
+            .into_iter()
+            .filter(|declaration| declaration.name == word)
+            .map(|declaration| {
+                json!({
+                    "uri": declaration.uri,
+                    "range": declaration.selection
+                })
+            })
+            .collect::<Vec<_>>();
+        match locations.len() {
+            0 => Value::Null,
+            1 => locations.into_iter().next().unwrap_or(Value::Null),
+            _ => json!(locations),
+        }
+    }
+
+    fn references(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return json!([]);
+        };
+        let word = word_at(&document.source, position);
+        if word.is_empty() {
+            return json!([]);
+        }
+        let include_declaration = params
+            .get("context")
+            .and_then(|context| context.get("includeDeclaration"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        json!(
+            self.occurrences(&word)
+                .into_iter()
+                .filter(|(uri, range)| {
+                    include_declaration
+                        || !self.all_declarations().iter().any(|declaration| {
+                            declaration.uri == *uri && declaration.selection == *range
+                        })
+                })
+                .map(|(uri, range)| json!({"uri": uri, "range": range}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn rename(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return Value::Null;
+        };
+        let old_name = word_at(&document.source, position);
+        let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+            return Value::Null;
+        };
+        if old_name.is_empty() || !valid_identifier(new_name) {
+            return Value::Null;
+        }
+        let mut changes = BTreeMap::<String, Vec<Value>>::new();
+        for (uri, range) in self.occurrences(&old_name) {
+            changes
+                .entry(uri)
+                .or_default()
+                .push(json!({"range": range, "newText": new_name}));
+        }
+        json!({"changes": changes})
+    }
+
+    fn document_highlights(&self, params: &Value) -> Value {
+        let Some((document, position)) = self.document_and_position(params) else {
+            return json!([]);
+        };
+        let word = word_at(&document.source, position);
+        if word.is_empty() {
+            return json!([]);
+        }
+        json!(
+            self.occurrences(&word)
+                .into_iter()
+                .filter(|(uri, _)| uri == &document.uri)
+                .map(|(_, range)| json!({"range": range, "kind": 1}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn document_symbols(&self, params: &Value) -> Value {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|document| document.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return json!([]);
+        };
+        let Some(document) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        json!(
+            document
+                .declarations
+                .iter()
+                .map(symbol_information)
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn workspace_symbols(&self, params: &Value) -> Value {
+        let query = params
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        json!(
+            self.all_declarations()
+                .into_iter()
+                .filter(|declaration| declaration.name.to_lowercase().contains(&query))
+                .map(|declaration| symbol_information(&declaration))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn formatting(&self, params: &Value) -> Value {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|document| document.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return Value::Null;
+        };
+        let Some(document) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let Ok(formatted) = pear_parser::format(&document.source) else {
+            return Value::Null;
+        };
+        if formatted == document.source.text {
+            return json!([]);
+        }
+        json!([{
+            "range": {
+                "start": {"line": 0, "character": 0},
+                "end": position_to_json(
+                    &document.source,
+                    document.source.position(document.source.text.len()).unwrap_or_default()
+                )
+            },
+            "newText": formatted
+        }])
+    }
+
+    fn semantic_tokens(&self, params: &Value) -> Value {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|document| document.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return Value::Null;
+        };
+        let Some(document) = self.documents.get(uri) else {
+            return Value::Null;
+        };
+        let declarations: HashSet<_> = document
+            .declarations
+            .iter()
+            .map(|declaration| json_range_to_tuple(&declaration.selection))
+            .collect();
+        let mut tokens = lexical_tokens(&document.source)
+            .into_iter()
+            .map(|token| {
+                let token_type = if declarations.contains(&token.range) {
+                    token.declaration_type
+                } else {
+                    token.kind
+                };
+                let start = document.source.position(token.start).unwrap_or_default();
+                let end = document.source.position(token.end).unwrap_or_default();
+                let start_character = utf16_column(&document.source, start);
+                let end_character = utf16_column(&document.source, end);
+                (
+                    start.line.saturating_sub(1),
+                    start_character,
+                    end_character - start_character,
+                    token_type,
+                    if declarations.contains(&token.range) {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        tokens.sort_by_key(|token| (token.0, token.1));
+        let mut data = Vec::with_capacity(tokens.len() * 5);
+        let (mut previous_line, mut previous_character) = (0, 0);
+        for (line, character, length, token_type, modifiers) in tokens {
+            let delta_line = line - previous_line;
+            let delta_character = if delta_line == 0 {
+                character - previous_character
+            } else {
+                character
+            };
+            data.extend([delta_line, delta_character, length, token_type, modifiers]);
+            previous_line = line;
+            previous_character = character;
+        }
+        json!({"data": data})
+    }
+
+    fn code_actions(&self, params: &Value) -> Value {
+        let Some(uri) = params
+            .get("textDocument")
+            .and_then(|document| document.get("uri"))
+            .and_then(Value::as_str)
+        else {
+            return json!([]);
+        };
+        let Some(document) = self.documents.get(uri) else {
+            return json!([]);
+        };
+        let requested = params
+            .get("context")
+            .and_then(|context| context.get("diagnostics"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        json!(document
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.edit.is_some())
+            .filter(|diagnostic| {
+                requested.is_empty()
+                    || requested.iter().any(|item| {
+                        item.get("code").and_then(Value::as_str) == Some(&diagnostic.code)
+                    })
+            })
+            .map(|diagnostic| {
+                json!({
+                    "title": format!("Apply suggestion: {}", diagnostic.edit.as_deref().unwrap_or_default()),
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostic_to_json(&document.source, diagnostic)],
+                    "edit": {
+                        "changes": {
+                            (uri): [{
+                                "range": span_to_range(&document.source, &diagnostic.span),
+                                "newText": diagnostic.edit
+                            }]
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>())
+    }
+
+    fn document_and_position<'a>(&'a self, params: &Value) -> Option<(&'a Document, Position)> {
+        let document = params.get("textDocument")?;
+        let uri = document.get("uri")?.as_str()?;
+        let position = params.get("position")?;
+        Some((
+            self.documents.get(uri)?,
+            Position {
+                line: position.get("line")?.as_u64()? as usize + 1,
+                column: position.get("character")?.as_u64()? as usize + 1,
+                offset: 0,
+            },
+        ))
+    }
+
+    fn all_declarations(&self) -> Vec<Declaration> {
+        self.documents
+            .values()
+            .flat_map(|document| document.declarations.clone())
+            .collect()
+    }
+
+    fn occurrences(&self, word: &str) -> Vec<(String, Value)> {
+        self.documents
+            .values()
+            .flat_map(|document| {
+                scan_identifier_occurrences(&document.source, word)
+                    .into_iter()
+                    .map(|range| (document.uri.clone(), range))
+            })
+            .collect()
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "capabilities": {
+            "textDocumentSync": 1,
+            "completionProvider": {"resolveProvider": false, "triggerCharacters": [".", ":"]},
+            "hoverProvider": true,
+            "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
+            "definitionProvider": true,
+            "referencesProvider": true,
+            "renameProvider": {"prepareProvider": false},
+            "documentHighlightProvider": true,
+            "documentSymbolProvider": true,
+            "workspaceSymbolProvider": true,
+            "documentFormattingProvider": true,
+            "semanticTokensProvider": {
+                "legend": {"tokenTypes": TOKEN_TYPES, "tokenModifiers": TOKEN_MODIFIERS},
+                "full": true
+            },
+            "codeActionProvider": {"codeActionKinds": ["quickfix"]}
+        },
+        "serverInfo": {"name": "pear-lsp", "version": env!("CARGO_PKG_VERSION")}
+    })
+}
+
+fn response(id: Option<Value>, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result})
+}
+
+fn diagnostics_notification(document: &Document) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": document.uri,
+            "version": document.version,
+            "diagnostics": document.diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.span.file == document.source.path)
+                .map(|diagnostic| diagnostic_to_json(&document.source, diagnostic))
+                .collect::<Vec<_>>()
+        }
+    })
+}
+
+fn diagnostic_to_json(source: &SourceFile, diagnostic: &Diagnostic) -> Value {
+    let severity = match diagnostic.severity {
+        pear_core::Severity::Error => 1,
+        pear_core::Severity::Warning => 2,
+        pear_core::Severity::Note => 3,
+    };
+    let mut message = diagnostic.message.clone();
+    if !diagnostic.notes.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&diagnostic.notes.join("\n"));
+    }
+    json!({
+        "range": span_to_range(source, &diagnostic.span),
+        "severity": severity,
+        "code": diagnostic.code,
+        "source": "pear",
+        "message": message
+    })
+}
+
+fn span_to_range(source: &SourceFile, span: &Span) -> Value {
+    json!({
+        "start": position_to_json(source, span.start),
+        "end": position_to_json(source, span.end)
+    })
+}
+
+fn position_to_json(source: &SourceFile, position: Position) -> Value {
+    json!({
+        "line": position.line.saturating_sub(1),
+        "character": utf16_column(source, position)
+    })
+}
+
+fn utf16_column(source: &SourceFile, position: Position) -> usize {
+    source
+        .line(position.line)
+        .unwrap_or_default()
+        .chars()
+        .take(position.column.saturating_sub(1))
+        .map(char::len_utf16)
+        .sum()
+}
+
+fn lsp_character_to_byte(source: &SourceFile, line: usize, character: usize) -> usize {
+    let line_text = source.line(line + 1).unwrap_or_default();
+    let line_start = source
+        .text
+        .split_inclusive('\n')
+        .take(line)
+        .map(str::len)
+        .sum::<usize>();
+    let mut utf16 = 0;
+    for (offset, ch) in line_text.char_indices() {
+        if utf16 >= character {
+            return line_start + offset;
+        }
+        utf16 += ch.len_utf16();
+    }
+    line_start + line_text.len()
+}
+
+fn word_at(source: &SourceFile, position: Position) -> String {
+    let cursor = lsp_character_to_byte(
+        source,
+        position.line.saturating_sub(1),
+        position.column.saturating_sub(1),
+    );
+    let text = &source.text;
+    let mut start = cursor.min(text.len());
+    let mut end = start;
+    while start > 0 {
+        let (index, ch) = text[..start]
+            .char_indices()
+            .next_back()
+            .unwrap_or((0, '\0'));
+        if !identifier_continue(ch) {
+            break;
+        }
+        start = index;
+    }
+    while end < text.len() {
+        let ch = text[end..].chars().next().unwrap_or('\0');
+        if !identifier_continue(ch) {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    text[start..end].to_owned()
+}
+
+fn word_prefix_at(source: &SourceFile, position: Position) -> String {
+    let cursor = lsp_character_to_byte(
+        source,
+        position.line.saturating_sub(1),
+        position.column.saturating_sub(1),
+    )
+    .min(source.text.len());
+    let mut start = cursor;
+    while start > 0 {
+        let (index, ch) = source.text[..start]
+            .char_indices()
+            .next_back()
+            .unwrap_or((0, '\0'));
+        if !identifier_continue(ch) {
+            break;
+        }
+        start = index;
+    }
+    source.text[start..cursor].to_owned()
+}
+
+fn signature_parameters(detail: &str) -> Vec<String> {
+    let Some((_, rest)) = detail.split_once('(') else {
+        return vec![];
+    };
+    let Some((params, _)) = rest.split_once(')') else {
+        return vec![];
+    };
+    if params.trim().is_empty() {
+        return vec![];
+    }
+    params.split(", ").map(str::to_owned).collect()
+}
+
+fn call_context(source: &SourceFile, position: Position) -> Option<(String, usize)> {
+    let cursor = lsp_character_to_byte(
+        source,
+        position.line.saturating_sub(1),
+        position.column.saturating_sub(1),
+    )
+    .min(source.text.len());
+    let prefix = &source.text[..cursor];
+    let open = prefix.rfind('(')?;
+    let callee_end = prefix[..open].trim_end().len();
+    let callee_start = prefix[..callee_end]
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| identifier_continue(*ch))
+        .last()
+        .map(|(index, _)| index)
+        .unwrap_or(callee_end);
+    let callee = prefix[callee_start..callee_end].to_owned();
+    let active = prefix[open + 1..].chars().filter(|ch| *ch == ',').count();
+    (!callee.is_empty()).then_some((callee, active))
+}
+
+fn valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+        && !KEYWORDS.contains(&name)
+}
+
+fn symbol_information(declaration: &Declaration) -> Value {
+    json!({
+        "name": declaration.name,
+        "kind": declaration.kind,
+        "location": {
+            "uri": declaration.uri,
+            "range": declaration.selection
+        },
+        "containerName": declaration.container
+    })
+}
+
+fn collect_declarations(uri: &str, source: &SourceFile, program: &Program) -> Vec<Declaration> {
+    let mut declarations = vec![];
+    collect_statements(uri, source, &program.statements, None, &mut declarations);
+    declarations
+}
+
+fn collect_statements(
+    uri: &str,
+    source: &SourceFile,
+    statements: &[Stmt],
+    container: Option<&str>,
+    declarations: &mut Vec<Declaration>,
+) {
+    for statement in statements {
+        match &statement.kind {
+            StmtKind::Function(function) => {
+                add_declaration(
+                    uri,
+                    source,
+                    &function.name,
+                    function_signature(function),
+                    3,
+                    &function.span,
+                    container,
+                    declarations,
+                );
+                for parameter in &function.parameters {
+                    add_declaration(
+                        uri,
+                        source,
+                        &parameter.name,
+                        parameter_detail(parameter),
+                        6,
+                        &parameter.span,
+                        Some(&function.name),
+                        declarations,
+                    );
+                }
+                if let Some(body) = &function.body {
+                    collect_block(uri, source, body, Some(&function.name), declarations);
+                }
+            }
+            StmtKind::Type(declaration) => {
+                add_declaration(
+                    uri,
+                    source,
+                    &declaration.name,
+                    format!(
+                        "type {} = {}",
+                        declaration.name,
+                        type_name(&declaration.target)
+                    ),
+                    7,
+                    &statement.span,
+                    container,
+                    declarations,
+                );
+            }
+            StmtKind::Class(class) => {
+                add_declaration(
+                    uri,
+                    source,
+                    &class.name,
+                    format!("class {}", class.name),
+                    5,
+                    &statement.span,
+                    container,
+                    declarations,
+                );
+                for field in &class.fields {
+                    add_declaration(
+                        uri,
+                        source,
+                        &field.name,
+                        format!("{}: {}", field.name, type_name(&field.annotation)),
+                        10,
+                        &field.span,
+                        Some(&class.name),
+                        declarations,
+                    );
+                }
+                for method in &class.methods {
+                    collect_function(uri, source, method, Some(&class.name), declarations);
+                }
+                if let Some(constructor) = &class.constructor {
+                    collect_function(uri, source, constructor, Some(&class.name), declarations);
+                }
+                if let Some(destructor) = &class.destructor {
+                    collect_function(uri, source, destructor, Some(&class.name), declarations);
+                }
+            }
+            StmtKind::Effect(effect) => {
+                add_declaration(
+                    uri,
+                    source,
+                    &effect.name,
+                    format!("effect {}", effect.name),
+                    5,
+                    &statement.span,
+                    container,
+                    declarations,
+                );
+                for operation in &effect.operations {
+                    collect_function(uri, source, operation, Some(&effect.name), declarations);
+                }
+            }
+            StmtKind::Import(import) => {
+                if let Some(alias) = &import.alias {
+                    add_declaration(
+                        uri,
+                        source,
+                        alias,
+                        format!("module {} as {alias}", import.module),
+                        9,
+                        &statement.span,
+                        container,
+                        declarations,
+                    );
+                } else {
+                    for name in &import.names {
+                        add_declaration(
+                            uri,
+                            source,
+                            name,
+                            format!("import {}.{}", import.module, name),
+                            9,
+                            &statement.span,
+                            container,
+                            declarations,
+                        );
+                    }
+                }
+            }
+            StmtKind::ValuePrototype { name, .. } => {
+                add_declaration(
+                    uri,
+                    source,
+                    name,
+                    format!("prototype {name}"),
+                    13,
+                    &statement.span,
+                    container,
+                    declarations,
+                );
+            }
+            StmtKind::TypePrototype {
+                methods, target, ..
+            } => {
+                for method in methods {
+                    collect_function(uri, source, method, Some(&type_name(target)), declarations);
+                }
+            }
+            StmtKind::Binding {
+                pattern,
+                annotation,
+                ..
+            } => {
+                let detail = annotation
+                    .as_ref()
+                    .map(type_name)
+                    .unwrap_or_else(|| "local value".into());
+                collect_pattern(uri, source, pattern, &detail, container, declarations);
+            }
+            StmtKind::For { pattern, body, .. } => {
+                collect_pattern(uri, source, pattern, "loop value", container, declarations);
+                collect_block(uri, source, body, container, declarations);
+            }
+            StmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_block(uri, source, then_block, container, declarations);
+                if let Some(block) = else_block {
+                    collect_block(uri, source, block, container, declarations);
+                }
+            }
+            StmtKind::Repeat { body, .. }
+            | StmtKind::While { body, .. }
+            | StmtKind::Scope(body)
+            | StmtKind::Provide { body, .. } => {
+                collect_block(uri, source, body, container, declarations);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_function(
+    uri: &str,
+    source: &SourceFile,
+    function: &ast::FunctionDecl,
+    container: Option<&str>,
+    declarations: &mut Vec<Declaration>,
+) {
+    add_declaration(
+        uri,
+        source,
+        &function.name,
+        function_signature(function),
+        3,
+        &function.span,
+        container,
+        declarations,
+    );
+    for parameter in &function.parameters {
+        add_declaration(
+            uri,
+            source,
+            &parameter.name,
+            parameter_detail(parameter),
+            6,
+            &parameter.span,
+            Some(&function.name),
+            declarations,
+        );
+    }
+    if let Some(body) = &function.body {
+        collect_block(uri, source, body, Some(&function.name), declarations);
+    }
+}
+
+fn collect_block(
+    uri: &str,
+    source: &SourceFile,
+    block: &Block,
+    container: Option<&str>,
+    declarations: &mut Vec<Declaration>,
+) {
+    collect_statements(uri, source, &block.statements, container, declarations);
+}
+
+fn collect_pattern(
+    uri: &str,
+    source: &SourceFile,
+    pattern: &Pattern,
+    detail: &str,
+    container: Option<&str>,
+    declarations: &mut Vec<Declaration>,
+) {
+    match &pattern.kind {
+        PatternKind::Name(name) => add_declaration(
+            uri,
+            source,
+            name,
+            detail.into(),
+            6,
+            &pattern.span,
+            container,
+            declarations,
+        ),
+        PatternKind::Tuple(items)
+        | PatternKind::Variant {
+            arguments: items, ..
+        } => {
+            for item in items {
+                collect_pattern(uri, source, item, detail, container, declarations);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_declaration(
+    uri: &str,
+    source: &SourceFile,
+    name: &str,
+    detail: String,
+    kind: u32,
+    span: &Span,
+    container: Option<&str>,
+    declarations: &mut Vec<Declaration>,
+) {
+    if let Some(range) = find_name_range(source, span, name) {
+        declarations.push(Declaration {
+            name: name.to_owned(),
+            detail,
+            kind,
+            uri: uri.to_owned(),
+            selection: range,
+            container: container.map(str::to_owned),
+        });
+    }
+}
+
+fn find_name_range(source: &SourceFile, span: &Span, name: &str) -> Option<Value> {
+    let start = span.start.offset.min(source.text.len());
+    let end = span.end.offset.min(source.text.len());
+    let slice = source.text.get(start..end)?;
+    let offset = slice.find(name)?;
+    let start = start + offset;
+    let end = start + name.len();
+    Some(span_to_range(source, &source.span(start, end).ok()?))
+}
+
+fn function_signature(function: &ast::FunctionDecl) -> String {
+    let params = function
+        .parameters
+        .iter()
+        .map(|parameter| {
+            let mode = match parameter.mode {
+                ast::Ownership::Ref => "",
+                ast::Ownership::Mut => "mut ",
+                ast::Ownership::Take => "take ",
+            };
+            match &parameter.annotation {
+                Some(annotation) => format!("{mode}{}: {}", parameter.name, type_name(annotation)),
+                None => format!("{mode}{}", parameter.name),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let result = function
+        .return_type
+        .as_ref()
+        .map(type_name)
+        .unwrap_or_else(|| "Unit".into());
+    format!("fn {}({params}) -> {result}", function.name)
+}
+
+fn format_function_type(name: &str, function: &FunctionType) -> String {
+    let parameters = function
+        .parameters
+        .iter()
+        .map(|parameter| {
+            let mode = match parameter.mode {
+                ast::Ownership::Ref => "",
+                ast::Ownership::Mut => "mut ",
+                ast::Ownership::Take => "take ",
+            };
+            format!("{mode}{}: {}", parameter.name, parameter.ty)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("fn {name}({parameters}) -> {}", function.returns)
+}
+
+fn parameter_detail(parameter: &ast::Parameter) -> String {
+    match &parameter.annotation {
+        Some(annotation) => format!("{}: {}", parameter.name, type_name(annotation)),
+        None => format!("{}: <inferred>", parameter.name),
+    }
+}
+
+fn type_name(ty: &TypeExpr) -> String {
+    if ty.arguments.is_empty() {
+        ty.name.clone()
+    } else {
+        format!(
+            "{}[{}]",
+            ty.name,
+            ty.arguments
+                .iter()
+                .map(type_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn index_directory(path: &Path, depth: usize, documents: &mut HashMap<String, Document>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || matches!(name, "target" | "node_modules" | "vendor") {
+                continue;
+            }
+            index_directory(&path, depth + 1, documents);
+        } else if file_type.is_file() && path.extension().is_some_and(|extension| extension == "pr")
+        {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let uri = path_to_uri(&path);
+            documents.insert(uri.clone(), Document::new(uri, text, None, false, &[]));
+        }
+    }
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let encoded = uri.strip_prefix("file://")?;
+    let mut decoded = percent_decode(encoded)?;
+    if cfg!(windows) {
+        if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+            decoded.remove(0);
+        }
+        decoded = decoded.replace('/', "\\");
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    };
+    let path = if cfg!(windows) && !path.starts_with('/') {
+        format!("/{path}")
+    } else {
+        path
+    };
+    let mut uri = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = *bytes.get(index + 1)?;
+            let low = *bytes.get(index + 2)?;
+            decoded.push((hex(high)? << 4) | hex(low)?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn identifier_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+#[derive(Clone)]
+struct LexicalToken {
+    start: usize,
+    end: usize,
+    kind: usize,
+    declaration_type: usize,
+    range: (usize, usize, usize, usize),
+}
+
+fn lexical_tokens(source: &SourceFile) -> Vec<LexicalToken> {
+    let bytes = source.text.as_bytes();
+    let mut tokens = vec![];
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &source.text[index..];
+        let ch = rest.chars().next().unwrap_or('\0');
+        if ch.is_whitespace() {
+            index += ch.len_utf8();
+            continue;
+        }
+        let start = index;
+        let (kind, declaration_type);
+        if rest.starts_with("//") {
+            index = source.text[index..]
+                .find('\n')
+                .map_or(bytes.len(), |offset| index + offset);
+            kind = 8;
+            declaration_type = kind;
+        } else if rest.starts_with("/*") {
+            index += 2;
+            let mut depth = 1;
+            while index < bytes.len() && depth > 0 {
+                if source.text[index..].starts_with("/*") {
+                    depth += 1;
+                    index += 2;
+                } else if source.text[index..].starts_with("*/") {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += source.text[index..]
+                        .chars()
+                        .next()
+                        .unwrap_or('\0')
+                        .len_utf8();
+                }
+            }
+            kind = 8;
+            declaration_type = kind;
+        } else if ch == '"' {
+            index += 1;
+            while index < bytes.len() {
+                let next = source.text[index..].chars().next().unwrap_or('\0');
+                index += next.len_utf8();
+                if next == '\\' && index < bytes.len() {
+                    index += source.text[index..]
+                        .chars()
+                        .next()
+                        .unwrap_or('\0')
+                        .len_utf8();
+                } else if next == '"' {
+                    break;
+                }
+            }
+            kind = 7;
+            declaration_type = kind;
+        } else if ch.is_ascii_digit() {
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let next = source.text[index..].chars().next().unwrap_or('\0');
+                if !next.is_ascii_alphanumeric() && next != '_' && next != '.' {
+                    break;
+                }
+                index += next.len_utf8();
+            }
+            kind = 6;
+            declaration_type = kind;
+        } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let next = source.text[index..].chars().next().unwrap_or('\0');
+                if !identifier_continue(next) {
+                    break;
+                }
+                index += next.len_utf8();
+            }
+            let word = &source.text[start..index];
+            kind = if KEYWORDS.contains(&word) {
+                0
+            } else if word.chars().next().is_some_and(char::is_uppercase) {
+                1
+            } else if source.text[index..].trim_start().starts_with('(') {
+                2
+            } else {
+                3
+            };
+            declaration_type = kind;
+        } else {
+            index += ch.len_utf8();
+            tokens.push(make_lexical_token(source, start, index, 9, 9));
+            continue;
+        }
+        tokens.push(make_lexical_token(
+            source,
+            start,
+            index,
+            kind,
+            declaration_type,
+        ));
+    }
+    tokens
+}
+
+fn make_lexical_token(
+    source: &SourceFile,
+    start: usize,
+    end: usize,
+    kind: usize,
+    declaration_type: usize,
+) -> LexicalToken {
+    let start_position = source.position(start).unwrap_or_default();
+    let end_position = source.position(end).unwrap_or_default();
+    LexicalToken {
+        start,
+        end,
+        kind,
+        declaration_type,
+        range: (
+            start_position.line.saturating_sub(1),
+            utf16_column(source, start_position).saturating_sub(1),
+            end_position.line.saturating_sub(1),
+            utf16_column(source, end_position).saturating_sub(1),
+        ),
+    }
+}
+
+fn json_range_to_tuple(range: &Value) -> (usize, usize, usize, usize) {
+    (
+        range
+            .pointer("/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize,
+        range
+            .pointer("/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize,
+        range
+            .pointer("/end/line")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize,
+        range
+            .pointer("/end/character")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as usize,
+    )
+}
+
+fn scan_identifier_occurrences(source: &SourceFile, target: &str) -> Vec<Value> {
+    lexical_tokens(source)
+        .into_iter()
+        .filter(|token| token.kind == 2 || token.kind == 3 || token.kind == 1)
+        .filter(|token| source.text.get(token.start..token.end) == Some(target))
+        .map(|token| {
+            span_to_range(
+                source,
+                &source.span(token.start, token.end).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(server: &mut Server, id: u64, method: &str, params: Value) -> Value {
+        server
+            .handle(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .into_iter()
+            .find(|message| message.get("id").is_some())
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn initialization_advertises_language_features() {
+        let mut server = Server::default();
+        let result = request(&mut server, 1, "initialize", json!({}));
+        let capabilities = &result["result"]["capabilities"];
+        assert_eq!(capabilities["textDocumentSync"], 1);
+        assert_eq!(capabilities["hoverProvider"], true);
+        assert_eq!(capabilities["renameProvider"]["prepareProvider"], false);
+        assert_eq!(capabilities["semanticTokensProvider"]["full"], true);
+    }
+
+    #[test]
+    fn open_document_publishes_parser_errors() {
+        let mut server = Server::default();
+        let messages = server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": "file:///tmp/pear-lsp-test.pr",
+                "version": 1,
+                "text": "fn broken( {"
+            }}
+        }));
+        assert_eq!(messages.len(), 1);
+        assert!(
+            !messages[0]["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn open_document_publishes_type_errors() {
+        let mut server = Server::default();
+        let messages = server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": "file:///tmp/pear-lsp-type-error.pr",
+                "version": 1,
+                "text": "fn broken() -> Bool { return 1 }"
+            }}
+        }));
+        assert!(
+            messages[0]["params"]["diagnostics"]
+                .as_array()
+                .is_some_and(|diagnostics| !diagnostics.is_empty())
+        );
+    }
+
+    #[test]
+    fn completion_and_hover_use_parsed_declarations() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-test.pr";
+        server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": uri,
+                "version": 1,
+                "text": "fn greet(name: String) -> String { return name }\ngre\nlo"
+            }}
+        }));
+        let completion = request(
+            &mut server,
+            2,
+            "textDocument/completion",
+            json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": 1, "character": 3}
+            }),
+        );
+        assert!(
+            completion["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == "greet")
+        );
+        let builtin_completion = request(
+            &mut server,
+            9,
+            "textDocument/completion",
+            json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": 2, "character": 2}
+            }),
+        );
+        assert!(
+            builtin_completion["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == "log")
+        );
+        let hover = request(
+            &mut server,
+            3,
+            "textDocument/hover",
+            json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": 0, "character": 4}
+            }),
+        );
+        assert!(
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("fn greet(name: String) -> String")
+        );
+    }
+
+    #[test]
+    fn formatting_uses_the_pear_formatter() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-test.pr";
+        server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": uri,
+                "version": 1,
+                "text": "fn main(){log(1)}"
+            }}
+        }));
+        let result = request(
+            &mut server,
+            4,
+            "textDocument/formatting",
+            json!({
+                "textDocument": {"uri": uri},
+                "options": {"tabSize": 2, "insertSpaces": true}
+            }),
+        );
+        assert!(
+            result["result"][0]["newText"]
+                .as_str()
+                .unwrap()
+                .contains("fn main() {")
+        );
+    }
+
+    #[test]
+    fn definition_references_and_rename_cover_the_workspace_text() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-test.pr";
+        let text = "fn pear() -> Nat { return 1 }\nfn call() -> Nat { return pear() }";
+        server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "version": 1, "text": text}}
+        }));
+        let cursor = text.lines().nth(1).unwrap().find("pear").unwrap() + 1;
+        let position = json!({"line": 1, "character": cursor});
+        let definition = request(
+            &mut server,
+            5,
+            "textDocument/definition",
+            json!({"textDocument": {"uri": uri}, "position": position}),
+        );
+        assert_eq!(definition["result"]["uri"], uri);
+
+        let references = request(
+            &mut server,
+            6,
+            "textDocument/references",
+            json!({
+                "textDocument": {"uri": uri},
+                "position": position,
+                "context": {"includeDeclaration": true}
+            }),
+        );
+        assert_eq!(references["result"].as_array().unwrap().len(), 2);
+
+        let rename = request(
+            &mut server,
+            7,
+            "textDocument/rename",
+            json!({
+                "textDocument": {"uri": uri},
+                "position": position,
+                "newName": "fruit"
+            }),
+        );
+        assert_eq!(
+            rename["result"]["changes"][uri].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn document_symbols_use_utf16_positions() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-unicode.pr";
+        server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": uri,
+                "version": 1,
+                "text": "// 🍐\nfn pear() -> Nat { return 1 }"
+            }}
+        }));
+        let symbols = request(
+            &mut server,
+            8,
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+        );
+        assert_eq!(
+            symbols["result"][0]["location"]["range"]["start"]["line"],
+            1
+        );
+        assert_eq!(
+            symbols["result"][0]["location"]["range"]["start"]["character"], 3,
+            "{symbols}"
+        );
+    }
+
+    #[test]
+    fn lsp_framing_round_trips_json_messages() {
+        let expected = json!({"jsonrpc": "2.0", "id": 9, "result": "ok"});
+        let mut wire = vec![];
+        write_message(&mut wire, &expected).unwrap();
+        let mut input = io::Cursor::new(wire);
+        assert_eq!(read_message(&mut input).unwrap(), Some(expected));
+        assert_eq!(read_message(&mut input).unwrap(), None);
+    }
+
+    #[test]
+    fn file_uris_round_trip_encoded_paths() {
+        let path = PathBuf::from("/tmp/pear source.pr");
+        let uri = path_to_uri(&path);
+        assert_eq!(uri, "file:///tmp/pear%20source.pr");
+        assert_eq!(uri_to_path(&uri), Some(path));
+    }
+}

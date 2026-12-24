@@ -1,0 +1,30 @@
+{
+  "checks": {
+    "pear-lsp-tests": {
+      "command": "cargo test -p pear-lsp",
+      "expect": "The Pear language-server protocol, parsing diagnostics, completion, hover, navigation, references, rename, formatting and Unicode ranges pass their focused tests.",
+      "paths": ["crates/pear-lsp/**", "crates/pear-core/**", "crates/pear-parser/**", "crates/pear-checker/**"],
+      "covers": ["pear-editor"]
+    },
+    "pear-lsp-style": {
+      "command": "cargo fmt -p pear-lsp -- --check",
+      "expect": "All Pear language-server Rust source follows workspace formatting.",
+      "paths": ["crates/pear-lsp/**"],
+      "covers": ["pear-editor"]
+    },
+    "vscode-extension": {
+      "command": "cd editors/vscode && npm ci && npm audit && node --check client/extension.js && npm run package -- --out /tmp/pear-language.vsix",
+      "expect": "The VS Code client parses, dependencies have no known npm advisories, and vsce produces an installable extension package.",
+      "paths": ["editors/vscode/**"],
+      "covers": ["pear-editor"]
+    }
+  },
+  "behaviours": {
+    "pear-editor": {
+      "description": "Provide Pear syntax highlighting and language-server editor features in Visual Studio Code.",
+      "paths": ["crates/pear-lsp/**", "editors/vscode/**", "README.md"],
+      "entry": "pear-lsp stdio server and editors/vscode extension",
+      "guide": ".groundwork/guides/vscode.md#journey"
+    }
+  }
+}

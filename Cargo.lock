@@ -161,6 +161,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pear-lsp"
+version = "0.1.0"
+dependencies = [
+ "pear-checker",
+ "pear-core",
+ "pear-parser",
+ "serde_json",
+]
+
+[[package]]
 name = "pear-parser"
 version = "0.1.0"
 dependencies = [
