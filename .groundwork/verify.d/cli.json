@@ -34,8 +34,8 @@
   },
   "behaviours": {
     "pear-cli": {
-      "description": "Inspect macro expansions, run imported Pear tests and pass program arguments through the checked CLI pipeline with proof gates.",
-      "paths": ["crates/pear-cli/**", "crates/pear-checker/src/macros.rs", "stdlib/std/testing.pr", "stdlib/std/cli.pr"],
+      "description": "Inspect macro expansions, run imported Pear tests and pass arguments, streamed input, exit codes and native calls through the checked CLI pipeline with proof gates.",
+      "paths": ["crates/pear-cli/**", "crates/pear-checker/src/macros.rs", "stdlib/std/testing.pr", "stdlib/std/cli.pr", "stdlib/std/native.pr"],
       "entry": "pear check, expand, test, run, compile, lint, fmt",
       "guide": ".groundwork/guides/cli.md#commands"
     },

@@ -9,7 +9,8 @@ You can use the methods in the prelude without an import.
 | Area | Pear source |
 | --- | --- |
 | Int, Nat, Bool, String, and DateTime values | [prelude.pr](../stdlib/prelude.pr) |
-| Program arguments | [cli.pr](../stdlib/std/cli.pr) |
+| Program arguments, standard input and exit status | [cli.pr](../stdlib/std/cli.pr) |
+| Native library calls | [native.pr](../stdlib/std/native.pr) |
 | Terminal input and output | [terminal.pr](../stdlib/std/terminal.pr) |
 | Native windows and controls | [desktop.pr](../stdlib/std/desktop.pr) |
 | Child processes | [process.pr](../stdlib/std/process.pr) |
@@ -55,10 +56,28 @@ The tables below show the success type and the error type separately.
 `std.cli.args() -> List[String]` returns the program arguments in order.
 It omits the program name. See [Write a command-line tool](cli-programs.md).
 
+Use these calls in the main task. Each can fail with `std.cli.CliError`.
+
+| Call | Result |
+| --- | --- |
+| `cli.read_stdin(limit: Nat = 65536) -> Bytes` | Read up to `limit` bytes (1 through 16777216). A short read is not EOF. |
+| `cli.read_line() -> String` | Read one UTF-8 line, including its line ending if present. Limit: 16 MiB including the ending. |
+| `cli.set_exit_code(code: Nat)` | Set the status for normal completion to 0 through 255. Execution continues. |
+
+Both readers return an empty value at EOF. They share a buffer. See
+[streaming](cli-programs.md#stream-standard-input) for error and buffering rules.
+
 Use `import std.testing.{assert, test}`. Put `@test` before a test function.
 `std.testing.assert(condition: Bool, message: String = "assertion failed")`
 returns `Unit` or fails with `std.testing.AssertionError`.
 Use `try assert(condition)` to report failure to the [test runner](testing.md).
+
+## Native libraries
+
+`std.native.call(library: String, operation: String, input: Bytes) -> Bytes`
+fails with `std.native.NativeError`. It calls a trusted, host-enabled
+[C adapter](cli-programs.md#call-a-native-library) from the main task on Linux
+and macOS. WASI reports a capability error. This is not a sandbox.
 
 ## Terminal
 
@@ -88,7 +107,7 @@ See [the terminal counter](../examples/ui/terminal.pr).
 
 Use `import std.desktop as desk`. Use the main task for all window operations.
 Each call can fail with `DesktopError`. A window has one owner.
-Pear does not expose native pointers or a general native call interface.
+Window handles do not expose native pointers.
 
 ```pear
 import std.desktop as desk

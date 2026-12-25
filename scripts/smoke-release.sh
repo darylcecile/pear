@@ -22,6 +22,8 @@ fi
 test -s "$toolkit/lib/libpear_runtime.a"
 test -s "$toolkit/share/pear/runtime/pear_runtime.c"
 test -s "$toolkit/share/pear/runtime/pear_process.c"
+test -s "$toolkit/share/pear/runtime/pear_cli.c"
+test -s "$toolkit/share/pear/runtime/pear_native.h"
 test -s "$toolkit/share/pear/runtime/pear_regex.c"
 test -s "$toolkit/share/pear/runtime/pear_captures.c"
 test -s "$toolkit/share/pear/runtime/pear_unicode.c"

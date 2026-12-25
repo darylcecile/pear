@@ -1,0 +1,12 @@
+import std.cli as cli
+import std.data as data
+import std.native as native
+
+while true {
+  let line = try cli.read_line()
+  if line.is_empty() {
+    break
+  }
+  let result = try native.call("JQ", "compact", line.bytes())
+  log(try data.text(result))
+}

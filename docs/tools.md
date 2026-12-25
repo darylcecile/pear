@@ -90,6 +90,10 @@ Do not infer proof success from an empty diagnostic list.
 | 3 | A tool or file operation failed. |
 | 4 | The program or a test failed during execution. |
 
+`pear run` also passes through a [program-selected exit code](cli-programs.md#output-and-exit-status)
+from 0 through 255. In JSON, `execution.runtime_failed` is false when the
+program completed normally, even if it selected a nonzero code.
+
 ## Backend tools
 
 Use `LLVM_SYS_201_PREFIX` when building against LLVM outside the normal paths.

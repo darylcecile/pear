@@ -71,6 +71,8 @@ fn execute(command: &mut Command) -> Result<std::process::Output> {
 const RUNTIME_FILES: &[&str] = &[
     "pear_runtime.h",
     "pear_runtime.c",
+    "pear_cli.c",
+    "pear_native.h",
     "pear_process.c",
     "pear_regex.c",
     "pear_captures.c",

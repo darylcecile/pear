@@ -20,7 +20,7 @@ save_evidence() {
 trap save_evidence EXIT
 cc=${PEAR_RUNTIME_CC:-gcc}
 common=(-std=c11 -O0 -g -Wall -Wextra -Werror -pthread)
-libraries=(-lcurl -lcrypto -lm -pthread)
+libraries=(-lcurl -lcrypto -lm -pthread -ldl)
 run_build() {
   printf 'command:' >> "$cache/build.log"
   printf ' %q' "$@" >> "$cache/build.log"
@@ -31,6 +31,7 @@ run_build() {
   return "$status"
 }
 run_build "$cc" --version
+run_build "$cc" "${common[@]}" -shared -fPIC "$root/runtime/tests/native_adapter.c" -o "$cache/adapter.so"
 run_build "$cc" "${common[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer \
   "$root/runtime/tests/runtime_test.c" -o "$cache/sanitized" "${libraries[@]}"
 nm -g --defined-only "$cache/sanitized" > "$cache/symbols.txt"
@@ -46,16 +47,16 @@ if (missing.length) process.exit(1);
 (
   cd "$cache"
   ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$root/runtime/tests/lsan.supp" \
-    ./sanitized > sanitizer.log 2>&1
+    ./sanitized --adapter "$cache/adapter.so" > sanitizer.log 2>&1
 )
 run_build "$cc" "${common[@]}" -fsanitize=thread "$root/runtime/tests/runtime_test.c" \
     -o "$cache/thread-sanitized" "${libraries[@]}"
-(cd "$cache" && ./thread-sanitized > tsan.log 2>&1)
+(cd "$cache" && ./thread-sanitized --adapter "$cache/adapter.so" > tsan.log 2>&1)
 run_build "$cc" "${common[@]}" --coverage "$root/runtime/tests/runtime_test.c" \
   -o "$cache/coverage" "${libraries[@]}"
 (
   cd "$cache"
-  ./coverage > tests.log 2>&1
+  ./coverage --adapter "$cache/adapter.so" > tests.log 2>&1
   gcov -b -c -j -o coverage-runtime_test.gcno "$root/runtime/pear_runtime.c" > gcov.log
 )
 node "$root/.groundwork/scripts/runtime-coverage.mjs" "$root" "$cache/pear_runtime.gcov.json.gz" "$cache/coverage.json" | tee "$cache/report.txt"

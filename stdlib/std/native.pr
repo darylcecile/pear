@@ -1,0 +1,11 @@
+module std.native
+#runtime.bindings.native
+
+export class NativeError {
+  construct(message: String) {
+  }
+}
+
+export fn call(library: String, operation: String, input: Bytes) -> Bytes fails NativeError {
+  try runtime.call(library, operation, input)
+}

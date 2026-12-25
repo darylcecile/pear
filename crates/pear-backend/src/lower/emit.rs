@@ -851,11 +851,21 @@ impl Emitter<'_, '_> {
                     values.len()
                 )))
             }
-            ExprKind::Try(value) => {
-                let value = self.expr(value)?;
+            ExprKind::Try(operand) => {
+                let value = self.expr(operand)?;
                 self.line(format!("if(!pear_result_is_ok(ctx,{})){{", value.code));
                 self.return_value(value.clone(), false);
                 self.line("}");
+                // A call returns a fresh owner. Move its buffer through `try`;
+                // named results can be read again and still need the copy below.
+                if matches!(operand.kind, ExprKind::Call { .. })
+                    && matches!(
+                        self.catalog.checked.types.get(&expression.id),
+                        Some(Type::Bytes | Type::String)
+                    )
+                {
+                    return Ok(self.owned(format!("pear_result_take(ctx,{})", value.code)));
+                }
                 Ok(self.owned(format!(
                     "pear_is_copyable(pear_result_value(ctx,{0}))?\
                      pear_clone(ctx,pear_result_value(ctx,{0})):pear_result_take(ctx,{0})",

@@ -8,7 +8,8 @@ standard module does not depend on the working directory or a checkout.
 
 | Source | Native boundary |
 | --- | --- |
-| [`std.cli`](std/cli.pr) | UTF-8 arguments for this execution |
+| [`std.cli`](std/cli.pr) | Arguments, streamed standard input and program exit status |
+| [`std.native`](std/native.pr) | Host-enabled C adapters on Linux and macOS |
 | [`std.terminal`](std/terminal.pr) | Flushed output, terminal dimensions and single-character input |
 | [`std.desktop`](std/desktop.pr) | Owned native windows, layouts, controls and events on GTK 3 or AppKit |
 | [`std.process`](std/process.pr) | Direct child commands and explicit shell execution on Linux and macOS |

@@ -71,6 +71,7 @@ PearContext *pear_context_new(void);
 PearContext *pear_context_new_with_args(size_t count, const char *const *args);
 void pear_context_free(PearContext *context);
 int pear_context_failed(const PearContext *context);
+int pear_exit_code(const PearContext *context);
 const char *pear_context_error(const PearContext *context);
 void pear_fail(PearContext *context, const char *message);
 /* Output streams are context-local and inherited by child tasks. NULL uses the

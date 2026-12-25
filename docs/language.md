@@ -797,7 +797,8 @@ for signatures, failure types, ownership and target limits.
 
 | Need | Module |
 | --- | --- |
-| Read arguments after `pear run main.pr --` | [`std.cli`](cli-programs.md) |
+| Read arguments, stream stdin or set the exit code | [`std.cli`](cli-programs.md) |
+| Call a host-enabled C adapter | [`std.native`](cli-programs.md#call-a-native-library) |
 | Run an executable or a shell command | [`std.process`](cli-programs.md#run-a-child-process) |
 | Check an assertion in a test | [`std.testing`](testing.md) |
 | Read or write text, list paths, create directories | [`std.files`](standard-library.md#filesystem) |

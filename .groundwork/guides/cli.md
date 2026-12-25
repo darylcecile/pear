@@ -24,6 +24,8 @@ Diagnostics come from `Diagnostic::to_json` and `Diagnostic::render`.
 Proof status is not a diagnostic string. JSON has a separate `proofs` array.
 Exit codes are 0 success, 1 rejected source or failed formatting check,
 2 usage error, 3 tool or I/O failure, and 4 a failed executed program.
+Normal `pear run` completion passes through a `std.cli.set_exit_code` status.
+Check `execution.runtime_failed` in JSON to distinguish the two cases.
 
 The CLI first asks the verifier cache for reusable checked output.
 The checker must actually skip a query before reporting reuse.

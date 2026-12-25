@@ -28,7 +28,7 @@ pub(crate) fn symbol(name: &str) -> String {
 }
 
 pub(crate) fn finish_source() -> &'static str {
-    "int pear_finish(PearContext *ctx,PearValue *out){\
+    "int pear_finish(PearContext *ctx,PearValue *out,int *failed){\
      int reported=pear_tag(out)==PEAR_RESULT&&!pear_result_is_ok(ctx,out);\
      int status=reported;\
      if(reported)pear_report_error(ctx,pear_result_value(ctx,out));\
@@ -38,6 +38,8 @@ pub(crate) fn finish_source() -> &'static str {
          PearValue *e=pear_string(m,strlen(m));pear_report_error(ctx,e);pear_drop(ctx,e);\
        }status=1;\
      }\
+     if(failed)*failed=status;\
+     if(!status)status=pear_exit_code(ctx);\
      pear_context_free(ctx);return status;}\n"
 }
 
@@ -111,11 +113,11 @@ impl Lowered {
             "int main(int argc,char **argv) {\n\
              PearContext *ctx=pear_context_new_with_args(argc>1?argc-1:0,argc>1?(const char *const *)(argv+1):NULL);\n\
              if(!ctx){fputs(\"cannot allocate runtime context\\n\",stderr);return 1;}\n\
-             if(pear_context_failed(ctx))return pear_finish(ctx,NULL);\n",
+             if(pear_context_failed(ctx))return pear_finish(ctx,NULL,NULL);\n",
         );
         source.push_str(&self.registrations(false));
         source.push_str(
-            "PearValue *out=pear_call(ctx,\"__pear_entry\",0,NULL);\nreturn pear_finish(ctx,out);\n}\n",
+            "PearValue *out=pear_call(ctx,\"__pear_entry\",0,NULL);\nreturn pear_finish(ctx,out,NULL);\n}\n",
         );
         source
     }
