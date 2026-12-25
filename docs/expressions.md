@@ -268,6 +268,27 @@ Here `add` captures `base`. Keep captured owners alive while the closure
 needs them. Storing a closure in a field does not end its borrows.
 Do not return a closure that borrows a local value.
 
+You can specify a function type. The type is optional for a local value.
+Pass the name `add` to give another function the operation.
+Use `add(1)` to do the operation now.
+
+```pear
+fn add(n: Nat) -> Nat { n + 1 }
+fn update(n: Nat, change: fn(Nat) -> Nat) -> Nat { change(n) }
+
+let inferred = add
+let action: fn(Nat) -> Nat = add
+log(update(1, action))  // 2
+```
+
+Write the parameter types in call order. Do not include parameter names.
+Use `ref` (the default), `mut` or `take` for each parameter.
+For example, `type Update = fn(mut Nat) -> Unit` permits a change to the number.
+An annotation can specify one effect and one error type:
+`fn() -> String uses Input fails ReadError`. It cannot hide an effect,
+a possible failure or a borrow. Use a type alias to separate a returned
+function's contract from that of the function that returns it.
+
 Use `std.concurrency.Callback[T]` for a pure function with no arguments
 that returns `T` and cannot fail. Calling it does not start a task.
 

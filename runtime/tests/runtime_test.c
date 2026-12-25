@@ -1719,7 +1719,125 @@ static void temporal_values(void) {
     }
     finish();
 }
+#if defined(PEAR_DESKTOP) && defined(__linux__)
+#include <gtk/gtk.h>
+
+static PearValue *release_in_task(PearContext *child, size_t count, PearValue *const *args) {
+    PearValue *result = pear_builtin(child, "std.desktop.close", count, args);
+    int refused = result && !pear_result_is_ok(child, result);
+    pear_drop(child, result);
+    pear_drop(child, args[0]);
+    return pear_bool(refused);
+}
+static void desktop_controls(void) {
+    start();
+    err(B("std.desktop.open", S("Invalid"), N(0), N(200)));
+    PearValue *window = O(pear_result_take(c, B("std.desktop.open", S("Test"), N(420), N(300))));
+    CHECK(window && !pear_is_copyable(window));
+    PearWindow *w = window->as.resource->window;
+    PearValue *empty = O(pear_sequence(c, PEAR_LIST, 0, NULL));
+    PearValue *items = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){S("One"), S("Two")}));
+#define ADD(parent, kind, a, b, value, list) \
+    B("std.desktop.add", window, N(parent), S(kind), S("Initial"), N(a), N(b), N(value), list)
+    size_t scroll = pear_as_nat(c, ok(ADD(0, "scroll", 0, 0, 0, empty)));
+    size_t grid = pear_as_nat(c, ok(ADD(scroll, "grid", 4, 2, 2, empty)));
+    err(ADD(scroll, "row", 0, 0, 0, empty));
+    size_t field = pear_as_nat(c, ok(ADD(grid, "text_field", 0, 0, 0, empty)));
+    size_t slider = pear_as_nat(c, ok(ADD(grid, "slider", 1, 10, 3, empty)));
+    size_t menu = pear_as_nat(c, ok(ADD(grid, "dropdown", 0, 0, 0, items)));
+    size_t check = pear_as_nat(c, ok(ADD(grid, "checkbox", 0, 0, 0, empty)));
+    size_t button = pear_as_nat(c, ok(ADD(grid, "button", 0, 0, 0, empty)));
+    err(ADD(button, "label", 0, 0, 0, empty));
+    err(ADD(grid, "slider", 3, 3, 3, empty));
+    err(ADD(grid, "dropdown", 0, 0, 2, items));
+#undef ADD
+    err(B("std.desktop.set_text", window, N(999), S("Unknown")));
+    err(B("std.desktop.set_value", window, N(slider), N(11)));
+    ok(B("std.desktop.set_value", window, N(slider), N(8)));
+    CHECK(gtk_range_get_value(w->controls[slider]->widget) == 8);
+    ok(B("std.desktop.set_text", window, N(field), S("Update")));
+    CHECK(!strcmp(gtk_entry_get_text(w->controls[field]->widget), "Update"));
+    gtk_entry_set_text(w->controls[field]->widget, "User");
+    gtk_entry_set_text(w->controls[field]->widget, "Next");
+    gtk_range_set_value(w->controls[slider]->widget, 5);
+    gtk_combo_box_set_active(w->controls[menu]->widget, 1);
+    gtk_toggle_button_set_active(w->controls[check]->widget, TRUE);
+    gtk_button_clicked(w->controls[button]->widget);
+    const size_t ids[] = {field, field, slider, menu, check, button};
+    const int values[] = {0, 0, 5, 1, 1, 0};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        const PearValue *event = ok(B("std.desktop.next_event", window));
+        CHECK(pear_as_nat(c, pear_field(c, event, "control")) == ids[i]);
+        CHECK(pear_as_nat(c, pear_field(c, event, "value")) == (uint64_t)values[i]);
+        text(pear_field(c, event, "text"), i == 0 ? "User" : i == 1 ? "Next" : "");
+    }
+    gtk_window_close(w->native);
+    const PearValue *closed = ok(B("std.desktop.next_event", window));
+    CHECK(pear_as_nat(c, pear_field(c, closed, "control")) == 0);
+    err(B("std.desktop.set_text", window, N(field), S("Stale")));
+    ok(B("std.desktop.close", window));
+    err(B("std.desktop.close", window));
+
+    PearValue *owned = pear_result_take(c, B("std.desktop.open", S("Transfer"), N(200), N(150)));
+    pear_register(c, "release", release_in_task, "t");
+    PearTaskGroup *group = pear_scope_enter(c);
+    PearValue *task = O(pear_spawn(c, group, "release", 1, &owned));
+    CHECK(pear_as_bool(c, O(pear_await(c, task))));
+    ok(O(pear_scope_leave(c, group)));
+    CHECK(!gtk_window_list_toplevels());
+    finish();
+}
+#endif
+static void terminal_io(void) {
+    start();
+    const char *output = ".groundwork/cache/runtime/terminal";
+    pear_set_output(c, output, NULL);
+    ok(B("std.terminal.write", S("Count: ")));
+    text(ok(O(read_file(c, output, "FileError"))), "Count: ");
+    pear_set_output(c, NULL, NULL);
+    CHECK(!remove(output));
+
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    CHECK(master >= 0 && !grantpt(master) && !unlockpt(master));
+    int slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+    int input_fd = dup(STDIN_FILENO), output_fd = dup(STDOUT_FILENO);
+    CHECK(slave >= 0 && input_fd >= 0 && output_fd >= 0);
+    CHECK(dup2(slave, STDIN_FILENO) == STDIN_FILENO && dup2(slave, STDOUT_FILENO) == STDOUT_FILENO);
+    struct winsize bounds = {.ws_row = 31, .ws_col = 93};
+    CHECK(!ioctl(slave, TIOCSWINSZ, &bounds));
+    const PearValue *size = ok(B("std.terminal.size"));
+    CHECK(pear_as_nat(c, pear_field(c, size, "columns")) == 93);
+    CHECK(pear_as_nat(c, pear_field(c, size, "rows")) == 31);
+    struct termios before, after;
+    CHECK(!tcgetattr(slave, &before));
+    CHECK(write(master, "🍐q\xff\n", 7) == 7);
+    text(ok(B("std.terminal.read_key")), "🍐");
+    text(ok(B("std.terminal.read_key")), "q");
+    err(B("std.terminal.read_key"));
+    // Darwin defers canonical input processing (PENDIN) until the next input query.
+    int pending;
+    CHECK(!ioctl(slave, FIONREAD, &pending) && pending == 1);
+    char newline;
+    CHECK(read(slave, &newline, 1) == 1 && newline == '\n');
+    CHECK(!tcgetattr(slave, &after));
+    CHECK(before.c_lflag == after.c_lflag && before.c_iflag == after.c_iflag);
+    CHECK(before.c_cc[VMIN] == after.c_cc[VMIN] && before.c_cc[VTIME] == after.c_cc[VTIME]);
+    int null_fd = open("/dev/null", O_RDWR);
+    CHECK(dup2(null_fd, STDIN_FILENO) == STDIN_FILENO && dup2(null_fd, STDOUT_FILENO) == STDOUT_FILENO);
+    err(B("std.terminal.read_key"));
+    err(B("std.terminal.size"));
+    CHECK(dup2(input_fd, STDIN_FILENO) == STDIN_FILENO && dup2(output_fd, STDOUT_FILENO) == STDOUT_FILENO);
+    close(input_fd); close(output_fd); close(null_fd); close(master); close(slave);
+    finish();
+}
 int main(int argc, char **argv) {
+#if defined(PEAR_DESKTOP) && defined(__linux__)
+    if (argc == 2 && !strcmp(argv[1], "--desktop")) {
+        desktop_controls();
+        puts("runtime desktop: events, updates, invalid controls, close and task cleanup passed");
+        return 0;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--regex")) {
         regex_values(); capture_matches();
         puts("runtime regex: syntax, captures, limits, Unicode, pathological cases and scan boundaries passed"); return 0;
@@ -1739,7 +1857,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--network")) {
         network(); network_server(); puts("runtime network: loopback and socket cleanup passed"); return 0;
     }
-    program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
+    terminal_io(); program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
     regex_values(); capture_matches(); filesystem_replay(); temporal_crypto(); network(); network_server(); concurrency(); allocation_cleanup();
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
     printf("runtime: %u behavioral groups passed\n", cases);

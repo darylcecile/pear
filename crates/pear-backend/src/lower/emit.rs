@@ -430,6 +430,19 @@ impl Emitter<'_, '_> {
         }
     }
 
+    // A non-failing callback can satisfy a wider `fails` contract, including
+    // when its result is delivered through a task.
+    fn callback_result(&mut self, call: String, result: Option<&Type>) -> Value {
+        if !matches!(result, Some(Type::Result(..))) {
+            return self.owned(call);
+        }
+        let raw = self.variable("callback");
+        self.line(format!("{raw}={call};"));
+        self.owned(format!(
+            "{raw} && pear_tag({raw})!=PEAR_RESULT ? pear_result(1,{raw}) : {raw}"
+        ))
+    }
+
     fn borrow(code: String) -> Value {
         Value {
             code,
@@ -867,7 +880,10 @@ impl Emitter<'_, '_> {
             }
             ExprKind::Await(value) => {
                 let value = self.expr(value)?;
-                Ok(self.owned(format!("pear_await(ctx,{})", value.code)))
+                Ok(self.callback_result(
+                    format!("pear_await(ctx,{})", value.code),
+                    self.catalog.checked.types.get(&expression.id),
+                ))
             }
             ExprKind::If {
                 condition,
@@ -1090,11 +1106,12 @@ impl Emitter<'_, '_> {
                     values.len()
                 )
             } else {
-                format!(
+                let invoke = format!(
                     "pear_invoke(ctx,{},{},{array})",
                     function.code,
                     values.len()
-                )
+                );
+                return Ok(self.callback_result(invoke, output_type.as_ref()));
             }
         };
         Ok(self.owned(call))

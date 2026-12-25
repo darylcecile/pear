@@ -76,6 +76,10 @@ const RUNTIME_FILES: &[&str] = &[
     "pear_captures.c",
     "pear_unicode.c",
     "pear_categories.inc",
+    "desktop/window.h",
+    "desktop/bindings.c",
+    "desktop/gtk.c",
+    "desktop/appkit.m",
 ];
 
 fn runtime_dir() -> PathBuf {
@@ -210,10 +214,9 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         );
     }
     objects.push(cache.artifact(&program.entry_source(), "o", &work.path)?.0);
-    let runtime = format!(
-        "#include {}\n",
-        lower::quoted(&runtime_dir().join("pear_runtime.c").to_string_lossy())
-    );
+    let desktop =
+        options.target == Target::Native && result.program.modules.contains_key("std.desktop");
+    let runtime = runtime_source(desktop);
     objects.push(cache.artifact(&runtime, "o", &work.path)?.0);
     if options.target == Target::Wasm {
         toolchain::compile_wasm(&tools, &objects, &executable)?;
@@ -221,6 +224,9 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         let mut command = toolchain::clang(&tools, options);
         command.args(&objects);
         toolchain::link_flags(&mut command);
+        if desktop {
+            toolchain::desktop(&mut command)?;
+        }
         command.arg("-o").arg(&executable);
         execute(&mut command)?;
     }
@@ -239,12 +245,34 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     })
 }
 
+fn runtime_source(desktop: bool) -> String {
+    let flags = if desktop {
+        "#define PEAR_DESKTOP 1\n"
+    } else {
+        ""
+    };
+    format!(
+        "{flags}#include {}\n",
+        lower::quoted(&runtime_dir().join("pear_runtime.c").to_string_lossy())
+    )
+}
+
 /// Execute native code with LLVM ORC. Arguments exclude the program name.
 /// User functions are compiled on first call.
 pub fn run(
     result: &CheckResult,
     arguments: &[String],
     options: &BuildOptions,
+) -> Result<RunResult> {
+    run_with_output(result, arguments, options, false)
+}
+
+/// Interactive CLI programs can send prompts directly to the terminal instead of capturing stdout.
+pub fn run_with_output(
+    result: &CheckResult,
+    arguments: &[String],
+    options: &BuildOptions,
+    live_stdout: bool,
 ) -> Result<RunResult> {
     gate(result, options)?;
     if let Some(path) = &options.record_path {
@@ -254,5 +282,5 @@ pub fn run(
         }
         protect_sources(result, Path::new(&path))?;
     }
-    jit::run(result, arguments, options)
+    jit::run(result, arguments, options, live_stdout)
 }

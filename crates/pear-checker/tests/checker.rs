@@ -18,8 +18,33 @@ fn checked(text: &str) -> CheckedProgram {
 }
 
 #[test]
+fn function_annotations_preserve_the_call_contract() {
+    accepts(
+        "fn apply[T,R](value:T, f:fn(T)->R)->R { f(value) }\nfn show(n:Nat)->String {n.to_string()}\nlet s:String=apply(2,show)\nlet inferred=show\nlog(inferred(1))",
+    );
+    accepts(
+        "type Update = fn(mut Nat) -> Unit\nfn inc(mut n:Nat){n+=1}\nfn run(f:Update){var n=0\nf(mut n)}\nrun(inc)",
+    );
+    accepts(
+        "effect Input {fn read()->Nat}\nclass Problem {}\nfn read()->Nat uses Input fails Problem { Input.read() }\nlet f:fn()->Nat uses Input fails Problem = read",
+    );
+    accepts(
+        "type Transform[T] = fn(T)->T\nfn next(n:Nat)->Nat { n+1 }\nlet inc:Transform[Nat]=next\nlog(inc(1))",
+    );
+    for bad in [
+        "fn f(n:Nat)->Nat { n }\nlet g:fn(String)->Nat=f",
+        "fn f(mut n:Nat){n+=1}\nlet g:fn(Nat)->Unit=f",
+        "effect Input {fn read()->Nat}\nfn f()->Nat uses Input {Input.read()}\nlet g:fn()->Nat=f",
+        "class Problem {}\nfn f()->Nat fails Problem { 1 }\nlet g:fn()->Nat=f",
+        "class Owner {destruct() {}}\nfn escape()->fn()->Unit {let value=Owner()\nfn()->Unit {log(value)}}",
+    ] {
+        rejects(bad, "P101");
+    }
+}
+
+#[test]
 fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
-    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.process\nimport std.testing\nimport std.regex\nlog(\"pear\".replace(\"p\", \"b\"))";
+    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nlog(\"pear\".replace(\"p\", \"b\"))";
     let entry = unit(text);
     let modules = load_modules(&entry, &[]).unwrap();
     assert_eq!(modules.len(), pear_runtime::standard_sources().len());
@@ -66,6 +91,11 @@ fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
         Type::named("std.concurrency.Lock")
     );
     assert!(result.linear_types.contains(&Type::named("std.net.Socket")));
+    assert!(
+        result
+            .linear_types
+            .contains(&Type::named("std.desktop.Window"))
+    );
     assert!(
         result
             .linear_types
@@ -390,6 +420,8 @@ fn embedded_sources_override_search_paths_without_granting_primitive_access() {
     fs::remove_dir_all(root).unwrap();
     for text in [
         "#runtime.bindings.net as runtime",
+        "#runtime.bindings.desktop",
+        "#runtime.bindings.terminal",
         "module std.net\n#runtime.bindings.net",
         "import pear.runtime.maths as native\nnative.abs(\"bad\")",
         "import pear.runtime\nlog(1)",
@@ -1971,6 +2003,10 @@ fn linear_metadata_tracks_nested_classes_states_and_generic_instances() {
         &result,
         &Type::named("__main__.Holder")
     ));
+    rejects(
+        "import std.desktop.{Window}\nfn duplicate(window:Window)->Window { window }",
+        "P203",
+    );
 }
 
 #[test]

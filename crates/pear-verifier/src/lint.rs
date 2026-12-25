@@ -67,6 +67,19 @@ impl Linter {
     }
 
     fn annotation(&mut self, annotation: &TypeExpr) {
+        if let Some(function) = &annotation.function {
+            for (_, parameter) in &function.parameters {
+                self.annotation(parameter);
+            }
+            self.annotation(&function.returns);
+            if let Some(effect) = &function.uses {
+                self.reference(effect);
+            }
+            if let Some(error) = &function.fails {
+                self.annotation(error);
+            }
+            return;
+        }
         self.reference(&annotation.name);
         annotation
             .arguments

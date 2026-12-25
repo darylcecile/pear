@@ -706,6 +706,40 @@ impl<'a> Parser<'a> {
         self.nested(|parser| {
             parser.lines();
             let start = parser.token().span.clone();
+            if parser.eat("fn") {
+                parser.expect("(")?;
+                parser.lines();
+                let mut parameters = vec![];
+                while !parser.is(")") {
+                    parameters.push((parser.mode(), parser.type_expr(false)?));
+                    parser.lines();
+                    if !parser.eat(",") {
+                        break;
+                    }
+                    parser.lines();
+                }
+                parser.expect(")")?;
+                parser.expect("->")?;
+                let returns = parser.type_expr(false)?;
+                let uses = parser
+                    .eat("uses")
+                    .then(|| parser.qualified_name())
+                    .transpose()?;
+                let fails = parser
+                    .eat("fails")
+                    .then(|| parser.type_expr(false))
+                    .transpose()?;
+                return Ok(TypeExpr {
+                    function: Some(Box::new(FunctionTypeExpr {
+                        parameters,
+                        returns,
+                        uses,
+                        fails,
+                    })),
+                    span: parser.span_from(&start),
+                    ..TypeExpr::named("fn")
+                });
+            }
             let mut arguments = vec![];
             let name = if parser.eat("(") {
                 arguments = parser.type_list(")")?;
@@ -728,6 +762,7 @@ impl<'a> Parser<'a> {
             Ok(TypeExpr {
                 name,
                 arguments,
+                function: None,
                 refinement,
                 span: parser.span_from(&start),
             })

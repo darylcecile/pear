@@ -29,10 +29,13 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <termios.h>
 #include <unistd.h>
 typedef pthread_mutex_t Mutex;
 typedef pthread_cond_t Cond;
@@ -47,6 +50,10 @@ static void mutex_init(Mutex *m) { *m = 0; }
 static void mutex_lock(Mutex *m) { (void)m; }
 static void mutex_unlock(Mutex *m) { (void)m; }
 static void mutex_free(Mutex *m) { (void)m; }
+#endif
+
+#ifdef PEAR_DESKTOP
+#include "desktop/window.h"
 #endif
 
 typedef struct Resource Resource;
@@ -101,6 +108,10 @@ struct Shared {
     FILE *recording;
     size_t recorded_calls;
     char recording_error[160];
+#ifdef PEAR_DESKTOP
+    PearWindow *deferred_windows;
+    pthread_t main_thread;
+#endif
 };
 struct PearProviderScope {
     char *effect;
@@ -123,7 +134,7 @@ struct PearFrame {
     PearValue **values;
     size_t count, capacity;
 };
-enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX };
+enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX, RESOURCE_WINDOW };
 struct Resource {
     atomic_size_t references;
     enum ResourceKind kind;
@@ -132,6 +143,10 @@ struct Resource {
     size_t position;
     unsigned char *used;
     struct Regex *regex;
+#ifdef PEAR_DESKTOP
+    PearWindow *window;
+    Shared *window_owner;
+#endif
     int descriptor, listening;
 #if !defined(__wasm__)
     pthread_t lock_owner;
@@ -291,6 +306,9 @@ PearContext *pear_context_new(void) {
     if (!c->shared) { free(c); return NULL; }
     atomic_init(&c->shared->references, 1);
     c->primary = 1;
+#ifdef PEAR_DESKTOP
+    c->shared->main_thread = pthread_self();
+#endif
     c->shared->output = stdout; c->shared->errors = stderr;
     mutex_init(&c->shared->mutex);
 #if !defined(__wasm__)
@@ -317,12 +335,28 @@ PearContext *pear_context_new_with_args(size_t count, const char *const *args) {
     }
     return c;
 }
+#ifdef PEAR_DESKTOP
+static void release_windows(Shared *s) {
+    mutex_lock(&s->mutex);
+    PearWindow *pending = s->deferred_windows;
+    s->deferred_windows = NULL;
+    mutex_unlock(&s->mutex);
+    while (pending) {
+        PearWindow *next = pending->next;
+        pear_window_free(pending);
+        pending = next;
+    }
+}
+#endif
 void pear_context_free(PearContext *c) {
     if (!c) return;
     while (c->groups) pear_drop(c, pear_scope_leave(c, c->groups));
     while (c->providers) pear_end_provide(c, c->providers);
     Shared *s = c->shared;
     if (c->primary) { globals_drop(c); record_close(c); }
+#ifdef PEAR_DESKTOP
+    if (c->primary) release_windows(s);
+#endif
     if (atomic_fetch_sub(&s->references, 1) == 1) {
         globals_drop(c);
         record_close(c);
@@ -1250,6 +1284,20 @@ static void resource_drop(PearContext *c, Resource *r) {
 #if !defined(__wasm__)
     if (r->kind == RESOURCE_SOCKET && r->descriptor >= 0) close(r->descriptor);
 #endif
+#ifdef PEAR_DESKTOP
+    if (r->kind == RESOURCE_WINDOW && r->window) {
+        // Result allocation failure can drop the payload without a context.
+        Shared *s = r->window_owner;
+        if (pthread_equal(pthread_self(), s->main_thread)) pear_window_free(r->window);
+        else {
+            // A task can receive ownership, but only the main thread can release native views.
+            mutex_lock(&s->mutex);
+            r->window->next = s->deferred_windows;
+            s->deferred_windows = r->window;
+            mutex_unlock(&s->mutex);
+        }
+    }
+#endif
     pear_drop(c, r->value); free(r->used); free(r->regex); mutex_free(&r->mutex); free(r);
 }
 static Resource *get_resource(PearContext *c, const PearValue *v, enum ResourceKind kind) {
@@ -1525,6 +1573,7 @@ static int typed_accepts(PearContext *c, const PearValue *v, const PearType *t, 
             case RESOURCE_ITERATOR: return !strcmp(t->name, "std.data.Iterator");
             case RESOURCE_LOCK: return !strcmp(t->name, "std.concurrency.Lock");
             case RESOURCE_SOCKET: return !strcmp(t->name, "std.net.Socket");
+            case RESOURCE_WINDOW: return !strcmp(t->name, "std.desktop.Window");
             case RESOURCE_REGEX: return !strcmp(t->name, "std.regex.Regex");
         }
     }
@@ -2087,6 +2136,9 @@ PearValue *pear_scope_leave(PearContext *c, PearTaskGroup *g) {
     if (!g || c->groups != g) { pear_fail(c, "task scopes must end in reverse order"); return NULL; }
     if (pear_context_failed(c)) group_fatal(g, pear_context_error(c));
     for (Task *task = g->tasks; task; task = task->next) task_join(task);
+#ifdef PEAR_DESKTOP
+    if (c->primary) release_windows(c->shared);
+#endif
     /* Cancellation requests cleanup; it must not replace the earlier cause. */
     if (c->cancellation_fault && (g->failure || g->fatal[0])) { c->error[0] = 0; c->cancellation_fault = 0; }
     if (g->fatal[0]) pear_fail(c, g->fatal);
@@ -2428,6 +2480,75 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
 #include "pear_regex.c"
 #include "pear_captures.c"
 #include "pear_process.c"
+
+static PearValue *terminal_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    const char *type = "std.terminal.TerminalError";
+    if (!arity(c, count, !strcmp(op, "write") ? 1 : 0)) return NULL;
+    if (!strcmp(op, "write")) {
+        if (!require(c, args[0], PEAR_STRING)) return NULL;
+        size_t size = args[0]->as.text.size;
+        mutex_lock(&c->shared->mutex);
+        FILE *output = c->shared->output;
+        int failed = fwrite(args[0]->as.text.bytes, 1, size, output) != size || fflush(output);
+        mutex_unlock(&c->shared->mutex);
+        return failed ? error_result(c, type, "terminal write failed") : primitive_result(c, 1, pear_unit());
+    }
+#if defined(__wasm__)
+    return error_result(c, type, "capability unavailable: WebAssembly terminal input and size");
+#else
+    if (!strcmp(op, "size")) {
+        struct winsize size;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) < 0 && ioctl(STDIN_FILENO, TIOCGWINSZ, &size) < 0)
+            return error_result(c, type, "no terminal size available");
+        if (!size.ws_col || !size.ws_row) return error_result(c, type, "terminal dimensions are unknown");
+        const char *names[] = {"columns", "rows"};
+        PearValue *fields[] = {pear_nat(size.ws_col), pear_nat(size.ws_row)};
+        PearValue *result = pear_object(c, "std.terminal.Size", 2, names, fields, NULL);
+        pear_drop(c, fields[0]); pear_drop(c, fields[1]);
+        return primitive_result(c, 1, result);
+    }
+    if (strcmp(op, "read_key")) return error_result(c, type, "unknown terminal operation");
+    if (!c->primary) return error_result(c, type, "terminal input requires the main task");
+    struct termios original;
+    if (tcgetattr(STDIN_FILENO, &original) < 0) return error_result(c, type, "standard input is not a terminal");
+    struct termios mode = original;
+    mode.c_lflag &= ~(ICANON | ECHO | ISIG | IEXTEN);
+    mode.c_iflag &= ~(IXON | ICRNL);
+    mode.c_cc[VMIN] = 1;
+    mode.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &mode) < 0) return error_result(c, type, strerror(errno));
+    unsigned char bytes[4];
+    size_t n = 0, needed = 1;
+    const char *error = NULL;
+    while (n < needed) {
+        // Only the first byte can wait indefinitely. A broken sequence must not
+        // leave the terminal in noncanonical mode waiting for another key.
+        if (n) {
+            struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+            int ready = poll(&input, 1, 1000);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) { error = ready ? strerror(errno) : "incomplete UTF-8 key"; break; }
+        }
+        ssize_t got = read(STDIN_FILENO, bytes + n, 1);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { error = got ? strerror(errno) : "end of terminal input"; break; }
+        if (++n == 1) {
+            unsigned b = bytes[0];
+            if (b >= 0xc2 && b <= 0xf4) needed = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+        } else if ((bytes[n - 1] & 0xc0) != 0x80) break;
+    }
+    int restored;
+    do { restored = tcsetattr(STDIN_FILENO, TCSANOW, &original); } while (restored < 0 && errno == EINTR);
+    if (restored < 0) return error_result(c, type, "cannot restore terminal settings");
+    if (error) return error_result(c, type, error);
+    if (!utf8_width(bytes, n)) return error_result(c, type, "invalid UTF-8 key");
+    return primitive_result(c, 1, pear_string((const char *)bytes, n));
+#endif
+}
+
+#ifdef PEAR_DESKTOP
+#include "desktop/bindings.c"
+#endif
 
 static int temporal_leap(int64_t year) {
     return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -2831,6 +2952,14 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (!strcmp(name, "pear.runtime.cli.args"))
         return arity(c, count, 0) ? pear_sequence(c, PEAR_LIST, c->shared->argument_count, c->shared->arguments) : NULL;
     if (!strcmp(name, "std.process.run")) return process_run(c, count, args);
+    if (!strncmp(name, "std.terminal.", 13)) return terminal_call(c, name + 13, count, args);
+    if (!strncmp(name, "std.desktop.", 12)) {
+#ifdef PEAR_DESKTOP
+        return desktop_call(c, name + 12, count, args);
+#else
+        return error_result(c, "std.desktop.DesktopError", "capability unavailable: native desktop");
+#endif
+    }
     if (!strcmp(name, "String.replace") || !strcmp(name, "string_replace_first")) return replace_first(c, count, args);
     if (!strcmp(name, "String.bytes")) return data_call(c, "bytes", count, args);
     if (!strncmp(name, "pear.runtime.string.", 20)) return primitive_string(c, name + 20, count, args);

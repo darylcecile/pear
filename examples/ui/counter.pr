@@ -1,0 +1,13 @@
+module counter
+
+export fn add(n: Nat) -> Nat {
+  n + 1
+}
+
+export fn format_count(n: Nat) -> String {
+  "Count: " + n.to_string()
+}
+
+export fn update(n: Nat, change: fn(Nat) -> Nat) -> Nat {
+  change(n)
+}

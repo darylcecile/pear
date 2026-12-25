@@ -44,6 +44,21 @@ fn round_trip(text: &str) -> String {
 }
 
 #[test]
+fn function_types_preserve_nested_signatures_and_ownership() {
+    round_trip(
+        "type Transform[T,R]=fn(T)->R\nfn apply(f:fn(mut Int,take String)->Nat uses IO fails Problem,n:Nat) {}",
+    );
+    round_trip("let callbacks: List[fn(fn(Nat) -> Nat) -> String] = []");
+    for text in [
+        "type F = fn(Nat)",
+        "let f: fn(,) -> Int = g",
+        "type F = fn() ->",
+    ] {
+        assert!(parse(&SourceFile::new("bad.pr", text)).is_err());
+    }
+}
+
+#[test]
 fn annotations_and_directives_have_explicit_targets_and_stable_formatting() {
     round_trip(
         "export macro get(path:String) on function {fn get_$target()->String{$path + \"$target\"} }",

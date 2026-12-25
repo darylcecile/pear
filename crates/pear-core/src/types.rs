@@ -73,9 +73,34 @@ impl fmt::Display for Type {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{:?} {}", parameter.mode, parameter.ty)?;
+                    write!(f, "{}{}", parameter.mode.parameter_prefix(), parameter.ty)?;
                 }
-                write!(f, ") -> {}", signature.returns)
+                write!(f, ") -> {}", signature.returns)?;
+                if !signature.uses.is_empty() {
+                    write!(
+                        f,
+                        " uses {}",
+                        signature
+                            .uses
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )?;
+                }
+                if !signature.fails.is_empty() {
+                    write!(
+                        f,
+                        " fails {}",
+                        signature
+                            .fails
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )?;
+                }
+                Ok(())
             }
             Self::Variable(name) => f.write_str(name),
             Self::State { machine, stage } => match stage {

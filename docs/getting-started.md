@@ -122,6 +122,20 @@ The original still has spaces and capital letters.
 The [UTC example](../examples/datetime_values.pr) adds a day to 28 February 2024
 and sets a meeting time. See [DateTime](datetime.md) for the date rules.
 
+## Try a user interface
+
+Run each example separately:
+
+```sh
+pear run examples/ui/terminal.pr
+pear run examples/ui/desktop.pr
+```
+
+In the terminal, press **a** twice. Check for `Count: 2`. Press **q** to exit.
+In the window, select **Add** twice. Select **Quit** to exit.
+Both examples use [the same counter functions](../examples/ui/counter.pr).
+The window requires a display and [native tools](backends.md#tools).
+
 ## Next steps
 
 - Learn [expressions and control flow](expressions.md) or choose a task

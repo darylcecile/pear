@@ -24,10 +24,22 @@ pub enum Ownership {
     Take,
 }
 
+impl Ownership {
+    pub fn parameter_prefix(self) -> &'static str {
+        match self {
+            Self::Ref => "",
+            Self::Mut => "mut ",
+            Self::Take => "take ",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TypeExpr {
     pub name: String,
     pub arguments: Vec<TypeExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<Box<FunctionTypeExpr>>,
     pub refinement: Option<Box<Expr>>,
     pub span: Span,
 }
@@ -37,10 +49,19 @@ impl TypeExpr {
         Self {
             name: name.into(),
             arguments: vec![],
+            function: None,
             refinement: None,
             span: Span::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FunctionTypeExpr {
+    pub parameters: Vec<(Ownership, TypeExpr)>,
+    pub returns: TypeExpr,
+    pub uses: Option<String>,
+    pub fails: Option<TypeExpr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

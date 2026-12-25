@@ -58,6 +58,44 @@ fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &
 }
 
 #[test]
+fn annotated_callbacks_execute_with_arguments_and_results() {
+    execute(
+        unit(
+            "callbacks.pr",
+            r#"
+fn apply[T, R](value: T, transform: fn(T) -> R) -> R { transform(value) }
+fn show(n: Nat) -> String { "Count: " + n.to_string() }
+fn change(mut n: Nat) { n += 1 }
+fn update(f: fn(mut Nat) -> Unit) {
+  var count = 1
+  f(mut count)
+  log(apply(count, show))
+}
+update(change)
+let double: fn(Nat) -> Nat = fn(x: Nat) -> Nat { x * 2 }
+log(double(3))
+class Problem {}
+fn checked(f: fn(Nat) -> String fails Problem) -> String fails Problem { try f(5) }
+log(try checked(show))
+fn refuse(n: Nat) -> String fails Problem { Err(Problem()) }
+match checked(refuse) {
+  Ok(text) => log(text)
+  Err(error) => log("refused")
+}
+let selected = if false { refuse } else { show }
+log(try selected(7))
+scope {
+  let task = spawn selected(8)
+  log(try await task)
+}
+"#,
+        ),
+        BTreeMap::new(),
+        "Count: 2\n6\nCount: 5\nrefused\nCount: 7\nCount: 8\n",
+    );
+}
+
+#[test]
 fn module_initializers_and_canonical_provider_aliases() {
     let constants = unit(
         "constants.pr",

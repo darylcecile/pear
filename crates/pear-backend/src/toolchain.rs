@@ -142,6 +142,24 @@ pub(crate) fn link_flags(command: &mut Command) {
     command.args(["-pthread", "-lcurl", "-lcrypto", "-lm"]);
 }
 
+pub(crate) fn desktop(command: &mut Command) -> Result<()> {
+    let sources = runtime_dir().join("desktop");
+    #[cfg(target_os = "macos")]
+    command
+        .arg(sources.join("appkit.m"))
+        .args(["-fobjc-arc", "-framework", "AppKit"]);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let gtk = execute(Command::new("pkg-config").args(["--cflags", "--libs", "gtk+-3.0"]))?;
+        let flags =
+            String::from_utf8(gtk.stdout).map_err(|_| error("invalid GTK compiler flags"))?;
+        command
+            .arg(sources.join("gtk.c"))
+            .args(flags.split_whitespace());
+    }
+    Ok(())
+}
+
 pub(crate) fn compile_wasm(tools: &Toolchain, objects: &[PathBuf], output: &Path) -> Result<()> {
     let root = tools
         .wasi_sysroot

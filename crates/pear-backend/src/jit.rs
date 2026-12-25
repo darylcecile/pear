@@ -3,7 +3,7 @@ use crate::{
     cache::Cache,
     error, io,
     lower::{self, Lowered},
-    runtime_dir, toolchain,
+    runtime_source, toolchain,
 };
 use llvm_sys::{
     core::{LLVMCreateMemoryBufferWithContentsOfFile, LLVMDisposeMessage},
@@ -279,6 +279,7 @@ pub(crate) fn run(
     result: &CheckResult,
     arguments: &[String],
     options: &BuildOptions,
+    live_stdout: bool,
 ) -> Result<RunResult> {
     static RUN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _execution_lock = RUN_LOCK
@@ -297,6 +298,28 @@ pub(crate) fn run(
     let program = lower::lower(&result.program)?;
     let work = WorkDir::new(options)?;
     let directory = work.path.clone();
+    let desktop = result.program.modules.contains_key("std.desktop");
+    // ORC keeps dynamic libraries loaded. Register the native classes only
+    // once per process, even when an embedding runs multiple Pear programs.
+    static DESKTOP_LOADED: OnceLock<()> = OnceLock::new();
+    if desktop && DESKTOP_LOADED.get().is_none() {
+        let library = directory
+            .join("desktop")
+            .with_extension(std::env::consts::DLL_EXTENSION);
+        let mut command = toolchain::clang(&tools, options);
+        command.arg(if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        });
+        toolchain::desktop(&mut command)?;
+        crate::execute(command.arg("-o").arg(&library))?;
+        let path = toolchain::path_cstring(&library)?;
+        if unsafe { LLVMLoadLibraryPermanently(path.as_ptr()) } != 0 {
+            return Err(error("cannot load the native desktop library"));
+        }
+        DESKTOP_LOADED.get_or_init(|| ());
+    }
     let engine = Engine::new(&tools)?;
     let recording = options
         .record_path
@@ -314,14 +337,13 @@ pub(crate) fn run(
         program,
         compiled: BTreeMap::new(),
     };
-    let runtime = runtime_dir().join("pear_runtime.c");
     let bootstrap_source = format!(
-        "#include {}\n#include <stdio.h>\n\
+        "{}#include <stdio.h>\n\
          PearContext *pear_bootstrap(PearResolver resolver,void *user,const char *output,const char *error,\
          const char *recording,size_t count,const char *const *args){{\
          PearContext *ctx=pear_context_new_with_args(count,args);if(!ctx)return NULL;pear_set_output(ctx,output,error);{}\
          pear_set_resolver(ctx,resolver,user);if(recording)pear_record_begin(ctx,recording);return ctx;}}\n{}",
-        lower::quoted(&runtime.to_string_lossy()),
+        runtime_source(desktop),
         compiler.program.registrations(true),
         lower::finish_source()
     );
@@ -343,7 +365,11 @@ pub(crate) fn run(
         bootstrap(
             resolve,
             (&*state as *const ResolverState).cast_mut().cast(),
-            output_path.as_ptr(),
+            if live_stdout {
+                ptr::null()
+            } else {
+                output_path.as_ptr()
+            },
             error_path.as_ptr(),
             recording.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
             argv.len(),
@@ -358,7 +384,11 @@ pub(crate) fn run(
     let output = unsafe { entry(context, 0, ptr::null()) };
     let exit_code = unsafe { finish(context, output) };
     let execution_seconds = execution.elapsed().as_secs_f64();
-    let stdout = io(fs::read_to_string(directory.join("stdout")))?;
+    let stdout = if live_stdout {
+        String::new()
+    } else {
+        io(fs::read_to_string(directory.join("stdout")))?
+    };
     let stderr = io(fs::read_to_string(directory.join("stderr")))?;
     let compiled_functions = state
         .compiler

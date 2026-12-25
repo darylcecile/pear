@@ -476,7 +476,7 @@ fn type_formatting_keeps_nested_types_and_text_aliases_consistent() {
         type_parameters: vec![],
         call_contracts: BTreeSet::new(),
     }));
-    assert_eq!(function.to_string(), "fn(Ref Int, Take Bool) -> Nat");
+    assert_eq!(function.to_string(), "fn(Int, take Bool) -> Nat");
     assert!(Type::Int.is_numeric() && Type::Nat.is_numeric() && Type::Float.is_numeric());
     assert!(!Type::Bool.is_numeric());
 }

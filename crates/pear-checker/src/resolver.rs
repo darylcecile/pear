@@ -116,7 +116,8 @@ fn standard_path(name: &str) -> String {
     }
 }
 
-fn standard_module(name: &str) -> Option<ModuleUnit> {
+/// Load the same embedded public source for the checker and editor.
+pub fn standard_module(name: &str) -> Option<ModuleUnit> {
     let (_, text) = pear_runtime::standard_sources()
         .iter()
         .find(|(module, _)| *module == name)?;
