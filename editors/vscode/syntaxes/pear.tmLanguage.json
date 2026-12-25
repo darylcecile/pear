@@ -66,6 +66,14 @@
     "declarations": {
       "patterns": [
         {
+          "name": "storage.type.function.pear",
+          "match": "\\bfn(?=\\s*\\()"
+        },
+        {
+          "name": "support.module.pear",
+          "match": "\\bstd\\.(?:terminal|desktop)\\b"
+        },
+        {
           "match": "\\b(fn|class|type|effect|state|model|module|macro|annotation)\\s+([A-Za-z_$][A-Za-z0-9_]*)",
           "captures": {
             "1": {

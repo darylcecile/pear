@@ -11,7 +11,7 @@ mod resolver;
 mod statements;
 
 pub use macros::{expand_macros, is_test};
-pub use resolver::load_modules;
+pub use resolver::{load_modules, standard_module};
 
 use pear_core::{
     Diagnostic, Span,

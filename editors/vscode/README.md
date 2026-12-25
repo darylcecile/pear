@@ -1,6 +1,8 @@
 # Pear Language for Visual Studio Code
 
-This extension adds Pear (`.pr`) syntax highlighting and editor language features. The included language server provides parser and type-checking diagnostics, completion, hover, signature help, go-to-definition, references, rename, document and workspace symbols, formatting, semantic tokens, and quick fixes for compiler suggestions.
+This extension adds Pear (`.pr`) syntax highlighting and editor language features. The separate `pear-lsp` server provides parser and type-checking diagnostics, completion, hover, signature help, go-to-definition, references, rename, document and workspace symbols, formatting, semantic tokens, and quick fixes for compiler suggestions.
+
+Import `std.desktop as desk`, then type `desk.` to list the public controls and layouts. Use `import std.terminal as term` and type `term.` for terminal operations. Hover and signature help show callback types such as `fn(Nat) -> Nat`, ownership modes, effects and failures. Install the matching server when you update the extension.
 
 ## Install
 

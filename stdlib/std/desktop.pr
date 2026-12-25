@@ -1,0 +1,77 @@
+module std.desktop
+#runtime.bindings.desktop
+
+export class DesktopError {
+  construct(message: String) {
+  }
+}
+
+export type Window = runtime.Window
+
+export class Event {
+  construct(control: Nat, text: String, value: Nat) {
+  }
+  fn closed() -> Bool {
+    control == 0
+  }
+}
+
+export fn open(title: String, width: Nat = 480, height: Nat = 360) -> Window fails DesktopError {
+  try runtime.open(title, width, height)
+}
+
+export fn close(mut window: Window) fails DesktopError {
+  try runtime.close(mut window)
+}
+
+export fn next_event(mut window: Window) -> Event fails DesktopError {
+  try runtime.next_event(mut window)
+}
+
+export fn set_text(mut window: Window, control: Nat, text: String) fails DesktopError {
+  try runtime.set_text(mut window, control, text)
+}
+
+export fn set_value(mut window: Window, control: Nat, value: Nat) fails DesktopError {
+  try runtime.set_value(mut window, control, value)
+}
+
+export fn column(mut window: Window, parent: Nat = 0, gap: Nat = 8, padding: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "column", "", gap, padding, 0, [])
+}
+
+export fn row(mut window: Window, parent: Nat = 0, gap: Nat = 8, padding: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "row", "", gap, padding, 0, [])
+}
+
+export fn grid(mut window: Window, columns: Nat, parent: Nat = 0, gap: Nat = 8, padding: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "grid", "", gap, padding, columns, [])
+}
+
+export fn scroll(mut window: Window, parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "scroll", "", 0, 0, 0, [])
+}
+
+export fn label(mut window: Window, text: String, parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "label", text, 0, 0, 0, [])
+}
+
+export fn button(mut window: Window, text: String, parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "button", text, 0, 0, 0, [])
+}
+
+export fn text_field(mut window: Window, text: String = "", parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "text_field", text, 0, 0, 0, [])
+}
+
+export fn checkbox(mut window: Window, text: String, checked: Bool = false, parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "checkbox", text, 0, 0, checked.to_nat(), [])
+}
+
+export fn slider(mut window: Window, minimum: Nat, maximum: Nat, value: Nat, parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "slider", "", minimum, maximum, value, [])
+}
+
+export fn dropdown(mut window: Window, items: List[String], selected: Nat = 0, parent: Nat = 0) -> Nat fails DesktopError {
+  try runtime.add(mut window, parent, "dropdown", "", 0, 0, selected, items)
+}

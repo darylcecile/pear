@@ -14,6 +14,7 @@ class Pear < Formula
     system "cargo", "build", "--locked", "--release", "-p", "pear-cli", "--bin", "pear"
     bin.install "target/release/pear"
     (share/"pear/runtime").install Dir["runtime/*.{c,h,inc}"]
+    (share/"pear/runtime").install "runtime/desktop"
     (share/"pear").install "stdlib", "examples", "docs"
   end
 

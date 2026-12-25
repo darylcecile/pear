@@ -14,6 +14,9 @@ also provides completion, hover, signature help, definition, references,
 rename, document and workspace symbols, formatting, semantic tokens, and
 compiler-suggestion quick fixes. The extension grammar provides TextMate
 highlighting before the server starts.
+Open `examples/ui/desktop.pr`. Type `desk.` and check for `button`, not
+the private `add` operation. Check `term.read_key` in the terminal example.
+In `counter.pr`, check that `change` has the signature `fn(Nat) -> Nat`.
 
 ## Checks
 

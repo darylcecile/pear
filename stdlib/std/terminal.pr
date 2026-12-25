@@ -1,0 +1,24 @@
+module std.terminal
+#runtime.bindings.terminal
+
+export class TerminalError {
+  construct(message: String) {
+  }
+}
+
+export class Size {
+  construct(columns: Nat, rows: Nat) {
+  }
+}
+
+export fn write(text: String) fails TerminalError {
+  try runtime.write(text)
+}
+
+export fn size() -> Size fails TerminalError {
+  try runtime.size()
+}
+
+export fn read_key() -> String fails TerminalError {
+  try runtime.read_key()
+}

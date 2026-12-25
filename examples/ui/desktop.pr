@@ -1,0 +1,54 @@
+import counter as app
+import std.desktop as desk
+
+var window = try desk.open("Pear counter")
+let page = try desk.scroll(mut window)
+let body = try desk.column(mut window, page, padding: 16)
+var count = 0
+let display = try desk.label(mut window, app.format_count(count), body)
+let actions = try desk.row(mut window, body)
+let add = try desk.button(mut window, "Add", actions)
+let quit = try desk.button(mut window, "Quit", actions)
+let form = try desk.grid(mut window, 2, body)
+try desk.label(mut window, "Name", form)
+let name = try desk.text_field(mut window, "Pear", form)
+try desk.label(mut window, "Step", form)
+let step = try desk.slider(mut window, 1, 10, 1, form)
+try desk.label(mut window, "Unit", form)
+let unit = try desk.dropdown(mut window, ["Items", "Boxes"], parent: form)
+let pause = try desk.checkbox(mut window, "Pause", parent: body)
+let status = try desk.label(mut window, "Ready", body)
+
+var amount = 1
+var paused = false
+while true {
+  let event = try desk.next_event(mut window)
+  if event.closed() or event.control == quit {
+    break
+  }
+  if event.control == add and not paused {
+    repeat amount {
+      count = app.update(count, app.add)
+    }
+    try desk.set_text(mut window, display, app.format_count(count))
+  }
+  if event.control == step {
+    amount = event.value
+    try desk.set_text(mut window, status, "Step: " + amount.to_string())
+  }
+  if event.control == pause {
+    paused = event.value == 1
+  }
+  if event.control == name {
+    try desk.set_text(mut window, status, "Hello " + event.text)
+  }
+  if event.control == unit {
+    let text = if event.value == 0 {
+      "Items"
+    } else {
+      "Boxes"
+    }
+    try desk.set_text(mut window, status, text)
+  }
+}
+try desk.close(mut window)

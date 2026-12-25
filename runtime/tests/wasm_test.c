@@ -106,6 +106,9 @@ int main(void) {
     PearValue *args[] = {text, number};
     PearValue *empty = pear_sequence(context, PEAR_LIST, 0, NULL);
     capability(context, "std.process.run", 3, (PearValue *[]){text, empty, number});
+    capability(context, "std.terminal.size", 0, NULL);
+    capability(context, "std.terminal.read_key", 0, NULL);
+    capability(context, "std.desktop.open", 3, (PearValue *[]){text, number, number});
     pear_drop(context, empty);
     capability(context, "std.files.read", 1, args);
     capability(context, "std.net.get", 1, args);

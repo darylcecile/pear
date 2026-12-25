@@ -12,7 +12,7 @@ use pear_core::{
 };
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
 };
 
@@ -221,7 +221,10 @@ fn check_and_execute(path: &Path, options: &Options, report: &mut Report) {
     match options.command {
         Command::Run => {
             build.target = Target::Jit;
-            match pear_backend::run(&checked, &options.arguments, &build) {
+            let interactive = !options.json
+                && io::stdout().is_terminal()
+                && checked.program.modules.contains_key("std.terminal");
+            match pear_backend::run_with_output(&checked, &options.arguments, &build, interactive) {
                 Ok(result) => {
                     report.exit_code = if result.exit_code == 0 { 0 } else { 4 };
                     report.stdout.push_str(&result.stdout);

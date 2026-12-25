@@ -39,6 +39,8 @@ A comparison chain stores each operand once.
 Parentheses prevent one comparison chain from joining another.
 Call arguments retain their labels and ownership modes.
 A call without a mode uses `Ownership::Ref`.
+Round-trip optional `fn(T) -> R` annotations, including nested callbacks,
+parameter modes, `uses` and `fails`. Check that the result arrow is required.
 
 `callee[Type](arguments)` supplies explicit type arguments.
 Use `(values[index])(arguments)` to call a value selected by an index when the

@@ -67,6 +67,8 @@ sudo apt-get install --no-install-recommends -y \
   build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
 ```
 
+For `std.desktop` only, also install `pkg-config` and `libgtk-3-dev`.
+
 In the download directory, set `archive` to the downloaded filename:
 
 ```sh

@@ -30,6 +30,10 @@ error signatures to a fixed point, and checks bodies and script statements.
 The result contains diagnostics, expression types, canonical symbols,
 refinement predicates and bounds, and dependency edges.
 Each call's callee type contains the instantiated selected signature.
+For `fn(T) -> R`, check parameter modes, generic substitution, effects,
+failure types and captured owners. Existing inferred function values and
+`std.concurrency.Callback[T]` must still work. Check mixed failing and
+non-failing branches through direct calls and spawned tasks.
 `CheckedProgram.fields` contains resolved canonical class field types.
 Declaration signatures and generic class fields remain generic.
 `CheckedProgram.state_fields` maps canonical machine names and stages to

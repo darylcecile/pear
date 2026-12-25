@@ -67,6 +67,37 @@ fn checked(text: &str) -> CheckResult {
     }
 }
 
+#[test]
+fn wasi_reports_unavailable_ui_capabilities_but_keeps_console_output() {
+    let program = checked(
+        r#"
+import std.terminal as term
+import std.desktop as desktop
+try term.write("UI: ")
+match term.read_key() {
+  Ok(key) => log(key)
+  Err(error) => log(error.message)
+}
+match desktop.open("Test") {
+  Ok(window) => log("unexpected display")
+  Err(error) => log(error.message)
+}
+"#,
+    );
+    let output = compiled(&program, &Directory::new(), Target::Wasm);
+    assert!(
+        output.starts_with("UI: capability unavailable:"),
+        "{output}"
+    );
+    assert!(
+        output
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.starts_with("capability unavailable:")),
+        "{output}"
+    );
+}
+
 fn compiled(result: &CheckResult, directory: &Directory, target: Target) -> String {
     let artifact = pear_backend::compile(result, &directory.options(target)).unwrap();
     let output = if target == Target::Wasm {

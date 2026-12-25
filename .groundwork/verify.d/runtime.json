@@ -1,5 +1,12 @@
 {
   "checks": {
+    "runtime-desktop": {
+      "command": "bash .groundwork/scripts/check-desktop.sh",
+      "expect": "Build the AppKit bridge on macOS. On Linux, exercise GTK controls, value changes, event ownership, errors and window cleanup in a private display.",
+      "paths": ["runtime/desktop/**", "stdlib/std/desktop.pr", "examples/ui/desktop.pr", ".groundwork/scripts/check-desktop.sh"],
+      "covers": ["runtime-libraries", "runtime-ownership"],
+      "kind": "constraint"
+    },
     "runtime-native": {
       "command": "bash .groundwork/scripts/check-runtime.sh",
       "expect": "Native runtime exercises ownership, real concurrent tasks, typed Replay and live effect boundaries, actual recording, all standard libraries, and allocation failures under ASan, UBSan, LSan, and TSan; every C implementation file has at least 95 percent line coverage.",
@@ -33,7 +40,7 @@
       "guide": ".groundwork/guides/runtime.md#ownership-and-tasks"
     },
     "runtime-libraries": {
-      "description": "Compiled Pear standard modules call typed internal operations for arguments, child processes, regular expressions, filesystem, network, mathematics, data, temporal, lock and established cryptographic libraries.",
+      "description": "Compiled Pear standard modules call typed internal operations for arguments, terminal I/O, desktop windows, child processes, regular expressions, filesystem, network, mathematics, data, temporal, lock and established cryptographic libraries.",
       "paths": ["runtime/**", "crates/pear-runtime/**", "stdlib/**"],
       "entry": "pear_runtime::standard_sources, pear_runtime::signatures and pear_builtin",
       "guide": ".groundwork/guides/runtime.md#libraries-and-platforms"

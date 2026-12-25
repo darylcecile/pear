@@ -1,0 +1,16 @@
+import counter as app
+import std.terminal as term
+
+var count = 0
+try term.write("[a] Add  [q] Quit\n" + app.format_count(count))
+while true {
+  let key = try term.read_key()
+  if key == "q" {
+    break
+  }
+  if key == "a" {
+    count = app.update(count, app.add)
+    try term.write("\r" + app.format_count(count))
+  }
+}
+try term.write("\n")

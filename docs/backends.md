@@ -20,6 +20,8 @@ Unused functions do not enter LLVM. A mutex protects materialization. The
 engine retains code until all task groups join and the runtime context closes.
 Output streams belong to that context. The JIT does not redirect the host
 process's stdout or stderr.
+When a program imports `std.terminal` and standard output is a terminal,
+`pear run` shows prompts immediately. `--json` still captures program output.
 
 Use `pear run main.pr -- arg` for [program arguments](cli-programs.md).
 Native and WASI commands take arguments directly. Each execution has its own
@@ -66,6 +68,12 @@ They must not return simulated success.
 Use LLVM 20 tools and the `llvm-sys` 201 build configuration. Set
 `LLVM_SYS_201_PREFIX` before building the Rust compiler when LLVM is not on
 `PATH`. A dynamic LLVM installation must also be visible to the host loader.
+
+Only native and JIT programs that import `std.desktop` need desktop tools.
+On Linux, install `pkg-config` and the GTK 3 development files
+(`libgtk-3-dev` on Ubuntu). On macOS, use AppKit from the system SDK.
+Run the program in a graphical session. Without a display, `open` fails
+with `DesktopError`. A source check does not require a display or GTK.
 
 On Apple Silicon, install the Xcode Command Line Tools and run:
 

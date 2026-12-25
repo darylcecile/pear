@@ -629,6 +629,25 @@ impl Checker {
             self.error("P101", "Cyclic type alias.", &annotation.span);
             return Type::Unknown;
         }
+        if let Some(function) = &annotation.function {
+            let mut ty = signature(self.resolve_type_depth(&function.returns, depth + 1));
+            for (mode, parameter) in &function.parameters {
+                ty.parameters.push(ParameterType {
+                    name: String::new(),
+                    mode: *mode,
+                    ty: self.resolve_type_depth(parameter, depth + 1),
+                });
+            }
+            if let Some(effect) = &function.uses
+                && let Some(name) = self.resolve_effect(effect, &annotation.span)
+            {
+                ty.uses.insert(name);
+            }
+            if let Some(error) = &function.fails {
+                ty.fails.push(self.resolve_type_depth(error, depth + 1));
+            }
+            return Type::Function(Box::new(ty));
+        }
         let arguments = annotation
             .arguments
             .iter()

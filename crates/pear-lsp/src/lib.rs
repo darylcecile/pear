@@ -85,6 +85,7 @@ struct Declaration {
     uri: String,
     selection: Value,
     container: Option<String>,
+    scope: Option<Span>,
 }
 
 #[derive(Clone)]
@@ -95,6 +96,7 @@ struct Document {
     declarations: Vec<Declaration>,
     diagnostics: Vec<Diagnostic>,
     function_signatures: BTreeMap<String, String>,
+    library_members: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Document {
@@ -124,6 +126,11 @@ impl Document {
             .as_ref()
             .map(|program| collect_declarations(&uri, &source, program))
             .unwrap_or_default();
+        let library_members = if check {
+            library_members(&source, program.as_ref())
+        } else {
+            BTreeMap::new()
+        };
         Self {
             uri,
             source,
@@ -131,8 +138,65 @@ impl Document {
             declarations,
             diagnostics,
             function_signatures,
+            library_members,
         }
     }
+}
+
+fn library_members(
+    source: &SourceFile,
+    program: Option<&Program>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    // Recover complete imports while a trailing dot or open call prevents a full parse.
+    let recovered;
+    let statements = if let Some(program) = program {
+        &program.statements
+    } else {
+        recovered = source
+            .text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("import "))
+            .filter_map(|line| pear_parser::parse(&SourceFile::new(&source.path, line)).ok())
+            .flat_map(|program| program.statements)
+            .collect::<Vec<_>>();
+        &recovered
+    };
+    let mut libraries = BTreeMap::new();
+    for statement in statements {
+        let StmtKind::Import(import) = &statement.kind else {
+            continue;
+        };
+        if !import.names.is_empty() {
+            continue;
+        }
+        let Some(module) = pear_checker::standard_module(&import.module) else {
+            continue;
+        };
+        let alias = import
+            .alias
+            .as_deref()
+            .unwrap_or_else(|| import.module.rsplit('.').next().unwrap());
+        let mut members = BTreeMap::new();
+        for item in &module.program.statements {
+            match &item.kind {
+                StmtKind::Function(f) if f.exported => {
+                    members.insert(f.name.clone(), function_signature(f, &module.source));
+                }
+                StmtKind::Class(class) if class.exported => {
+                    members.insert(class.name.clone(), format!("class {}", class.name));
+                }
+                StmtKind::Type(ty) if ty.exported => {
+                    members.insert(ty.name.clone(), format!("type {}", ty.name));
+                }
+                StmtKind::Effect(effect) if effect.exported => {
+                    members.insert(effect.name.clone(), format!("effect {}", effect.name));
+                }
+                _ => {}
+            }
+        }
+        libraries.insert(alias.to_owned(), members);
+    }
+    libraries
 }
 
 fn check_source(
@@ -160,6 +224,7 @@ fn check_source(
     let function_signatures = checked
         .functions
         .iter()
+        .filter(|(name, _)| !name.starts_with("pear.runtime."))
         .map(|(name, signature)| (name.clone(), format_function_type(name, signature)))
         .collect();
     (checked.diagnostics, function_signatures)
@@ -421,6 +486,20 @@ impl Server {
             return json!([]);
         };
         let prefix = word_prefix_at(&document.source, position);
+        if let Some(members) = document
+            .library_members
+            .get(qualifier_at(&document.source, position))
+        {
+            let items = members
+                .iter()
+                .filter(|(name, _)| name.starts_with(&prefix))
+                .map(|(name, detail)| {
+                    json!({"label": name, "detail": detail,
+                    "kind": if detail.starts_with("fn ") {3} else {7}})
+                })
+                .collect::<Vec<_>>();
+            return json!({"isIncomplete": false, "items": items});
+        }
         let mut items = BTreeMap::<String, Value>::new();
         for keyword in KEYWORDS {
             if keyword.starts_with(&prefix) {
@@ -477,6 +556,13 @@ impl Server {
         if word.is_empty() {
             return Value::Null;
         }
+        if let Some(members) = document
+            .library_members
+            .get(qualifier_at(&document.source, position))
+        {
+            return members.get(&word).map_or(Value::Null, |detail|
+                json!({"contents": {"kind": "markdown", "value": format!("```pear\n{detail}\n```")}}));
+        }
         let declaration = self
             .all_declarations()
             .into_iter()
@@ -508,19 +594,37 @@ impl Server {
         let Some((callee, active_parameter)) = call_context(&document.source, position) else {
             return Value::Null;
         };
-        let declaration = self
-            .all_declarations()
-            .into_iter()
-            .find(|declaration| declaration.name == callee && declaration.kind == 3);
-        let label = declaration
-            .map(|declaration| declaration.detail.clone())
-            .or_else(|| {
-                document
-                    .function_signatures
-                    .iter()
-                    .find(|(name, _)| name.rsplit('.').next().unwrap_or(name) == callee)
-                    .map(|(_, signature)| signature.clone())
+        let (qualifier, callee) = callee.rsplit_once('.').unwrap_or(("", &callee));
+        let label = if let Some(members) = document.library_members.get(qualifier) {
+            members.get(callee).cloned()
+        } else {
+            let cursor =
+                lsp_character_to_byte(&document.source, position.line - 1, position.column - 1);
+            let callback = document.declarations.iter().rev().find(|decl| {
+                qualifier.is_empty()
+                    && decl.name == callee
+                    && decl.kind == 6
+                    && decl.scope.as_ref().is_none_or(|scope| {
+                        (scope.start.offset..scope.end.offset).contains(&cursor)
+                    })
+                    && (decl.detail.starts_with("fn(") || decl.detail.contains(": fn("))
             });
+            callback
+                .map(|decl| decl.detail.clone())
+                .or_else(|| {
+                    self.all_declarations()
+                        .into_iter()
+                        .find(|decl| decl.name == callee && decl.kind == 3)
+                        .map(|decl| decl.detail)
+                })
+                .or_else(|| {
+                    document
+                        .function_signatures
+                        .iter()
+                        .find(|(name, _)| name.rsplit('.').next().unwrap_or(name) == callee)
+                        .map(|(_, signature)| signature.clone())
+                })
+        };
         let Some(label) = label else {
             return Value::Null;
         };
@@ -984,17 +1088,44 @@ fn word_prefix_at(source: &SourceFile, position: Position) -> String {
     source.text[start..cursor].to_owned()
 }
 
+fn qualifier_at(source: &SourceFile, position: Position) -> &str {
+    let cursor = lsp_character_to_byte(
+        source,
+        position.line.saturating_sub(1),
+        position.column.saturating_sub(1),
+    );
+    let path = source.text[..cursor.min(source.text.len())]
+        .rsplit(|c| !identifier_continue(c) && c != '.')
+        .next()
+        .unwrap_or_default();
+    path.rsplit_once('.').map_or("", |(module, _)| module)
+}
+
 fn signature_parameters(detail: &str) -> Vec<String> {
     let Some((_, rest)) = detail.split_once('(') else {
         return vec![];
     };
-    let Some((params, _)) = rest.split_once(')') else {
-        return vec![];
-    };
-    if params.trim().is_empty() {
-        return vec![];
+    let mut params = vec![];
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (index, end, _) in lexical_spans(rest) {
+        match &rest[index..end] {
+            "," | ")" if depth == 0 => {
+                let param = rest[start..index].trim();
+                if !param.is_empty() {
+                    params.push(param.to_owned());
+                }
+                if &rest[index..end] == ")" {
+                    return params;
+                }
+                start = end;
+            }
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
     }
-    params.split(", ").map(str::to_owned).collect()
+    vec![]
 }
 
 fn call_context(source: &SourceFile, position: Position) -> Option<(String, usize)> {
@@ -1005,17 +1136,30 @@ fn call_context(source: &SourceFile, position: Position) -> Option<(String, usiz
     )
     .min(source.text.len());
     let prefix = &source.text[..cursor];
-    let open = prefix.rfind('(')?;
+    let mut depth = 0usize;
+    let mut active = 0;
+    let open = lexical_spans(prefix)
+        .into_iter()
+        .rev()
+        .find_map(|(start, end, _)| {
+            match &prefix[start..end] {
+                "(" if depth == 0 => return Some(start),
+                "," if depth == 0 => active += 1,
+                ")" | "]" | "}" => depth += 1,
+                "(" | "[" | "{" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            None
+        })?;
     let callee_end = prefix[..open].trim_end().len();
     let callee_start = prefix[..callee_end]
         .char_indices()
         .rev()
-        .take_while(|(_, ch)| identifier_continue(*ch))
+        .take_while(|(_, ch)| identifier_continue(*ch) || *ch == '.')
         .last()
         .map(|(index, _)| index)
         .unwrap_or(callee_end);
     let callee = prefix[callee_start..callee_end].to_owned();
-    let active = prefix[open + 1..].chars().filter(|ch| *ch == ',').count();
     (!callee.is_empty()).then_some((callee, active))
 }
 
@@ -1056,31 +1200,7 @@ fn collect_statements(
     for statement in statements {
         match &statement.kind {
             StmtKind::Function(function) => {
-                add_declaration(
-                    uri,
-                    source,
-                    &function.name,
-                    function_signature(function),
-                    3,
-                    &function.span,
-                    container,
-                    declarations,
-                );
-                for parameter in &function.parameters {
-                    add_declaration(
-                        uri,
-                        source,
-                        &parameter.name,
-                        parameter_detail(parameter),
-                        6,
-                        &parameter.span,
-                        Some(&function.name),
-                        declarations,
-                    );
-                }
-                if let Some(body) = &function.body {
-                    collect_block(uri, source, body, Some(&function.name), declarations);
-                }
+                collect_function(uri, source, function, container, declarations);
             }
             StmtKind::Type(declaration) => {
                 add_declaration(
@@ -1239,12 +1359,13 @@ fn collect_function(
         uri,
         source,
         &function.name,
-        function_signature(function),
+        function_signature(function, source),
         3,
         &function.span,
         container,
         declarations,
     );
+    let start = declarations.len();
     for parameter in &function.parameters {
         add_declaration(
             uri,
@@ -1259,6 +1380,9 @@ fn collect_function(
     }
     if let Some(body) = &function.body {
         collect_block(uri, source, body, Some(&function.name), declarations);
+        for local in &mut declarations[start..] {
+            local.scope = Some(body.span.clone());
+        }
     }
 }
 
@@ -1322,6 +1446,7 @@ fn add_declaration(
             uri: uri.to_owned(),
             selection: range,
             container: container.map(str::to_owned),
+            scope: None,
         });
     }
 }
@@ -1336,20 +1461,21 @@ fn find_name_range(source: &SourceFile, span: &Span, name: &str) -> Option<Value
     Some(span_to_range(source, &source.span(start, end).ok()?))
 }
 
-fn function_signature(function: &ast::FunctionDecl) -> String {
+fn function_signature(function: &ast::FunctionDecl, source: &SourceFile) -> String {
     let params = function
         .parameters
         .iter()
         .map(|parameter| {
-            let mode = match parameter.mode {
-                ast::Ownership::Ref => "",
-                ast::Ownership::Mut => "mut ",
-                ast::Ownership::Take => "take ",
-            };
-            match &parameter.annotation {
-                Some(annotation) => format!("{mode}{}: {}", parameter.name, type_name(annotation)),
-                None => format!("{mode}{}", parameter.name),
+            let mut detail = parameter_detail(parameter);
+            if let Some(default) = &parameter.default
+                && let Some(text) = source
+                    .text
+                    .get(default.span.start.offset..default.span.end.offset)
+            {
+                detail.push_str(" = ");
+                detail.push_str(text);
             }
+            detail
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -1358,7 +1484,27 @@ fn function_signature(function: &ast::FunctionDecl) -> String {
         .as_ref()
         .map(type_name)
         .unwrap_or_else(|| "Unit".into());
-    format!("fn {}({params}) -> {result}", function.name)
+    let generics = if function.type_parameters.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", function.type_parameters.join(", "))
+    };
+    let mut text = format!("fn {}{generics}({params}) -> {result}", function.name);
+    if !function.uses.is_empty() {
+        text.push_str(&format!(" uses {}", function.uses.join(", ")));
+    }
+    if !function.fails.is_empty() {
+        text.push_str(&format!(
+            " fails {}",
+            function
+                .fails
+                .iter()
+                .map(type_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    text
 }
 
 fn format_function_type(name: &str, function: &FunctionType) -> String {
@@ -1366,26 +1512,57 @@ fn format_function_type(name: &str, function: &FunctionType) -> String {
         .parameters
         .iter()
         .map(|parameter| {
-            let mode = match parameter.mode {
-                ast::Ownership::Ref => "",
-                ast::Ownership::Mut => "mut ",
-                ast::Ownership::Take => "take ",
-            };
+            let mode = parameter.mode.parameter_prefix();
             format!("{mode}{}: {}", parameter.name, parameter.ty)
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("fn {name}({parameters}) -> {}", function.returns)
+    let mut text = format!("fn {name}({parameters}) -> {}", function.returns);
+    if !function.uses.is_empty() {
+        text.push_str(&format!(
+            " uses {}",
+            function.uses.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !function.fails.is_empty() {
+        text.push_str(&format!(
+            " fails {}",
+            function
+                .fails
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    text
 }
 
 fn parameter_detail(parameter: &ast::Parameter) -> String {
+    let mode = parameter.mode.parameter_prefix();
     match &parameter.annotation {
-        Some(annotation) => format!("{}: {}", parameter.name, type_name(annotation)),
-        None => format!("{}: <inferred>", parameter.name),
+        Some(annotation) => format!("{mode}{}: {}", parameter.name, type_name(annotation)),
+        None => format!("{mode}{}: <inferred>", parameter.name),
     }
 }
 
 fn type_name(ty: &TypeExpr) -> String {
+    if let Some(function) = &ty.function {
+        let params = function
+            .parameters
+            .iter()
+            .map(|(mode, ty)| format!("{}{}", mode.parameter_prefix(), type_name(ty)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut text = format!("fn({params}) -> {}", type_name(&function.returns));
+        if let Some(effect) = &function.uses {
+            text.push_str(&format!(" uses {effect}"));
+        }
+        if let Some(error) = &function.fails {
+            text.push_str(&format!(" fails {}", type_name(error)));
+        }
+        return text;
+    }
     if ty.arguments.is_empty() {
         ty.name.clone()
     } else {
@@ -1508,104 +1685,91 @@ struct LexicalToken {
 }
 
 fn lexical_tokens(source: &SourceFile) -> Vec<LexicalToken> {
-    let bytes = source.text.as_bytes();
+    lexical_spans(&source.text)
+        .into_iter()
+        .map(|(start, end, kind)| make_lexical_token(source, start, end, kind, kind))
+        .collect()
+}
+
+fn lexical_spans(text: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
     let mut tokens = vec![];
     let mut index = 0;
     while index < bytes.len() {
-        let rest = &source.text[index..];
+        let rest = &text[index..];
         let ch = rest.chars().next().unwrap_or('\0');
         if ch.is_whitespace() {
             index += ch.len_utf8();
             continue;
         }
         let start = index;
-        let (kind, declaration_type);
+        let kind;
         if rest.starts_with("//") {
-            index = source.text[index..]
+            index = text[index..]
                 .find('\n')
                 .map_or(bytes.len(), |offset| index + offset);
             kind = 8;
-            declaration_type = kind;
         } else if rest.starts_with("/*") {
             index += 2;
             let mut depth = 1;
             while index < bytes.len() && depth > 0 {
-                if source.text[index..].starts_with("/*") {
+                if text[index..].starts_with("/*") {
                     depth += 1;
                     index += 2;
-                } else if source.text[index..].starts_with("*/") {
+                } else if text[index..].starts_with("*/") {
                     depth -= 1;
                     index += 2;
                 } else {
-                    index += source.text[index..]
-                        .chars()
-                        .next()
-                        .unwrap_or('\0')
-                        .len_utf8();
+                    index += text[index..].chars().next().unwrap_or('\0').len_utf8();
                 }
             }
             kind = 8;
-            declaration_type = kind;
         } else if ch == '"' {
             index += 1;
             while index < bytes.len() {
-                let next = source.text[index..].chars().next().unwrap_or('\0');
+                let next = text[index..].chars().next().unwrap_or('\0');
                 index += next.len_utf8();
                 if next == '\\' && index < bytes.len() {
-                    index += source.text[index..]
-                        .chars()
-                        .next()
-                        .unwrap_or('\0')
-                        .len_utf8();
+                    index += text[index..].chars().next().unwrap_or('\0').len_utf8();
                 } else if next == '"' {
                     break;
                 }
             }
             kind = 7;
-            declaration_type = kind;
         } else if ch.is_ascii_digit() {
             index += ch.len_utf8();
             while index < bytes.len() {
-                let next = source.text[index..].chars().next().unwrap_or('\0');
+                let next = text[index..].chars().next().unwrap_or('\0');
                 if !next.is_ascii_alphanumeric() && next != '_' && next != '.' {
                     break;
                 }
                 index += next.len_utf8();
             }
             kind = 6;
-            declaration_type = kind;
         } else if ch.is_alphabetic() || ch == '_' || ch == '$' {
             index += ch.len_utf8();
             while index < bytes.len() {
-                let next = source.text[index..].chars().next().unwrap_or('\0');
+                let next = text[index..].chars().next().unwrap_or('\0');
                 if !identifier_continue(next) {
                     break;
                 }
                 index += next.len_utf8();
             }
-            let word = &source.text[start..index];
+            let word = &text[start..index];
             kind = if KEYWORDS.contains(&word) {
                 0
             } else if word.chars().next().is_some_and(char::is_uppercase) {
                 1
-            } else if source.text[index..].trim_start().starts_with('(') {
+            } else if text[index..].trim_start().starts_with('(') {
                 2
             } else {
                 3
             };
-            declaration_type = kind;
         } else {
             index += ch.len_utf8();
-            tokens.push(make_lexical_token(source, start, index, 9, 9));
-            continue;
+            kind = 9;
         }
-        tokens.push(make_lexical_token(
-            source,
-            start,
-            index,
-            kind,
-            declaration_type,
-        ));
+        tokens.push((start, index, kind));
     }
     tokens
 }
@@ -1728,6 +1892,62 @@ mod tests {
             messages[0]["params"]["diagnostics"]
                 .as_array()
                 .is_some_and(|diagnostics| !diagnostics.is_empty())
+        );
+    }
+
+    #[test]
+    fn callback_signatures_and_qualified_ui_members() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-ui.pr";
+        let at = |line, character| json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}});
+        server.handle(json!({
+            "jsonrpc":"2.0", "method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":uri,"version":1,"text":
+                "fn apply(f: fn(Nat, Nat) -> String, x: Nat) -> String { f(x,x) }\nfn show(a:Nat,b:Nat)->String {a.to_string()}\napply(show, 1)"
+            }}
+        }));
+        let help = server.signature_help(&at(2, 12));
+        assert_eq!(
+            help["signatures"][0]["parameters"][0]["label"],
+            "f: fn(Nat, Nat) -> String"
+        );
+        assert_eq!(help["activeParameter"], 1);
+        let callback = server.signature_help(&at(0, 60));
+        assert_eq!(
+            callback["signatures"][0]["label"],
+            "f: fn(Nat, Nat) -> String"
+        );
+        assert_eq!(callback["activeParameter"], 1);
+        server.handle(json!({
+            "jsonrpc":"2.0", "method":"textDocument/didChange",
+            "params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":
+                "import std.desktop as d\nimport std.terminal\nd.\nterminal.read_key(\nd.open(\"a, b\", "
+            }]}
+        }));
+        let completion = server.completion(&at(2, 2));
+        let items = completion["items"].as_array().unwrap();
+        assert!(items.iter().any(|item| item["label"] == "dropdown"));
+        assert!(
+            !items
+                .iter()
+                .any(|item| item["label"] == "read_key" || item["label"] == "add")
+        );
+        let help = server.signature_help(&at(3, 18));
+        assert_eq!(
+            help["signatures"][0]["label"],
+            "fn read_key() -> String fails TerminalError"
+        );
+        assert!(
+            server.hover(&at(3, 11))["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("TerminalError")
+        );
+        let open = server.signature_help(&at(4, 15));
+        assert_eq!(open["activeParameter"], 1);
+        assert_eq!(
+            open["signatures"][0]["parameters"][1]["label"],
+            "width: Nat = 480"
         );
     }
 

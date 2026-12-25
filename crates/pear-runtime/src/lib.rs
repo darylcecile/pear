@@ -22,6 +22,14 @@ pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
         ("std.prelude", include_str!("../../../stdlib/prelude.pr")),
         ("std.cli", include_str!("../../../stdlib/std/cli.pr")),
         (
+            "std.terminal",
+            include_str!("../../../stdlib/std/terminal.pr"),
+        ),
+        (
+            "std.desktop",
+            include_str!("../../../stdlib/std/desktop.pr"),
+        ),
+        (
             "std.process",
             include_str!("../../../stdlib/std/process.pr"),
         ),
@@ -74,6 +82,15 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         };
     }
     targets!(
+        "terminal.write",
+        "terminal.size",
+        "terminal.read_key",
+        "desktop.open",
+        "desktop.close",
+        "desktop.next_event",
+        "desktop.set_text",
+        "desktop.set_value",
+        "desktop.add",
         "process.run",
         "maths.abs",
         "maths.min",
@@ -141,6 +158,7 @@ fn primitive_name(target: &str) -> String {
 /// Native representation aliases. The one generic parameter is always T.
 pub fn primitive_type(name: &str) -> Option<(usize, Type)> {
     Some(match name {
+        "pear.runtime.desktop.Window" => (0, Type::named("std.desktop.Window")),
         "pear.runtime.net.Socket" => (0, Type::named("std.net.Socket")),
         "pear.runtime.regex.Regex" => (0, Type::named("std.regex.Regex")),
         "pear.runtime.concurrency.Lock" => (0, Type::named("std.concurrency.Lock")),
@@ -261,6 +279,68 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
     }
     add("len", vec![("value", t.clone(), Ref)], Nat, None);
     add("pear.runtime.cli.args", vec![], list(String), None);
+    let terminal_error = Some("std.terminal.TerminalError");
+    add(
+        "std.terminal.write",
+        vec![("text", String, Ref)],
+        Unit,
+        terminal_error,
+    );
+    add(
+        "std.terminal.size",
+        vec![],
+        Type::named("std.terminal.Size"),
+        terminal_error,
+    );
+    add("std.terminal.read_key", vec![], String, terminal_error);
+    let window = Type::named("std.desktop.Window");
+    let desktop_error = Some("std.desktop.DesktopError");
+    add(
+        "std.desktop.open",
+        vec![
+            ("title", String, Ref),
+            ("width", Nat, Ref),
+            ("height", Nat, Ref),
+        ],
+        window.clone(),
+        desktop_error,
+    );
+    for (name, args, result) in [
+        ("close", vec![], Unit),
+        ("next_event", vec![], Type::named("std.desktop.Event")),
+        (
+            "set_text",
+            vec![("control", Nat, Ref), ("text", String, Ref)],
+            Unit,
+        ),
+        (
+            "set_value",
+            vec![("control", Nat, Ref), ("value", Nat, Ref)],
+            Unit,
+        ),
+        (
+            "add",
+            vec![
+                ("parent", Nat, Ref),
+                ("kind", String, Ref),
+                ("text", String, Ref),
+                ("first", Nat, Ref),
+                ("second", Nat, Ref),
+                ("value", Nat, Ref),
+                ("items", list(String), Ref),
+            ],
+            Nat,
+        ),
+    ] {
+        let mut parameters = vec![("window", window.clone(), Mut)];
+        parameters.extend(args);
+        add(
+            &format!("std.desktop.{name}"),
+            parameters,
+            result,
+            desktop_error,
+        );
+    }
     add(
         "std.process.run",
         vec![

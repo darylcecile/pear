@@ -39,6 +39,7 @@ toolkit="$stage/$name"
 cp "$binary" "$toolkit/bin/pear"
 cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
   "$toolkit/share/pear/runtime/"
+cp -R "$root/runtime/desktop" "$toolkit/share/pear/runtime/"
 "$clang" "${flags[@]}" \
   -c "$toolkit/share/pear/runtime/pear_runtime.c" -o "$stage/pear_runtime.o"
 ar rcs "$toolkit/lib/libpear_runtime.a" "$stage/pear_runtime.o"

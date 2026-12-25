@@ -10,6 +10,8 @@ You can use the methods in the prelude without an import.
 | --- | --- |
 | Int, Nat, Bool, String, and DateTime values | [prelude.pr](../stdlib/prelude.pr) |
 | Program arguments | [cli.pr](../stdlib/std/cli.pr) |
+| Terminal input and output | [terminal.pr](../stdlib/std/terminal.pr) |
+| Native windows and controls | [desktop.pr](../stdlib/std/desktop.pr) |
 | Child processes | [process.pr](../stdlib/std/process.pr) |
 | Test assertions | [testing.pr](../stdlib/std/testing.pr) |
 | Regular expressions | [regex.pr](../stdlib/std/regex.pr) |
@@ -57,6 +59,89 @@ Use `import std.testing.{assert, test}`. Put `@test` before a test function.
 `std.testing.assert(condition: Bool, message: String = "assertion failed")`
 returns `Unit` or fails with `std.testing.AssertionError`.
 Use `try assert(condition)` to report failure to the [test runner](testing.md).
+
+## Terminal
+
+Use `import std.terminal as term`. Each operation can fail with `TerminalError`.
+
+| Call | Result |
+| --- | --- |
+| `term.write(text)` | Write the text immediately. Do not add a newline. |
+| `term.size()` | Get `Size` with `columns` and `rows` in character cells. |
+| `term.read_key()` | Wait for one Unicode scalar. Return it as a `String`. |
+
+```pear
+import std.terminal as term
+try term.write("Press a key: ")
+let key = try term.read_key()
+try term.write("\n")
+```
+
+Read keys in the main task. The runtime temporarily disables line input,
+echo and signal keys. It restores the settings before it returns or reports
+an input error. An arrow key can send more than one character.
+Input requires a terminal. Unknown dimensions and invalid UTF-8 cause errors.
+`write` sends control characters unchanged. Filter untrusted text before display.
+See [the terminal counter](../examples/ui/terminal.pr).
+
+## Desktop
+
+Use `import std.desktop as desk`. Use the main task for all window operations.
+Each call can fail with `DesktopError`. A window has one owner.
+Pear does not expose native pointers or a general native call interface.
+
+```pear
+import std.desktop as desk
+
+var window = try desk.open("Example")
+let label = try desk.label(mut window, "Ready")
+let save = try desk.button(mut window, "Save")
+while true {
+  let event = try desk.next_event(mut window)
+  if event.closed() { break }
+  if event.control == save {
+    try desk.set_text(mut window, label, "Saved")
+  }
+}
+try desk.close(mut window)
+```
+
+`open(title, width: 480, height: 360)` creates a window.
+`next_event` shows it and waits for input. `close` releases the window
+and its controls. Leaving the owner's scope also releases the window.
+Operations after release fail.
+
+Each constructor below takes `mut window` first and returns a `Nat` ID.
+Use the ID only in that window. The optional `parent` defaults to `0`,
+the root column. Pass a layout ID to put a control inside that layout.
+
+| Constructor after `mut window` | Input event |
+| --- | --- |
+| `label(text)` | None |
+| `button(text)` | Button activation |
+| `text_field(text: "")` | `event.text` contains the new text. |
+| `checkbox(text, checked: false)` | `event.value` is `1` for checked or `0` for clear. |
+| `slider(minimum, maximum, value)` | `event.value` is the selected number. |
+| `dropdown(items, selected: 0)` | `event.value` is the selected index, starting at `0`. |
+
+Use `row`, `column` or `grid` for a layout. For example,
+`try desk.grid(mut window, 2, gap: 8, padding: 16)` creates two columns.
+The default gap is 8. The default padding is 0.
+`scroll` accepts one child. Use a column inside it for multiple controls.
+
+`event.control` identifies the control. A window close event has ID `0`.
+Use `set_text` for labels, buttons, text fields and checkbox captions.
+Use `set_value` for checkboxes, sliders and drop-down lists.
+Both operations update the existing control without sending an input event.
+Invalid IDs, parents, ranges and selections cause errors. Text cannot contain NUL.
+Window dimensions and grid column counts must be from 1 to 32767.
+Slider values must be in range. The maximum must exceed the minimum
+and cannot exceed 2147483647.
+
+See [the desktop counter](../examples/ui/desktop.pr) and
+[platform requirements](backends.md#tools). Terminal and desktop operations
+use the host directly. They are not recorded or replayed as `Files` effects.
+For a browser interface, use [HTTP routes](services.md).
 
 ## Child processes
 
@@ -517,7 +602,8 @@ WebAssembly builds use Clang, wasm-ld, a WASI sysroot, and a real WASI host.
 Pure values, arithmetic, strings, and collections work in that target.
 Console and clock operations require host support.
 The current wasm runtime returns explicit capability errors for live filesystem,
-network, process, thread, lock, recording capture, and cryptographic operations.
+network, process, thread, lock, recording capture, terminal input and size,
+native windows, and cryptographic operations.
 Replay can load a saved recording from a directory preopened by the WASI host.
 That access does not enable live `Files` operations or recording capture.
 It does not substitute fake success or sequential tasks.

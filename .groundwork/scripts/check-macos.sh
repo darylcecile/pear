@@ -9,7 +9,8 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/.groundwork/cache/runtime"
 openssl=$(brew --prefix openssl@3)
 xcrun clang -std=c11 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -isystem "$openssl/include" runtime/tests/runtime_test.c -o "$work/runtime-tests" \
+  -isystem "$openssl/include" -DPEAR_DESKTOP -fobjc-arc -framework AppKit \
+  runtime/tests/runtime_test.c runtime/desktop/appkit.m -o "$work/runtime-tests" \
   -lcurl "$openssl/lib/libcrypto.3.dylib"
 (cd "$work" && ./runtime-tests)
 bash .groundwork/scripts/check-runtime-wasm.sh

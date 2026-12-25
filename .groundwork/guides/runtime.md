@@ -63,6 +63,20 @@ internal operations and core builtins.
 Public Pear functions call the real runtime implementation through internal
 operations or the Files effect. The backend source-library tests exercise
 these compiled wrappers; native C tests alone do not verify that layer.
+The native driver uses a private pseudo-terminal to check `std.terminal`
+dimensions, input, UTF-8 errors, settings restoration and flushed output.
+Run `pear run examples/ui/terminal.pr` and press `aaq`. Expect `Count: 2`.
+
+For `std.desktop`, run `bash .groundwork/scripts/check-desktop.sh`.
+On Linux, install GTK 3 development files, pkg-config, Xvfb and xauth.
+The driver exercises native events, invalid IDs and values, update suppression,
+window closure and deferred cleanup under ASan and UBSan.
+On macOS the check builds the AppKit bridge. Test the window in a graphical
+session on both platforms: run `examples/ui/desktop.pr` with `pear run` and
+as a native executable. Press Add twice, change the step, pause, edit the name,
+select a unit and close the window. Check that focus stays on the active control.
+The WASI checks require explicit capability errors for unavailable operations.
+
 Filesystem tests use files under the driver's private working directory.
 Network tests use local listening sockets bound to loopback.
 `crates/pear-backend/tests/support/web.rs` runs the compiled controller

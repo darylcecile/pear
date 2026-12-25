@@ -24,6 +24,9 @@ test -s "$toolkit/share/pear/runtime/pear_captures.c"
 test -s "$toolkit/share/pear/runtime/pear_unicode.c"
 test -s "$toolkit/share/pear/runtime/pear_categories.inc"
 test -s "$toolkit/share/pear/runtime/pear_runtime.h"
+for file in window.h bindings.c gtk.c appkit.m; do
+  test -s "$toolkit/share/pear/runtime/desktop/$file"
+done
 "$pear" --version | tee "$work/version.txt"
 grep -q '^pear ' "$work/version.txt"
 "$pear" --help > "$work/help.txt"
@@ -33,6 +36,7 @@ import std.maths as maths
 import std.regex as regex
 import std.process as process
 import std.crypto as crypto
+import std.terminal as term
 
 fn fib(n: Nat) -> Nat {
   var (a, b) = (0, 1)
@@ -42,7 +46,8 @@ fn fib(n: Nat) -> Nat {
   return a
 }
 
-log(maths.max(fib(10), fib(5)))
+fn apply(n: Nat, f: fn(Nat) -> Nat) -> Nat { f(n) }
+try term.write(maths.max(apply(10, fib), fib(5)).to_string() + "\n")
 log("green pear".replace("green", "ripe"))
 log("  PEAR  ".trim().to_ascii_lowercase())
 let code = try regex.compile("^\\p{Lu}{2}([0-9]+)$")
