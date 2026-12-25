@@ -365,6 +365,12 @@ static void scalars(void) {
     CHECK(pear_frame_take(NULL, s) == s);
     PearValue *detached = O(pear_int(99));
     CHECK(pear_frame_take(f, detached) == detached); pear_drop(c, detached);
+    size_t capacity = f->capacity;
+    for (size_t i = 0; i < 10000; ++i) {
+        PearValue *temporary = O(pear_unit());
+        pear_drop(c, pear_frame_take(f, temporary));
+    }
+    CHECK(f->capacity == capacity);
     pear_frame_free(NULL); pear_drop(c, NULL);
     CHECK(pear_frame_track(NULL, NULL) == NULL);
     CHECK(!pear_as_bool(c, I(1))); clear_error();
@@ -1788,6 +1794,68 @@ static void desktop_controls(void) {
     finish();
 }
 #endif
+static void cli_streams(void) {
+    start();
+    int saved = dup(STDIN_FILENO);
+    FILE *input = tmpfile();
+    CHECK(saved >= 0 && input);
+    CHECK(fputs("\n\xff\nabc", input) >= 0);
+    for (size_t i = 0; i < 70000; ++i) CHECK(fputc('z', input) != EOF);
+    CHECK(fputs("\r\ntail", input) >= 0);
+    rewind(input);
+    CHECK(dup2(fileno(input), STDIN_FILENO) == STDIN_FILENO);
+    err(B("std.cli.read_stdin", N(0)));
+    err(B("std.cli.read_stdin", N(UINT64_MAX)));
+    text(ok(B("std.cli.read_line")), "\n");
+    err(B("std.cli.read_line"));
+    const PearValue *chunk = ok(B("std.cli.read_stdin", N(3)));
+    CHECK(pear_length(c, chunk) == 3 && !memcmp(chunk->as.text.bytes, "abc", 3));
+    const PearValue *line = ok(B("std.cli.read_line"));
+    CHECK(pear_length(c, line) == 70002 && !strcmp(line->as.text.bytes + 69999, "z\r\n"));
+    text(ok(B("std.cli.read_line")), "tail");
+    text(ok(B("std.cli.read_line")), "");
+    CHECK(!pear_length(c, ok(B("std.cli.read_stdin", N(32)))));
+    CHECK(!close(STDIN_FILENO));
+    err(B("std.cli.read_stdin", N(32)));
+    err(B("std.cli.read_line"));
+    CHECK(dup2(saved, STDIN_FILENO) == STDIN_FILENO);
+    close(saved); fclose(input);
+    ok(B("std.cli.set_exit_code", N(255)));
+    err(B("std.cli.set_exit_code", N(256)));
+    CHECK(pear_exit_code(c) == 255);
+    ok(B("std.cli.set_exit_code", N(0)));
+    CHECK(!pear_exit_code(c));
+    PearContext *child = child_context(c, NULL);
+    CHECK(child);
+    PearValue *code = N(1);
+    err(O(pear_builtin(child, "std.cli.set_exit_code", 1, &code)));
+    err(O(pear_builtin(child, "std.cli.read_line", 0, NULL)));
+    pear_context_free(child);
+    finish();
+}
+
+static void native_adapter(const char *path) {
+    start();
+    PearValue *input = O(pear_bytes((const uint8_t *)"a:\0b", 4));
+    PearValue *name = S("TEST"), *op = S("after_colon");
+    err(B("std.native.call", S("../lib"), op, input));
+    err(B("std.native.call", name, O(pear_string("a\0b", 3)), input));
+    CHECK(!setenv("PEAR_NATIVE_TEST", "relative.so", 1));
+    err(B("std.native.call", name, op, input));
+    CHECK(!setenv("PEAR_NATIVE_TEST", "/no/such/adapter", 1));
+    err(B("std.native.call", name, op, input));
+    CHECK(!setenv("PEAR_NATIVE_TEST", path, 1));
+    const PearValue *result = ok(B("std.native.call", name, op, input));
+    CHECK(pear_length(c, result) == 2 && !memcmp(result->as.text.bytes, "\0b", 2));
+    CHECK(!unsetenv("PEAR_NATIVE_TEST"));
+    err(B("std.native.call", name, op, O(pear_bytes(NULL, 0))));
+    err(B("std.native.call", name, S("oversize"), input));
+    err(B("std.native.call", name, S("twice"), input));
+    err(B("std.native.call", name, S("no_reply"), input));
+    CHECK(pear_length(c, ok(B("std.native.call", name, op, input))) == 2);
+    finish();
+}
+
 static void terminal_io(void) {
     start();
     const char *output = ".groundwork/cache/runtime/terminal";
@@ -1857,7 +1925,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--network")) {
         network(); network_server(); puts("runtime network: loopback and socket cleanup passed"); return 0;
     }
-    terminal_io(); program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
+    if (argc == 3 && !strcmp(argv[1], "--adapter")) native_adapter(argv[2]);
+    cli_streams(); terminal_io(); program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
     regex_values(); capture_matches(); filesystem_replay(); temporal_crypto(); network(); network_server(); concurrency(); allocation_cleanup();
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
     printf("runtime: %u behavioral groups passed\n", cases);

@@ -21,7 +21,8 @@ engine retains code until all task groups join and the runtime context closes.
 Output streams belong to that context. The JIT does not redirect the host
 process's stdout or stderr.
 When a program imports `std.terminal` and standard output is a terminal,
-`pear run` shows prompts immediately. `--json` still captures program output.
+`pear run` shows prompts immediately. Programs importing `std.cli` also
+stream output to pipes. `--json` still captures program output.
 
 Use `pear run main.pr -- arg` for [program arguments](cli-programs.md).
 Native and WASI commands take arguments directly. Each execution has its own

@@ -21,6 +21,7 @@ pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
     &[
         ("std.prelude", include_str!("../../../stdlib/prelude.pr")),
         ("std.cli", include_str!("../../../stdlib/std/cli.pr")),
+        ("std.native", include_str!("../../../stdlib/std/native.pr")),
         (
             "std.terminal",
             include_str!("../../../stdlib/std/terminal.pr"),
@@ -82,6 +83,10 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         };
     }
     targets!(
+        "cli.read_stdin",
+        "cli.read_line",
+        "cli.set_exit_code",
+        "native.call",
         "terminal.write",
         "terminal.size",
         "terminal.read_key",
@@ -279,6 +284,30 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
     }
     add("len", vec![("value", t.clone(), Ref)], Nat, None);
     add("pear.runtime.cli.args", vec![], list(String), None);
+    let cli_error = Some("std.cli.CliError");
+    add(
+        "std.cli.read_stdin",
+        vec![("limit", Nat, Ref)],
+        Bytes,
+        cli_error,
+    );
+    add("std.cli.read_line", vec![], String, cli_error);
+    add(
+        "std.cli.set_exit_code",
+        vec![("code", Nat, Ref)],
+        Unit,
+        cli_error,
+    );
+    add(
+        "std.native.call",
+        vec![
+            ("library", String, Ref),
+            ("operation", String, Ref),
+            ("input", Bytes, Ref),
+        ],
+        Bytes,
+        Some("std.native.NativeError"),
+    );
     let terminal_error = Some("std.terminal.TerminalError");
     add(
         "std.terminal.write",

@@ -183,6 +183,8 @@ pub struct BuildArtifact {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunResult {
     pub exit_code: i32,
+    /// An unhandled error, distinct from an intentional nonzero program status.
+    pub runtime_failed: bool,
     pub stdout: String,
     pub stderr: String,
     pub startup_seconds: f64,

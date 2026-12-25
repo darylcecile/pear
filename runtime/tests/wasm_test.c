@@ -119,6 +119,7 @@ int main(void) {
     capability(context, "std.concurrency.lock", 0, NULL);
     capability(context, "std.crypto.random_bytes", 1, &number);
     PearValue *bytes = pear_bytes((const unsigned char *)"abc", 3);
+    capability(context, "std.native.call", 3, (PearValue *[]){text, text, bytes});
     capability(context, "std.crypto.sha256", 1, &bytes);
     PearValue *value = pear_int(8), *other = pear_int(3);
     PearValue *result = pear_binary(context, "**", value, other);

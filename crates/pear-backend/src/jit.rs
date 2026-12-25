@@ -40,7 +40,7 @@ type Bootstrap = unsafe extern "C" fn(
     usize,
     *const *const c_char,
 ) -> *mut c_void;
-type Finish = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type Finish = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_int) -> c_int;
 type Fail = unsafe extern "C" fn(*mut c_void, *const c_char);
 
 fn llvm_error(failure: LLVMErrorRef) -> Result<()> {
@@ -383,7 +383,8 @@ pub(crate) fn run(
     let startup_seconds = startup.elapsed().as_secs_f64();
     let execution = Instant::now();
     let output = unsafe { entry(context, 0, ptr::null()) };
-    let exit_code = unsafe { finish(context, output) };
+    let mut failed = 0;
+    let exit_code = unsafe { finish(context, output, &mut failed) };
     let execution_seconds = execution.elapsed().as_secs_f64();
     let stdout = if live_stdout {
         String::new()
@@ -401,6 +402,7 @@ pub(crate) fn run(
         .collect();
     Ok(RunResult {
         exit_code,
+        runtime_failed: failed != 0,
         stdout,
         stderr,
         startup_seconds,

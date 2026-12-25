@@ -19,8 +19,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #if !defined(__wasm__)
+#include "pear_native.h"
+#include <dlfcn.h>
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <dirent.h>
@@ -36,7 +39,6 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <termios.h>
-#include <unistd.h>
 typedef pthread_mutex_t Mutex;
 typedef pthread_cond_t Cond;
 static void mutex_init(Mutex *m) { pthread_mutex_init(m, NULL); }
@@ -118,6 +120,15 @@ struct PearProviderScope {
     PearValue *provider;
     PearProviderScope *previous;
 };
+#if !defined(__wasm__)
+enum { NATIVE_NAME_SIZE = 64 };
+typedef struct NativeLibrary {
+    char name[NATIVE_NAME_SIZE];
+    void *handle;
+    PearNativeCall *call;
+    struct NativeLibrary *next;
+} NativeLibrary;
+#endif
 struct PearContext {
     Shared *shared;
     char error[512];
@@ -128,6 +139,12 @@ struct PearContext {
     unsigned cleanup_depth;
     unsigned cancellation_fault;
     int primary;
+    int exit_code;
+    char *input;
+    size_t input_start, input_end, input_capacity;
+#if !defined(__wasm__)
+    NativeLibrary *libraries;
+#endif
 };
 struct PearFrame {
     PearContext *context;
@@ -298,6 +315,7 @@ void pear_fail(PearContext *c, const char *message) {
     }
 }
 int pear_context_failed(const PearContext *c) { return c && c->error[0]; }
+int pear_exit_code(const PearContext *c) { return c->exit_code; }
 const char *pear_context_error(const PearContext *c) { return c ? c->error : "missing context"; }
 PearContext *pear_context_new(void) {
     PearContext *c = calloc(1, sizeof(*c));
@@ -373,6 +391,15 @@ void pear_context_free(PearContext *c) {
 #endif
         mutex_free(&s->mutex); free(s);
     }
+    free(c->input);
+#if !defined(__wasm__)
+    while (c->libraries) {
+        NativeLibrary *library = c->libraries;
+        c->libraries = library->next;
+        dlclose(library->handle);
+        free(library);
+    }
+#endif
     free(c);
 }
 PearFrame *pear_frame_new(PearContext *c) {
@@ -397,7 +424,10 @@ PearValue *pear_frame_track(PearFrame *f, PearValue *owned) {
 }
 PearValue *pear_frame_take(PearFrame *f, PearValue *owned) {
     if (f) for (size_t i = f->count; i; --i) if (f->values[i - 1] == owned) {
-        f->values[i - 1] = NULL; return owned;
+        /* Keep reverse cleanup order without accumulating a hole per loop iteration. */
+        if (i < f->count) memmove(f->values + i - 1, f->values + i, (f->count - i) * sizeof(*f->values));
+        --f->count;
+        return owned;
     }
     return owned;
 }
@@ -2480,6 +2510,7 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
 #include "pear_regex.c"
 #include "pear_captures.c"
 #include "pear_process.c"
+#include "pear_cli.c"
 
 static PearValue *terminal_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     const char *type = "std.terminal.TerminalError";
@@ -2509,6 +2540,7 @@ static PearValue *terminal_call(PearContext *c, const char *op, size_t count, Pe
     }
     if (strcmp(op, "read_key")) return error_result(c, type, "unknown terminal operation");
     if (!c->primary) return error_result(c, type, "terminal input requires the main task");
+    if (c->input_start != c->input_end) return error_result(c, type, "standard input has buffered data");
     struct termios original;
     if (tcgetattr(STDIN_FILENO, &original) < 0) return error_result(c, type, "standard input is not a terminal");
     struct termios mode = original;
@@ -2951,6 +2983,8 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (!strcmp(name, "Replay")) return arity(c, count, 1) ? replay_open(c, args[0]) : NULL;
     if (!strcmp(name, "pear.runtime.cli.args"))
         return arity(c, count, 0) ? pear_sequence(c, PEAR_LIST, c->shared->argument_count, c->shared->arguments) : NULL;
+    if (!strncmp(name, "std.cli.", 8)) return cli_call(c, name + 8, count, args);
+    if (!strcmp(name, "std.native.call")) return native_call(c, count, args);
     if (!strcmp(name, "std.process.run")) return process_run(c, count, args);
     if (!strncmp(name, "std.terminal.", 13)) return terminal_call(c, name + 13, count, args);
     if (!strncmp(name, "std.desktop.", 12)) {

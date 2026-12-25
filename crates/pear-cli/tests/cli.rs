@@ -538,6 +538,155 @@ fn backend_output_paths_options_arguments_and_failures() {
 }
 
 #[test]
+fn stdin_flows_before_eof_and_status_survives_all_targets() {
+    use std::{io::Read, process::Stdio, sync::mpsc, time::Duration};
+    let fixture = Fixture::new();
+    let source = fixture.write(
+        "filter.pr",
+        r#"
+import std.cli as cli
+import std.terminal as term
+log(try cli.read_stdin(4))
+while true {
+  let line = try cli.read_line()
+  if line.is_empty() { break }
+  try term.write(">" + line)
+}
+try cli.set_exit_code(42)
+"#,
+    );
+    let mut jit = Command::new(env!("CARGO_BIN_EXE_pear"));
+    jit.arg("run").arg(&source);
+    let native = fixture.0.join("filter");
+    let wasm = fixture.0.join("filter.wasm");
+    for (target, output) in [("native", &native), ("wasm", &wasm)] {
+        let built = cli(&[
+            "compile",
+            source.to_str().unwrap(),
+            "--target",
+            target,
+            "-o",
+            output.to_str().unwrap(),
+        ]);
+        assert!(built.status.success(), "{built:?}");
+    }
+    let mut host =
+        Command::new(std::env::var_os("PEAR_WASM_HOST").unwrap_or_else(|| "wasmtime".into()));
+    host.arg(wasm);
+    for mut program in [jit, Command::new(native), host] {
+        let mut child = program
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"\0\xff!").unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let (send, recv) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut first = [0; 7];
+            output.read_exact(&mut first).unwrap();
+            send.send(first).unwrap();
+            let mut rest = String::new();
+            output.read_to_string(&mut rest).unwrap();
+            rest
+        });
+        let first = recv.recv_timeout(Duration::from_secs(30));
+        if first.is_ok() {
+            input.write_all("\n🍐\r\nlast".as_bytes()).unwrap();
+        }
+        drop(input);
+        let status = child.wait().unwrap();
+        assert_eq!(first.expect("output before closing stdin"), *b"00ff21\n");
+        assert_eq!(reader.join().unwrap(), ">\n>🍐\r\n>last");
+        assert_eq!(status.code(), Some(42));
+    }
+}
+
+#[test]
+fn intentional_status_is_distinct_from_unhandled_errors() {
+    let fixture = Fixture::new();
+    let source = fixture.write(
+        "status.pr",
+        r#"
+import std.cli as cli
+try cli.set_exit_code(1)
+log("finished")
+if len(cli.args()) > 0 { try cli.set_exit_code(256) }
+"#,
+    );
+    let path = source.to_str().unwrap();
+    let output = cli(&["run", path, "--json"]);
+    let report = json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report}");
+    assert_eq!(report["execution"]["runtime_failed"], false);
+    assert_eq!(report["stdout"], "finished\n");
+    assert_eq!(report["stderr"], "");
+    let failed = cli(&["run", path, "--json", "--", "invalid"]);
+    let report = json(&failed);
+    assert_eq!(failed.status.code(), Some(4), "{report}");
+    assert_eq!(report["execution"]["runtime_failed"], true);
+    assert!(report["stderr"].as_str().unwrap().contains("CliError"));
+}
+
+#[test]
+fn native_adapter_is_host_selected_and_preserves_binary_data() {
+    let fixture = Fixture::new();
+    let adapter = fixture.0.join("adapter.so");
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "runtime/tests/native_adapter.c", "-o"])
+        .arg(&adapter)
+        .current_dir(root())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let source = fixture.write(
+        "adapter.pr",
+        r#"
+import std.native as native
+import std.cli as cli
+let input = try cli.read_stdin()
+let result = native.call("TEST", "after_colon", input)
+log(try result)
+log(try result)
+"#,
+    );
+    let binary = fixture.0.join("adapter");
+    let built = cli(&[
+        "compile",
+        source.to_str().unwrap(),
+        "-o",
+        binary.to_str().unwrap(),
+    ]);
+    assert!(built.status.success(), "{built:?}");
+    let denied = Command::new(&binary)
+        .env_remove("PEAR_NATIVE_TEST")
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("NativeError"));
+    let mut jit = Command::new(env!("CARGO_BIN_EXE_pear"));
+    jit.arg("run").arg(source);
+    for mut program in [jit, Command::new(binary)] {
+        let mut child = program
+            .env("PEAR_NATIVE_TEST", &adapter)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"key:\0\xff")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"00ff\n00ff\n");
+    }
+}
+
+#[test]
 fn cli_example_writes_the_sum_or_fails_without_a_partial_result() {
     let sum = cli(&["run", "examples/cli.pr", "--", "20", "-3", "25"]);
     assert!(sum.status.success(), "{sum:?}");

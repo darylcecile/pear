@@ -125,6 +125,15 @@ fn file_error(path: &Path, message: impl Into<String>) -> Diagnostic {
 
 /// Execute a command with explicit output streams for embedding and testing.
 pub fn run_with_io(arguments: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    run(arguments, stdout, stderr, false)
+}
+
+fn run(
+    arguments: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    live_stdout: bool,
+) -> i32 {
     if arguments.first().is_some_and(|command| command == "lsp") {
         return lsp::run(&arguments[1..], stdout, stderr);
     }
@@ -163,17 +172,18 @@ pub fn run_with_io(arguments: &[String], stdout: &mut dyn Write, stderr: &mut dy
         if options.command == Command::Format {
             format_file(&path, &options, &mut report);
         } else {
-            check_and_execute(&path, &options, &mut report);
+            check_and_execute(&path, &options, &mut report, live_stdout);
         }
     }
     report.write(options.json, stdout, stderr)
 }
 
 pub fn run_cli(arguments: &[String]) -> i32 {
-    run_with_io(
+    run(
         arguments,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
+        true,
     )
 }
 
@@ -205,7 +215,7 @@ fn format_file(path: &Path, options: &Options, report: &mut Report) {
         .push(serde_json::json!({"file": path, "changed": changed}));
 }
 
-fn check_and_execute(path: &Path, options: &Options, report: &mut Report) {
+fn check_and_execute(path: &Path, options: &Options, report: &mut Report, live_stdout: bool) {
     let mut checked = match check_file(path, &options.check) {
         Ok(checked) => checked,
         Err(diagnostics) => return report.fail(diagnostics),
@@ -227,16 +237,23 @@ fn check_and_execute(path: &Path, options: &Options, report: &mut Report) {
     match options.command {
         Command::Run => {
             build.target = Target::Jit;
-            let interactive = !options.json
-                && io::stdout().is_terminal()
-                && checked.program.modules.contains_key("std.terminal");
-            match pear_backend::run_with_output(&checked, &options.arguments, &build, interactive) {
+            let stream = live_stdout
+                && !options.json
+                && (checked.program.modules.contains_key("std.cli")
+                    || (io::stdout().is_terminal()
+                        && checked.program.modules.contains_key("std.terminal")));
+            match pear_backend::run_with_output(&checked, &options.arguments, &build, stream) {
                 Ok(result) => {
-                    report.exit_code = if result.exit_code == 0 { 0 } else { 4 };
+                    report.exit_code = if result.runtime_failed {
+                        4
+                    } else {
+                        result.exit_code
+                    };
                     report.stdout.push_str(&result.stdout);
                     report.stderr.push_str(&result.stderr);
                     report.execution = Some(serde_json::json!({
                         "exit_code": result.exit_code,
+                        "runtime_failed": result.runtime_failed,
                         "startup_seconds": result.startup_seconds,
                         "execution_seconds": result.execution_seconds,
                         "compiled_functions": result.compiled_functions,

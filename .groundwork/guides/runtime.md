@@ -3,7 +3,7 @@
 ## Ownership and tasks
 
 The implementation is `runtime/pear_runtime.c`. It includes `pear_regex.c`,
-`pear_captures.c` and `pear_process.c`.
+`pear_captures.c`, `pear_process.c` and `pear_cli.c`.
 The public ABI is `runtime/pear_runtime.h`.
 The foundation owns ABI declarations.
 The compiler calls native functions. There is no source interpreter.
@@ -82,6 +82,11 @@ Network tests use local listening sockets bound to loopback.
 `crates/pear-backend/tests/support/web.rs` runs the compiled controller
 through six TCP connections. Check status, byte counts, bodies and shutdown.
 `support/cli.rs` checks argument order and isolation on real targets.
+The CLI tests in `crates/pear-cli/tests/cli.rs` keep a pipe open until they
+observe the first output, then check line endings and status on all targets.
+They also run the test adapter through ORC and native code. The runtime driver
+checks buffered byte/line reads, malformed replies, handle reuse and bounded
+frame storage. See [the native boundary](../decisions/cli-native.md).
 For [child processes](../../docs/cli-programs.md#run-a-child-process),
 check literal arguments, concurrent output drains, nonzero status, timeout,
 output limits and cleanup. Check that a child cannot inherit unrelated

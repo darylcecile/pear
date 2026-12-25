@@ -1,6 +1,23 @@
 module std.cli
 #runtime.bindings.cli as runtime
 
+export class CliError {
+  construct(message: String) {
+  }
+}
+
 export fn args() -> List[String] {
   runtime.args()
+}
+
+export fn read_stdin(limit: Nat = 65536) -> Bytes fails CliError {
+  try runtime.read_stdin(limit)
+}
+
+export fn read_line() -> String fails CliError {
+  try runtime.read_line()
+}
+
+export fn set_exit_code(code: Nat) fails CliError {
+  try runtime.set_exit_code(code)
 }

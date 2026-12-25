@@ -139,7 +139,7 @@ pub(crate) fn link_flags(command: &mut Command) {
     #[cfg(target_os = "macos")]
     command.arg("-lcurl").arg(libcrypto());
     #[cfg(not(target_os = "macos"))]
-    command.args(["-pthread", "-lcurl", "-lcrypto", "-lm"]);
+    command.args(["-pthread", "-lcurl", "-lcrypto", "-lm", "-ldl"]);
 }
 
 pub(crate) fn desktop(command: &mut Command) -> Result<()> {
