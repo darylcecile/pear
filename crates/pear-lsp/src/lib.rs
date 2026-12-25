@@ -1,3 +1,8 @@
+mod analysis;
+mod features;
+
+use analysis::Analysis;
+use features::{cursor_offset, semantic_overrides};
 use pear_core::{
     Diagnostic, Position, SourceFile, Span,
     ast::{self, Block, Pattern, PatternKind, Program, Stmt, StmtKind, TypeExpr},
@@ -97,6 +102,7 @@ struct Document {
     diagnostics: Vec<Diagnostic>,
     function_signatures: BTreeMap<String, String>,
     library_members: BTreeMap<String, BTreeMap<String, String>>,
+    analysis: Option<Analysis>,
 }
 
 impl Document {
@@ -111,17 +117,18 @@ impl Document {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| uri.clone());
         let source = SourceFile::new(path, text);
-        let (program, diagnostics, function_signatures) = match pear_parser::parse(&source) {
-            Ok(program) => {
-                let (diagnostics, function_signatures) = if check {
-                    check_source(&source, &program, search_paths)
-                } else {
-                    (vec![], BTreeMap::new())
-                };
-                (Some(program), diagnostics, function_signatures)
-            }
-            Err(diagnostics) => (None, diagnostics, BTreeMap::new()),
-        };
+        let (program, diagnostics, function_signatures, analysis) =
+            match pear_parser::parse(&source) {
+                Ok(program) => {
+                    let (diagnostics, function_signatures, analysis) = if check {
+                        check_source(&source, &program, search_paths)
+                    } else {
+                        (vec![], BTreeMap::new(), None)
+                    };
+                    (Some(program), diagnostics, function_signatures, analysis)
+                }
+                Err(diagnostics) => (None, diagnostics, BTreeMap::new(), None),
+            };
         let declarations = program
             .as_ref()
             .map(|program| collect_declarations(&uri, &source, program))
@@ -139,6 +146,7 @@ impl Document {
             diagnostics,
             function_signatures,
             library_members,
+            analysis,
         }
     }
 }
@@ -203,7 +211,7 @@ fn check_source(
     source: &SourceFile,
     program: &Program,
     search_paths: &[PathBuf],
-) -> (Vec<Diagnostic>, BTreeMap<String, String>) {
+) -> (Vec<Diagnostic>, BTreeMap<String, String>, Option<Analysis>) {
     let mut entry = ModuleUnit {
         source: source.clone(),
         program: program.clone(),
@@ -215,10 +223,10 @@ fn check_source(
     paths.extend(search_paths.iter().cloned());
     let mut modules = match pear_checker::load_modules(&entry, &paths) {
         Ok(modules) => modules,
-        Err(diagnostics) => return (diagnostics, BTreeMap::new()),
+        Err(diagnostics) => return (diagnostics, BTreeMap::new(), None),
     };
     if let Err(diagnostics) = pear_checker::expand_macros(&mut entry, &mut modules) {
-        return (diagnostics, BTreeMap::new());
+        return (diagnostics, BTreeMap::new(), None);
     }
     let checked = pear_checker::check(entry, modules);
     let function_signatures = checked
@@ -227,7 +235,15 @@ fn check_source(
         .filter(|(name, _)| !name.starts_with("pear.runtime."))
         .map(|(name, signature)| (name.clone(), format_function_type(name, signature)))
         .collect();
-    (checked.diagnostics, function_signatures)
+    let analysis = Analysis::new(&checked);
+    (checked.diagnostics, function_signatures, Some(analysis))
+}
+
+/// Parses and checks `text` as if it were the file at `path`.
+fn analyze_text(path: &str, text: String, search_paths: &[PathBuf]) -> Option<Analysis> {
+    let source = SourceFile::new(path, text);
+    let program = pear_parser::parse(&source).ok()?;
+    check_source(&source, &program, search_paths).2
 }
 
 pub fn run() -> io::Result<()> {
@@ -347,6 +363,10 @@ impl Server {
                 vec![response(id, self.semantic_tokens(&params))]
             }
             "textDocument/codeAction" => vec![response(id, self.code_actions(&params))],
+            "textDocument/typeDefinition" => vec![response(id, self.type_definition(&params))],
+            "textDocument/inlayHint" => vec![response(id, self.inlay_hints(&params))],
+            "textDocument/foldingRange" => vec![response(id, self.folding_ranges(&params))],
+            "textDocument/selectionRange" => vec![response(id, self.selection_ranges(&params))],
             _ if id.is_some() => vec![json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -486,19 +506,12 @@ impl Server {
             return json!([]);
         };
         let prefix = word_prefix_at(&document.source, position);
-        if let Some(members) = document
-            .library_members
-            .get(qualifier_at(&document.source, position))
+        let cursor = cursor_offset(&document.source, position);
+        if let Some(items) = self
+            .import_completion(document, cursor)
+            .or_else(|| self.member_completion(document, cursor))
         {
-            let items = members
-                .iter()
-                .filter(|(name, _)| name.starts_with(&prefix))
-                .map(|(name, detail)| {
-                    json!({"label": name, "detail": detail,
-                    "kind": if detail.starts_with("fn ") {3} else {7}})
-                })
-                .collect::<Vec<_>>();
-            return json!({"isIncomplete": false, "items": items});
+            return items;
         }
         let mut items = BTreeMap::<String, Value>::new();
         for keyword in KEYWORDS {
@@ -552,6 +565,11 @@ impl Server {
         let Some((document, position)) = self.document_and_position(params) else {
             return Value::Null;
         };
+        if let Some(hover) =
+            self.analysis_hover(document, cursor_offset(&document.source, position))
+        {
+            return hover;
+        }
         let word = word_at(&document.source, position);
         if word.is_empty() {
             return Value::Null;
@@ -594,6 +612,13 @@ impl Server {
         let Some((callee, active_parameter)) = call_context(&document.source, position) else {
             return Value::Null;
         };
+        if let Some(help) = self.analysis_signature_help(
+            document,
+            cursor_offset(&document.source, position),
+            active_parameter,
+        ) {
+            return help;
+        }
         let (qualifier, callee) = callee.rsplit_once('.').unwrap_or(("", &callee));
         let label = if let Some(members) = document.library_members.get(qualifier) {
             members.get(callee).cloned()
@@ -645,6 +670,11 @@ impl Server {
         let Some((document, position)) = self.document_and_position(params) else {
             return Value::Null;
         };
+        if let Some(location) =
+            self.analysis_definition(document, cursor_offset(&document.source, position))
+        {
+            return location;
+        }
         let word = word_at(&document.source, position);
         if word.is_empty() {
             return Value::Null;
@@ -681,7 +711,7 @@ impl Server {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         json!(
-            self.occurrences(&word)
+            self.symbol_occurrences(document, position, &word)
                 .into_iter()
                 .filter(|(uri, range)| {
                     include_declaration
@@ -706,7 +736,7 @@ impl Server {
             return Value::Null;
         }
         let mut changes = BTreeMap::<String, Vec<Value>>::new();
-        for (uri, range) in self.occurrences(&old_name) {
+        for (uri, range) in self.symbol_occurrences(document, position, &old_name) {
             changes
                 .entry(uri)
                 .or_default()
@@ -724,7 +754,7 @@ impl Server {
             return json!([]);
         }
         json!(
-            self.occurrences(&word)
+            self.symbol_occurrences(document, position, &word)
                 .into_iter()
                 .filter(|(uri, _)| uri == &document.uri)
                 .map(|(_, range)| json!({"range": range, "kind": 1}))
@@ -812,13 +842,19 @@ impl Server {
             .iter()
             .map(|declaration| json_range_to_tuple(&declaration.selection))
             .collect();
+        let overrides = document
+            .analysis
+            .as_ref()
+            .map(|analysis| semantic_overrides(analysis, &document.source.path))
+            .unwrap_or_default();
         let mut tokens = lexical_tokens(&document.source)
             .into_iter()
             .map(|token| {
+                let resolved = overrides.get(&(token.start, token.end));
                 let token_type = if declarations.contains(&token.range) {
                     token.declaration_type
                 } else {
-                    token.kind
+                    resolved.map_or(token.kind, |(kind, _)| *kind)
                 };
                 let start = document.source.position(token.start).unwrap_or_default();
                 let end = document.source.position(token.end).unwrap_or_default();
@@ -829,11 +865,8 @@ impl Server {
                     start_character,
                     end_character - start_character,
                     token_type,
-                    if declarations.contains(&token.range) {
-                        1
-                    } else {
-                        0
-                    },
+                    usize::from(declarations.contains(&token.range))
+                        | resolved.map_or(0, |(_, modifiers)| *modifiers),
                 )
             })
             .collect::<Vec<_>>();
@@ -920,6 +953,22 @@ impl Server {
             .collect()
     }
 
+    /// Text occurrences of `word`, excluding those the checker resolves to a
+    /// different qualified symbol than the one under the cursor.
+    fn symbol_occurrences(
+        &self,
+        document: &Document,
+        position: Position,
+        word: &str,
+    ) -> Vec<(String, Value)> {
+        let target = self.qualified_symbol_at(document, cursor_offset(&document.source, position));
+        let mut occurrences = self.occurrences(word);
+        if let Some(target) = target {
+            occurrences.retain(|(uri, range)| self.occurrence_matches(uri, range, &target));
+        }
+        occurrences
+    }
+
     fn occurrences(&self, word: &str) -> Vec<(String, Value)> {
         self.documents
             .values()
@@ -938,7 +987,7 @@ fn initialize_result() -> Value {
             "textDocumentSync": 1,
             "completionProvider": {"resolveProvider": false, "triggerCharacters": [".", ":"]},
             "hoverProvider": true,
-            "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
+            "signatureHelpProvider": {"triggerCharacters": ["(", ","], "retriggerCharacters": [")"]},
             "definitionProvider": true,
             "referencesProvider": true,
             "renameProvider": {"prepareProvider": false},
@@ -950,7 +999,11 @@ fn initialize_result() -> Value {
                 "legend": {"tokenTypes": TOKEN_TYPES, "tokenModifiers": TOKEN_MODIFIERS},
                 "full": true
             },
-            "codeActionProvider": {"codeActionKinds": ["quickfix"]}
+            "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+            "typeDefinitionProvider": true,
+            "inlayHintProvider": true,
+            "foldingRangeProvider": true,
+            "selectionRangeProvider": true
         },
         "serverInfo": {"name": "pear-lsp", "version": env!("CARGO_PKG_VERSION")}
     })
@@ -2118,6 +2171,199 @@ mod tests {
             symbols["result"][0]["location"]["range"]["start"]["character"], 3,
             "{symbols}"
         );
+    }
+
+    fn open(server: &mut Server, uri: &str, text: &str) {
+        server.handle(json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "version": 1, "text": text}}
+        }));
+    }
+
+    fn at(uri: &str, line: u64, character: u64) -> Value {
+        json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}})
+    }
+
+    fn labels(completion: &Value) -> Vec<String> {
+        completion["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["label"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn dot_completion_lists_members_of_the_checked_receiver_type() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-members.pr";
+        let text = "fn fib(n: Nat) -> Nat { n }\nclass Point {\n  construct(x: Nat, y: Nat) { }\n  fn sum() -> Nat { x + y }\n}\nfn main() {\n  fib(10).\n  let p = Point(1, 2)\n  p.s\n  Bool.\n}";
+        open(&mut server, uri, text);
+        let nat = labels(&server.completion(&at(uri, 6, 10)));
+        assert!(nat.contains(&"to_string".to_owned()), "{nat:?}");
+        assert!(nat.contains(&"is_even".to_owned()));
+        assert!(
+            !nat.iter()
+                .any(|label| label == "fn" || label == "Bool" || label == "fib")
+        );
+        let point = labels(&server.completion(&at(uri, 8, 5)));
+        assert!(
+            point.contains(&"sum".to_owned()) && point.contains(&"x".to_owned()),
+            "{point:?}"
+        );
+        assert!(!point.contains(&"to_string".to_owned()));
+        let bool_items = server.completion(&at(uri, 9, 7));
+        let to_string = bool_items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == "to_string")
+            .expect("Bool.to_string");
+        assert_eq!(
+            to_string["detail"],
+            "fn Bool.to_string(self: Bool) -> String"
+        );
+    }
+
+    #[test]
+    fn hover_signature_and_definition_resolve_prototype_methods() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-hover.pr";
+        let text = "fn show(flag: Bool, n: Nat) -> String {\n  let total = n.max(3)\n  flag.to_string() + total.to_string() + Bool.to_string(flag)\n}";
+        open(&mut server, uri, text);
+        let hover = server.hover(&at(uri, 2, 9));
+        let value = hover["contents"]["value"].as_str().unwrap();
+        assert!(value.contains("fn Bool.to_string() -> String"), "{value}");
+        let hover = server.hover(&at(uri, 1, 7));
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("let total: Nat")
+        );
+        let hover = server.hover(&at(uri, 1, 17));
+        assert!(
+            hover["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("fn Nat.max(other: Nat) -> Nat")
+        );
+        let help = server.signature_help(&at(uri, 1, 21));
+        assert_eq!(
+            help["signatures"][0]["label"],
+            "fn Nat.max(other: Nat) -> Nat"
+        );
+        assert_eq!(
+            help["signatures"][0]["parameters"][0]["label"],
+            "other: Nat"
+        );
+        let help = server.signature_help(&at(uri, 2, 59));
+        assert_eq!(
+            help["signatures"][0]["label"],
+            "fn Bool.to_string(self: Bool) -> String"
+        );
+        let definition = server.definition(&at(uri, 2, 9));
+        let target = uri_to_path(definition["uri"].as_str().unwrap()).unwrap();
+        assert!(
+            fs::read_to_string(target)
+                .unwrap()
+                .contains("export prototype Bool")
+        );
+    }
+
+    #[test]
+    fn import_completion_replaces_the_dotted_module_path() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-import.pr";
+        open(&mut server, uri, "import std.fi");
+        let completion = server.completion(&at(uri, 0, 13));
+        let files = completion["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == "std.files")
+            .expect("std.files");
+        assert_eq!(files["textEdit"]["range"]["start"]["character"], 7);
+        assert_eq!(files["textEdit"]["newText"], "std.files");
+    }
+
+    #[test]
+    fn signature_help_recovers_while_a_call_is_incomplete() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-incomplete.pr";
+        open(
+            &mut server,
+            uri,
+            "fn pair(left: Nat, right: String) -> Nat { left }\nfn main() {\n  pair(1, \n}",
+        );
+        let help = server.signature_help(&at(uri, 2, 10));
+        assert_eq!(
+            help["signatures"][0]["label"],
+            "fn pair(left: Nat, right: String) -> Nat"
+        );
+        assert_eq!(help["activeParameter"], 1);
+    }
+
+    #[test]
+    fn references_distinguish_same_named_members() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-members-refs.pr";
+        let text = "fn main(n: Nat, b: Bool) -> String {\n  n.to_string() + b.to_string() + n.to_string()\n}";
+        open(&mut server, uri, text);
+        let mut params = at(uri, 1, 5);
+        params["context"] = json!({"includeDeclaration": false});
+        let references = server.references(&params);
+        let characters = references
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reference| reference["range"]["start"]["character"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(characters, vec![4, 36]);
+    }
+
+    #[test]
+    fn inlay_hints_folding_selection_and_capabilities() {
+        let mut server = Server::default();
+        let capabilities =
+            request(&mut server, 1, "initialize", json!({}))["result"]["capabilities"].clone();
+        for capability in [
+            "inlayHintProvider",
+            "foldingRangeProvider",
+            "selectionRangeProvider",
+            "typeDefinitionProvider",
+        ] {
+            assert_eq!(capabilities[capability], true, "{capability}");
+        }
+        let uri = "file:///tmp/pear-lsp-hints.pr";
+        open(
+            &mut server,
+            uri,
+            "fn pair(left: Nat, right: Nat) -> Nat {\n  left\n}\nfn main() {\n  let value = pair(1, 2)\n}",
+        );
+        let hints = server.inlay_hints(&json!({"textDocument": {"uri": uri}}));
+        let hint_labels = hints
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hint| hint["label"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(hint_labels.contains(&": Nat"), "{hint_labels:?}");
+        assert!(hint_labels.contains(&"left:") && hint_labels.contains(&"right:"));
+        let folds = server.folding_ranges(&json!({"textDocument": {"uri": uri}}));
+        assert!(
+            folds
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|fold| fold["startLine"] == 0 && fold["endLine"] == 1)
+        );
+        let selection = server.selection_ranges(&json!({
+            "textDocument": {"uri": uri},
+            "positions": [{"line": 4, "character": 15}]
+        }));
+        assert_eq!(selection[0]["range"]["start"]["character"], 14);
+        assert!(selection[0]["parent"]["parent"].is_object());
     }
 
     #[test]

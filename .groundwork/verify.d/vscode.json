@@ -2,7 +2,7 @@
   "checks": {
     "pear-lsp-tests": {
       "command": "cargo test -p pear-lsp",
-      "expect": "The Pear language-server protocol, parsing diagnostics, qualified library completion, callback signature help, hover, navigation, references, rename, formatting and Unicode ranges pass their focused tests.",
+      "expect": "The Pear language-server protocol, parsing diagnostics, qualified library completion, receiver-type member completion, callback and method signature help, hover, inlay hints, folding and selection ranges, navigation, references, rename, formatting and Unicode ranges pass their focused tests.",
       "paths": ["crates/pear-lsp/**", "crates/pear-core/**", "crates/pear-parser/**", "crates/pear-checker/**", "stdlib/std/**"],
       "covers": ["pear-editor"]
     },
@@ -22,8 +22,8 @@
   "behaviours": {
     "pear-editor": {
       "description": "Provide Pear syntax highlighting and language-server editor features in Visual Studio Code.",
-      "paths": ["crates/pear-lsp/**", "editors/vscode/**", "README.md"],
-      "entry": "pear-lsp stdio server and editors/vscode extension",
+      "paths": ["crates/pear-lsp/**", "crates/pear-cli/src/lsp.rs", "editors/vscode/**", "README.md"],
+      "entry": "pear-lsp stdio server, pear lsp install and editors/vscode extension",
       "guide": ".groundwork/guides/vscode.md#journey"
     }
   }

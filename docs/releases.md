@@ -116,7 +116,8 @@ The bundle contains:
 ## Install the VS Code extension
 
 Download `pear-language-*.vsix` from the same snapshot as your toolkit archive.
-In running VS Code, run **Extensions: Install from VSIX…** in the Command
+Run `pear lsp install --vsix pear-language-*.vsix` to check `bin/pear-lsp` and
+install the extension with VS Code's `code` command. Otherwise, in running VS Code, run **Extensions: Install from VSIX…** in the Command
 Palette, select the downloaded file, and reload the window if prompted.
 Set **Pear: Server Path** (`pear.serverPath`) to the extracted `bin/pear-lsp`'s
 absolute path if it isn't on VS Code's `PATH`, then open a `.pr` file. The same

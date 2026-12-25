@@ -116,6 +116,14 @@ fn standard_path(name: &str) -> String {
     }
 }
 
+/// Names of the bundled standard modules, for editor import completion.
+pub fn standard_module_names() -> Vec<&'static str> {
+    pear_runtime::standard_sources()
+        .iter()
+        .map(|(name, _)| *name)
+        .collect()
+}
+
 /// Load the same embedded public source for the checker and editor.
 pub fn standard_module(name: &str) -> Option<ModuleUnit> {
     let (_, text) = pear_runtime::standard_sources()

@@ -147,6 +147,7 @@ dependencies = [
  "pear-backend",
  "pear-checker",
  "pear-core",
+ "pear-lsp",
  "pear-parser",
  "pear-verifier",
  "serde_json",

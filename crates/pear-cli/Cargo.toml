@@ -10,6 +10,7 @@ pear-parser = { path = "../pear-parser" }
 pear-checker = { path = "../pear-checker" }
 pear-verifier = { path = "../pear-verifier" }
 pear-backend = { path = "../pear-backend" }
+pear-lsp = { path = "../pear-lsp" }
 serde_json.workspace = true
 
 [[bin]]

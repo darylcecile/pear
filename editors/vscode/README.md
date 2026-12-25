@@ -1,10 +1,22 @@
 # Pear Language for Visual Studio Code
 
-This extension adds Pear (`.pr`) syntax highlighting and editor language features. The separate `pear-lsp` server provides parser and type-checking diagnostics, completion, hover, signature help, go-to-definition, references, rename, document and workspace symbols, formatting, semantic tokens, and quick fixes for compiler suggestions.
+This extension adds Pear (`.pr`) syntax highlighting and editor language features. The separate `pear-lsp` server provides parser and type-checking diagnostics, type-aware completion, hover with documentation, signature help, go-to-definition and type definition (including standard-library sources), checker-resolved references and rename, document highlights, document and workspace symbols, inlay hints for inferred types and parameter names, folding and selection ranges, formatting, semantic tokens, and quick fixes for compiler suggestions.
 
-Import `std.desktop as desk`, then type `desk.` to list the public controls and layouts. Use `import std.terminal as term` and type `term.` for terminal operations. Hover and signature help show callback types such as `fn(Nat) -> Nat`, ownership modes, effects and failures. Install the matching server when you update the extension.
+Completion after a dot uses the checked type of the receiver: `fib(10).` lists `Nat` methods such as `to_string`, a class value lists its fields and methods, and `Bool.` lists the `Bool` prototype. Import `std.desktop as desk`, then type `desk.` to list the public controls and layouts. Use `import std.terminal as term` and type `term.` for terminal operations. Hover and signature help show callback types such as `fn(Nat) -> Nat`, ownership modes, effects and failures. Install the matching server when you update the extension.
 
 ## Install
+
+With the Pear toolkit on your `PATH`, run:
+
+```sh
+pear lsp install
+```
+
+This places `pear-lsp` next to `pear`, checks that it answers the language-server handshake, and installs the extension through VS Code's `code` command when a `pear-language-*.vsix` is beside the toolkit or in the current directory (or pass `--vsix FILE`). Use `--dir DIR` to choose another location and `--no-editor` to skip the extension. Reload VS Code afterwards.
+
+The extension finds the server without configuration: it uses `pear.serverPath` when set, then `pear-lsp` on `PATH` or in `~/.cargo/bin`, `~/.local/bin` or `~/.pear/bin`, then `pear lsp`. Run **Pear: Restart Language Server** after changing the server.
+
+### Install manually
 
 Download `pear-language-*.vsix` and the matching toolkit archive for your
 platform from the same [GitHub snapshot release](https://github.com/darylcecile/pear/releases).
@@ -36,7 +48,7 @@ the extension and place the server in the remote environment where it runs.
    code --install-extension pear-language-0.1.0.vsix
    ```
 
-Reload the VS Code window if prompted and configure `pear.serverPath` as above.
+Reload the VS Code window if prompted. `pear lsp install` also installs a source-built `pear` as the server.
 
 ## Develop the extension
 

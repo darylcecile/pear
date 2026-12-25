@@ -74,8 +74,8 @@ This is an automated **main snapshot prerelease**, not a stable version.
 - Platforms: **Ubuntu 24.04 x86_64** and **macOS 15+ on Apple Silicon**.
 - Includes the Pear CLI/compiler, matching \`pear-lsp\` language server, native runtime
   archive and sources, embedded standard modules, examples and documentation.
-- Install the separate \`pear-language-$tag.vsix\` from this release in VS Code,
-  then set \`pear.serverPath\` to the extracted \`bin/pear-lsp\` if it is not on PATH.
+- Install the separate \`pear-language-$tag.vsix\` from this release with
+  \`pear lsp install --vsix pear-language-$tag.vsix\`, or from VS Code directly.
 
 Read the [installation guide](https://github.com/darylcecile/pear/blob/$commit/docs/releases.md).
 Use the archive and checksum for your platform.

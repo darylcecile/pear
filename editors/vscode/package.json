@@ -62,9 +62,16 @@
         "pear.serverPath": {
           "type": "string",
           "default": "pear-lsp",
-          "description": "Path to the Pear language-server executable."
+          "description": "Path to the Pear language-server executable. By default the extension finds `pear-lsp` on PATH or in common install directories, then falls back to `pear lsp`. Run `pear lsp install` to set it up."
         }
       }
-    }
+    },
+    "commands": [
+      {
+        "command": "pear.restartServer",
+        "title": "Restart Language Server",
+        "category": "Pear"
+      }
+    ]
   }
 }
