@@ -1814,6 +1814,11 @@ static void terminal_io(void) {
     text(ok(B("std.terminal.read_key")), "🍐");
     text(ok(B("std.terminal.read_key")), "q");
     err(B("std.terminal.read_key"));
+    // Darwin defers canonical input processing (PENDIN) until the next input query.
+    int pending;
+    CHECK(!ioctl(slave, FIONREAD, &pending) && pending == 1);
+    char newline;
+    CHECK(read(slave, &newline, 1) == 1 && newline == '\n');
     CHECK(!tcgetattr(slave, &after));
     CHECK(before.c_lflag == after.c_lflag && before.c_iflag == after.c_iflag);
     CHECK(before.c_cc[VMIN] == after.c_cc[VMIN] && before.c_cc[VTIME] == after.c_cc[VTIME]);
