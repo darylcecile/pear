@@ -59,10 +59,10 @@ jobs:
           brew install llvm@20 openssl@3 lld@20 coreutils
           echo "LLVM_SYS_201_PREFIX=$(brew --prefix llvm@20)" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
-      - name: Build the release compiler
+      - name: Build the release compiler and language server
         run: |
           rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.1 build --locked --release -p pear-cli --bin pear
+          cargo +1.100.1 build --locked --release -p pear-cli -p pear-lsp --bins
       - name: Exercise Apple Silicon, including JIT, processes, NEON and WASI
         if: runner.os == 'macOS'
         env:
@@ -74,8 +74,8 @@ jobs:
           export PEAR_WASM_HOST="$PWD/.groundwork/backend-tools/wasmtime-v52.0.1-aarch64-macos/wasmtime"
           bash .groundwork/scripts/check-macos.sh
           cargo test --locked --workspace
-      - name: Package the compiler and native runtime
-        run: bash scripts/package-release.sh "$RELEASE_TAG" target/release/pear dist
+      - name: Package the toolkit
+        run: bash scripts/package-release.sh "$RELEASE_TAG" target/release/pear target/release/pear-lsp dist
       - name: Retain release candidates
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -86,6 +86,35 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
             dist/RELEASE-NOTES.md
+
+  vsix:
+    needs: snapshot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ needs.snapshot.outputs.tag }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Package and inspect the VS Code extension
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          asset="$RUNNER_TEMP/pear-language-$RELEASE_TAG.vsix"
+          npm run package -- --out "$asset"
+          unzip -tq "$asset"
+          unzip -p "$asset" extension/package.json | jq -e '.publisher == "darylcecile" and .name == "pear-language"'
+      - name: Retain the VSIX
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pear-language-${{ env.RELEASE_TAG }}
+          if-no-files-found: error
+          retention-days: 7
+          path: ${{ runner.temp }}/pear-language-${{ env.RELEASE_TAG }}.vsix
 
   smoke:
     needs: [snapshot, build]
@@ -123,7 +152,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push'
-    needs: [snapshot, smoke]
+    needs: [snapshot, smoke, vsix]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -146,9 +175,11 @@ jobs:
             dir="pear-$platform-$RELEASE_TAG"
             (cd "$dir" && sha256sum --check "pear-$RELEASE_TAG-$platform.tar.gz.sha256")
           done
+          vsix="pear-language-$RELEASE_TAG/pear-language-$RELEASE_TAG.vsix"
+          test -s "$vsix"
           gh release create "$RELEASE_TAG" \
             --target "$RELEASE_COMMIT" \
             --title "Pear $RELEASE_TAG (main snapshot)" \
             --notes-file "pear-linux-x86_64-$RELEASE_TAG/RELEASE-NOTES.md" \
             --prerelease --latest=false \
-            */*.tar.gz */*.tar.gz.sha256
+            */*.tar.gz */*.tar.gz.sha256 "$vsix"

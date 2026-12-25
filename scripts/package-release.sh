@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 3 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-  echo "Usage: bash scripts/package-release.sh TAG PEAR_BINARY OUTPUT_DIRECTORY" >&2
+if [[ $# != 4 || ! $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "Usage: bash scripts/package-release.sh TAG PEAR_BINARY PEAR_LSP_BINARY OUTPUT_DIRECTORY" >&2
   exit 2
 fi
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 tag=$1
 binary=$(realpath "$2")
-mkdir -p "$3"
-output=$(realpath "$3")
+lsp=$(realpath "$3")
+mkdir -p "$4"
+output=$(realpath "$4")
 flags=(-std=c11 -O2 -fPIC -D_POSIX_C_SOURCE=200809L -pthread)
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
@@ -22,13 +23,15 @@ case "$(uname -s)-$(uname -m)" in
     flags+=(-isystem "$(brew --prefix openssl@3)/include")
     lipo "$binary" -verify_arch arm64
     codesign --verify --strict "$binary"
+    lipo "$lsp" -verify_arch arm64
+    codesign --verify --strict "$lsp"
     export COPYFILE_DISABLE=1
     ;;
   *) echo "Unsupported release host: $(uname -sm)" >&2; exit 1 ;;
 esac
 name="pear-${tag}-${platform}"
 stage="$output/.package-$tag"
-[[ -x $binary ]]
+[[ -x $binary && -x $lsp ]]
 mkdir "$stage"
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/bin" "$stage/$name/lib" "$stage/$name/share/pear/runtime" \
@@ -37,6 +40,7 @@ export TMPDIR="$stage/scratch"
 toolkit="$stage/$name"
 "$clang" --version | grep -q 'clang version 20\.'
 cp "$binary" "$toolkit/bin/pear"
+cp "$lsp" "$toolkit/bin/pear-lsp"
 cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
   "$toolkit/share/pear/runtime/"
 cp -R "$root/runtime/desktop" "$toolkit/share/pear/runtime/"
@@ -48,7 +52,7 @@ mkdir "$toolkit/share/pear/benchmarks"
 cp "$root/benchmarks/README.md" "$root/benchmarks/regex.c" "$toolkit/share/pear/benchmarks/"
 cp "$root/scripts/smoke-release.sh" "$toolkit/share/pear/tools/"
 cp "$root/docs/releases.md" "$toolkit/README.md"
-chmod 755 "$toolkit/bin/pear"
+chmod 755 "$toolkit/bin/pear" "$toolkit/bin/pear-lsp"
 version=$("$toolkit/bin/pear" --version)
 commit=$(git -C "$root" rev-parse HEAD)
 {
@@ -68,8 +72,10 @@ This is an automated **main snapshot prerelease**, not a stable version.
 - Compiler version: \`$version\`
 - Snapshot tag: \`$tag\`
 - Platforms: **Ubuntu 24.04 x86_64** and **macOS 15+ on Apple Silicon**.
-- Includes the Pear CLI/compiler, native runtime archive and C/header sources,
-  embedded standard modules plus readable sources, examples and documentation.
+- Includes the Pear CLI/compiler, matching \`pear-lsp\` language server, native runtime
+  archive and sources, embedded standard modules, examples and documentation.
+- Install the separate \`pear-language-$tag.vsix\` from this release in VS Code,
+  then set \`pear.serverPath\` to the extracted \`bin/pear-lsp\` if it is not on PATH.
 
 Read the [installation guide](https://github.com/darylcecile/pear/blob/$commit/docs/releases.md).
 Use the archive and checksum for your platform.

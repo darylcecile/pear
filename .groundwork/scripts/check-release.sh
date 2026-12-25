@@ -8,7 +8,7 @@ export TMPDIR="$work/compiler-scratch"
 save_evidence() {
   local status=$?
   if [[ -n ${GROUNDWORK_EVIDENCE_DIR:-} ]]; then
-    for file in build.log package.log smoke.log checksum.txt contents.txt version.txt help.txt check.json run.json compile.json native.txt; do
+    for file in build.log package.log smoke.log checksum.txt contents.txt version.txt help.txt check.json run.json compile.json native.txt legacy-fib.txt legacy-desktop.txt; do
       for source in "$work/$file" "$work/smoke/$file"; do
         if [[ -f $source ]]; then cp "$source" "$GROUNDWORK_EVIDENCE_DIR/$file"; fi
       done
@@ -25,9 +25,9 @@ trap save_evidence EXIT
 for script in scripts/package-release.sh scripts/smoke-release.sh .groundwork/scripts/check-{release,macos}.sh; do
   bash -n "$script"
 done
-cargo build --locked --release -p pear-cli --bin pear > "$work/build.log" 2>&1
+cargo build --locked --release -p pear-cli -p pear-lsp --bins > "$work/build.log" 2>&1
 tag="local-$(git rev-parse --short=12 HEAD)-$$"
-bash scripts/package-release.sh "$tag" target/release/pear "$work/dist" > "$work/package.log" 2>&1
+bash scripts/package-release.sh "$tag" target/release/pear target/release/pear-lsp "$work/dist" > "$work/package.log" 2>&1
 archives=("$work/dist/pear-$tag-"*.tar.gz)
 [[ ${#archives[@]} == 1 ]]
 archive=${archives[0]##*/}

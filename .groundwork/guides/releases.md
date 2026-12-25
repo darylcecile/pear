@@ -7,7 +7,8 @@ Both use LLVM 20, Clang 20, a native linker, libcurl and OpenSSL 3. See
 [installation and release semantics](../../docs/releases.md).
 The CLI embeds public Pear modules and resolves native runtime sources from
 `../share/pear/runtime` beside its executable, with a source-tree fallback
-for Cargo development.
+for Cargo development. Only programs that use `std.desktop` require the desktop
+runtime sources.
 
 Main snapshots use unique run/attempt/commit tags because the Cargo version
 does not change with every main commit. They are prereleases, not stable
@@ -22,8 +23,10 @@ the documented build dependencies. It builds the release-profile CLI, compiles
 the native runtime archive, packages the runtime sources, stdlib, examples and
 docs, verifies the checksum and extracts the result into a new directory.
 The packaged smoke driver checks version/help, embedded standard imports,
-JIT output, and a compiled native executable with fresh caches. On macOS
-check the ARM64 slice and code signature before and after packaging.
+JIT output, a compiled native executable, and the packaged language server's
+stdio protocol. It also runs an existing non-desktop program against the older
+runtime layout without desktop sources. On macOS check both executables'
+ARM64 slices and code signatures before and after packaging.
 Rebuild the native program at the same path and check its new output.
 
 Saved evidence includes build/package logs, checksums, archive contents, the version and help text,
@@ -37,7 +40,8 @@ Actions execution or release publication.
 
 Each smoke job runs on a new host of the same platform without a source
 checkout. This prevents a build-agent runtime path from hiding an incomplete
-archive. Both smoke jobs must pass before the main-only publish job starts.
+archive. Both smoke jobs and the platform-independent VSIX packaging job must
+pass before the main-only publish job starts.
 PRs have read-only permissions. A local check does not prove Actions success.
 
 On Apple Silicon, install `llvm@20`, `openssl@3`, `lld@20` and `coreutils`.

@@ -100,15 +100,27 @@ Keep the complete extracted directory.
 Do not copy only `bin/pear` to another location.
 The executable locates `share/pear/runtime` relative to its own location.
 You can move the whole directory or symlink its executable.
+Programs importing `std.desktop` also require the desktop runtime sources.
+If Homebrew is missing those files, run `brew upgrade --fetch-HEAD darylcecile/pear/pear`.
 The bundle contains:
 
 - `bin/pear`: the CLI and LLVM compiler, with embedded public standard modules.
+- `bin/pear-lsp`: the matching language server for VS Code.
 - `lib/libpear_runtime.a`: the compiled native C runtime.
 - `share/pear/runtime/`: runtime C and header files. Pear compiles these for
   each target and caches the result; it does not use a build-machine path.
 - `share/pear/stdlib/`: readable copies of the embedded standard modules.
 - `share/pear/examples/` and `share/pear/docs/`: examples and reference docs.
 - `BUILD-INFO.txt`: compiler version, source commit and snapshot tag.
+
+## Install the VS Code extension
+
+Download `pear-language-*.vsix` from the same snapshot as your toolkit archive.
+In running VS Code, run **Extensions: Install from VSIX…** in the Command
+Palette, select the downloaded file, and reload the window if prompted.
+Set **Pear: Server Path** (`pear.serverPath`) to the extracted `bin/pear-lsp`'s
+absolute path if it isn't on VS Code's `PATH`, then open a `.pr` file. The same
+VSIX works with either toolkit, and neither installation needs a checkout.
 
 ## Test the installation
 
@@ -126,7 +138,8 @@ pear compile main.pr --target native -o ./main
 
 Both executions print `pear`.
 The archive also includes the exact release smoke test.
-It checks version, help, source checks and embedded imports.
+It checks version, help, source checks, embedded imports and the packaged language
+server. It also runs an existing non-desktop program with an older runtime layout.
 It checks that JIT and native output match, including a SHA-256 digest.
 Give it a new working directory:
 
@@ -164,9 +177,11 @@ Tags target the pushed commit, not whatever commit is newest when publishing.
 Different main pushes can build in parallel without overwriting each other.
 Snapshots do not replace the latest stable release.
 
-The workflow builds the CLI and runtime on Ubuntu 24.04 and macOS 15.
+The workflow builds the CLI, runtime, and language server on Ubuntu 24.04 and
+macOS 15, and packages one platform-independent VSIX.
 On each platform, a fresh runner downloads and tests its archive without
-checking out the source. Both platforms must pass before publication.
+checking out the source. Both platforms and the VSIX job must pass before
+publication.
 Only the publication job receives `contents: write`.
 Build and test jobs use read-only repository permissions.
 All artifact transfers stay in GitHub Actions and GitHub Releases.
@@ -179,8 +194,8 @@ For a local packaging check with the build toolchain installed:
 ```sh
 # macOS: export LLVM_SYS_201_PREFIX="$(brew --prefix llvm@20)"
 # Ubuntu: export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
-cargo build --locked --release -p pear-cli --bin pear
-bash scripts/package-release.sh local-test target/release/pear dist
+cargo build --locked --release -p pear-cli -p pear-lsp --bins
+bash scripts/package-release.sh local-test target/release/pear target/release/pear-lsp dist
 ```
 
 The local package helper does not publish anything.

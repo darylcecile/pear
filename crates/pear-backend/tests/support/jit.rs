@@ -10,7 +10,7 @@ fn compiler() -> Compiler {
     };
     Compiler {
         engine: Engine::new(&tools).unwrap(),
-        cache: Cache::new(&tools, &options).unwrap(),
+        cache: Cache::new(&tools, &options, false).unwrap(),
         work: WorkDir::new(&options).unwrap(),
         program: Lowered {
             functions: BTreeMap::new(),

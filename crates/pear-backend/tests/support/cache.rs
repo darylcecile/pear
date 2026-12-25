@@ -10,7 +10,7 @@ fn cache_hits_skip_clang_and_body_or_abi_changes_compile_again() {
     let work = WorkDir::new(&options).unwrap();
     let mut options = options;
     options.cache_dir = work.path.join("retained");
-    let mut cache = Cache::new(&tools, &options).unwrap();
+    let mut cache = Cache::new(&tools, &options, false).unwrap();
     let first = "int sum(int x,int y){return x+y;}";
     let (path, compiled) = cache.artifact(first, "o", &work.path).unwrap();
     assert!(compiled);
@@ -88,7 +88,7 @@ fn transitive_body_edits_invalidate_an_unchanged_caller_object() {
     };
     let work = WorkDir::new(&options).unwrap();
     options.cache_dir = work.path.join("artifacts");
-    let cache = Cache::new(&tools, &options).unwrap();
+    let cache = Cache::new(&tools, &options, false).unwrap();
     let (old, compiled) = cache
         .dependent_artifact(source, "o", &before.dependencies[key], &work.path)
         .unwrap();
@@ -128,7 +128,7 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
     fs::write(&compiler, "#!/bin/sh\nexec \"$0.real\" \"$@\"\n").unwrap();
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
     tools.clang = compiler.clone();
-    let before = Cache::new(&tools, &options).unwrap();
+    let before = Cache::new(&tools, &options, false).unwrap();
     let source = "int unchanged(void){return 55;}";
     let (old, compiled) = before.artifact(source, "o", &work.path).unwrap();
     assert!(compiled);
@@ -147,7 +147,7 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
             .unwrap()
             .stdout
     );
-    let after = Cache::new(&tools, &options).unwrap();
+    let after = Cache::new(&tools, &options, false).unwrap();
     let (new, compiled) = after.artifact(source, "o", &work.path).unwrap();
     assert!(compiled);
     assert_ne!(old, new);
@@ -256,7 +256,7 @@ fn cache_io_failures_do_not_publish_an_artifact() {
     };
     let work = WorkDir::new(&options).unwrap();
     options.cache_dir = work.path.join("artifacts");
-    let cache = Cache::new(&tools, &options).unwrap();
+    let cache = Cache::new(&tools, &options, false).unwrap();
     let source = "int io_test(void){return 7;}";
     let key = cache.key(source, "o", "");
     let artifact = cache.root.join(format!("{key}.o"));
@@ -271,8 +271,8 @@ fn cache_io_failures_do_not_publish_an_artifact() {
     assert!(!artifact.exists());
     let mut unavailable = tools;
     unavailable.llvm_library = work.path.join("removed-LLVM.so");
-    assert!(Cache::new(&unavailable, &options).is_err());
+    assert!(Cache::new(&unavailable, &options, false).is_err());
     options.cache_dir = work.path.join("not-a-directory");
     fs::write(&options.cache_dir, "file").unwrap();
-    assert!(Cache::new(&cache.tools, &options).is_err());
+    assert!(Cache::new(&cache.tools, &options, false).is_err());
 }
