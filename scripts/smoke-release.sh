@@ -12,9 +12,12 @@ mkdir "$work/project" "$work/tool-scratch"
 export TMPDIR="$work/tool-scratch"
 cd "$work/project"
 pear="$toolkit/bin/pear"
+lsp="$toolkit/bin/pear-lsp"
 if [[ $(uname -s) == Darwin ]]; then
   lipo "$pear" -verify_arch arm64
   codesign --verify --strict "$pear"
+  lipo "$lsp" -verify_arch arm64
+  codesign --verify --strict "$lsp"
 fi
 test -s "$toolkit/lib/libpear_runtime.a"
 test -s "$toolkit/share/pear/runtime/pear_runtime.c"
@@ -31,6 +34,71 @@ done
 grep -q '^pear ' "$work/version.txt"
 "$pear" --help > "$work/help.txt"
 grep -q 'Usage: pear' "$work/help.txt"
+cat > fib.pr <<'EOF'
+fn fib(n: Nat) -> Nat {
+  var (a, b) = (0, 1)
+  repeat n {
+    (a, b) = (b, a + b)
+  }
+  return a;
+}
+
+log(fib(10)) // 55
+EOF
+legacy="$work/legacy"
+mkdir -p "$legacy/bin" "$legacy/share/pear/runtime"
+cp "$pear" "$legacy/bin/pear"
+cp "$toolkit/share/pear/runtime/"*.{c,h,inc} "$legacy/share/pear/runtime/"
+ln -s "$legacy/bin/pear" "$work/pear"
+"$work/pear" run fib.pr > "$work/legacy-fib.txt"
+grep -qx '55' "$work/legacy-fib.txt"
+printf 'import std.desktop as desk\nlog("desktop")\n' > desktop.pr
+if "$work/pear" run desktop.pr > "$work/legacy-desktop.txt" 2>&1; then
+  echo "Expected the older toolkit to reject desktop programs" >&2
+  exit 1
+fi
+grep -Eq 'cannot read Pear runtime file .*/legacy/.*runtime/desktop/window\.h:' \
+  "$work/legacy-desktop.txt"
+python3 - "$lsp" "$PWD/fib.pr" <<'PY'
+import json
+import pathlib
+import subprocess
+import sys
+
+def frame(message):
+    body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+    return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+uri = pathlib.Path(sys.argv[2]).as_uri()
+requests = [
+    {"id": 1, "method": "initialize", "params": {}},
+    {"method": "initialized", "params": {}},
+    {"method": "textDocument/didOpen", "params": {"textDocument": {
+        "uri": uri, "languageId": "pear", "version": 1, "text": "let broken: Nat = false\n",
+    }}},
+    {"id": 2, "method": "shutdown"},
+    {"method": "exit"},
+]
+result = subprocess.run(
+    [sys.argv[1]], input=b"".join(map(frame, requests)), stdout=subprocess.PIPE,
+    check=True, timeout=15,
+)
+messages = []
+remaining = result.stdout
+while remaining:
+    header, remaining = remaining.split(b"\r\n\r\n", 1)
+    length = int(header.removeprefix(b"Content-Length: "))
+    messages.append(json.loads(remaining[:length]))
+    remaining = remaining[length:]
+assert any(m.get("id") == 1 and "capabilities" in m.get("result", {}) for m in messages), messages
+assert any(
+    m.get("method") == "textDocument/publishDiagnostics"
+    and m["params"]["uri"] == uri
+    and any(d["severity"] == 1 for d in m["params"]["diagnostics"])
+    for m in messages
+), messages
+print("PASS: unpacked pear-lsp initializes and diagnoses an open document")
+PY
 cat > main.pr <<'EOF'
 import std.maths as maths
 import std.regex as regex

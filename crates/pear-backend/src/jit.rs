@@ -299,6 +299,11 @@ pub(crate) fn run(
     let work = WorkDir::new(options)?;
     let directory = work.path.clone();
     let desktop = result.program.modules.contains_key("std.desktop");
+    let options = BuildOptions {
+        target: Target::Jit,
+        ..options.clone()
+    };
+    let cache = Cache::new(&tools, &options, desktop)?;
     // ORC keeps dynamic libraries loaded. Register the native classes only
     // once per process, even when an embedding runs multiple Pear programs.
     static DESKTOP_LOADED: OnceLock<()> = OnceLock::new();
@@ -306,7 +311,7 @@ pub(crate) fn run(
         let library = directory
             .join("desktop")
             .with_extension(std::env::consts::DLL_EXTENSION);
-        let mut command = toolchain::clang(&tools, options);
+        let mut command = toolchain::clang(&tools, &options);
         command.arg(if cfg!(target_os = "macos") {
             "-dynamiclib"
         } else {
@@ -326,13 +331,9 @@ pub(crate) fn run(
         .as_deref()
         .map(toolchain::path_cstring)
         .transpose()?;
-    let options = BuildOptions {
-        target: Target::Jit,
-        ..options.clone()
-    };
     let mut compiler = Compiler {
         engine,
-        cache: Cache::new(&tools, &options)?,
+        cache,
         work,
         program,
         compiled: BTreeMap::new(),

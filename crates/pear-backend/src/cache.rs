@@ -1,4 +1,7 @@
-use crate::{RUNTIME_FILES, Result, WorkDir, error, execute, io, runtime_dir, toolchain};
+use crate::{
+    DESKTOP_RUNTIME_FILES, RUNTIME_FILES, Result, WorkDir, error, execute, io, runtime_dir,
+    toolchain,
+};
 use pear_core::contracts::{BuildOptions, Toolchain};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,7 +20,7 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    pub fn new(tools: &Toolchain, options: &BuildOptions) -> Result<Self> {
+    pub fn new(tools: &Toolchain, options: &BuildOptions, desktop: bool) -> Result<Self> {
         let root = options.cache_dir.join("llvm-artifacts");
         io(fs::create_dir_all(&root))?;
         let root = io(root.canonicalize())?;
@@ -25,8 +28,16 @@ impl Cache {
         io(fs::create_dir_all(&digests))?;
         let mut identity = b"pear-llvm-cache-v1\0".to_vec();
         let runtime = runtime_dir();
-        for name in RUNTIME_FILES {
-            identity.extend(io(fs::read(runtime.join(name)))?);
+        let desktop_files = if desktop { DESKTOP_RUNTIME_FILES } else { &[] };
+        for name in RUNTIME_FILES.iter().chain(desktop_files) {
+            let path = runtime.join(name);
+            let source = fs::read(&path).map_err(|failure| {
+                error(format!(
+                    "cannot read Pear runtime file {}: {failure}; reinstall the matching Pear toolkit or upgrade your Homebrew installation",
+                    path.display()
+                ))
+            })?;
+            identity.extend(source);
             identity.push(0);
         }
         identity.extend(execute(Command::new(&tools.clang).arg("--version"))?.stdout);

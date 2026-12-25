@@ -76,6 +76,9 @@ const RUNTIME_FILES: &[&str] = &[
     "pear_captures.c",
     "pear_unicode.c",
     "pear_categories.inc",
+];
+
+const DESKTOP_RUNTIME_FILES: &[&str] = &[
     "desktop/window.h",
     "desktop/bindings.c",
     "desktop/gtk.c",
@@ -84,13 +87,11 @@ const RUNTIME_FILES: &[&str] = &[
 
 fn runtime_dir() -> PathBuf {
     if let Ok(executable) = std::env::current_exe()
+        && let Ok(executable) = executable.canonicalize()
         && let Some(bin) = executable.parent()
     {
         let installed = bin.join("../share/pear/runtime");
-        if RUNTIME_FILES
-            .iter()
-            .all(|name| installed.join(name).is_file())
-        {
+        if installed.is_dir() {
             return installed;
         }
     }
@@ -167,7 +168,9 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     let mut work = WorkDir::new(options)?;
     let c_path = work.path.join("program.c");
     let ir_path = work.path.join("program.ll");
-    let cache = cache::Cache::new(&tools, options)?;
+    let desktop =
+        options.target == Target::Native && result.program.modules.contains_key("std.desktop");
+    let cache = cache::Cache::new(&tools, options, desktop)?;
     let source = program.native_source();
     io(fs::write(&c_path, &source))?;
     let (ir, _) = cache.artifact(&source, "ll", &work.path)?;
@@ -214,8 +217,6 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         );
     }
     objects.push(cache.artifact(&program.entry_source(), "o", &work.path)?.0);
-    let desktop =
-        options.target == Target::Native && result.program.modules.contains_key("std.desktop");
     let runtime = runtime_source(desktop);
     objects.push(cache.artifact(&runtime, "o", &work.path)?.0);
     if options.target == Target::Wasm {

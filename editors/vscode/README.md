@@ -6,6 +6,20 @@ Import `std.desktop as desk`, then type `desk.` to list the public controls and 
 
 ## Install
 
+Download `pear-language-*.vsix` and the matching toolkit archive for your
+platform from the same [GitHub snapshot release](https://github.com/darylcecile/pear/releases).
+Follow the [snapshot installation guide](https://github.com/darylcecile/pear/blob/main/docs/releases.md)
+to verify and extract the toolkit.
+
+In your running VS Code, run **Extensions: Install from VSIX…** from the Command
+Palette and select the downloaded file. Reload the window if prompted.
+Set **Pear: Server Path** (`pear.serverPath`) to the absolute path of the
+extracted `bin/pear-lsp` if it is not already on VS Code's `PATH`. Open a `.pr`
+file to activate Pear support. With Remote SSH, WSL, or a dev container, install
+the extension and place the server in the remote environment where it runs.
+
+### Install from source
+
 1. Install Rust and Cargo using the [Pear getting started guide](https://github.com/darylcecile/pear/blob/main/docs/getting-started.md).
 2. From the repository root, install the language server:
 
@@ -22,7 +36,7 @@ Import `std.desktop as desk`, then type `desk.` to list the public controls and 
    code --install-extension pear-language-0.1.0.vsix
    ```
 
-Restart VS Code or reload the window. Open a `.pr` file to activate Pear support. The `pear-lsp` executable must be on `PATH`. If it is installed elsewhere, set **Pear: Server Path** (`pear.serverPath`) to its absolute path in VS Code settings.
+Reload the VS Code window if prompted and configure `pear.serverPath` as above.
 
 ## Develop the extension
 

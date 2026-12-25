@@ -2,11 +2,11 @@
   "checks": {
     "release-toolkit": {
       "command": "bash .groundwork/scripts/check-release.sh",
-      "expect": "The host archive has a valid checksum. Its CLI runs embedded modules, Unicode captures, a literal child argument and SHA-256 in the JIT and a native executable. On macOS the CLI has a valid ARM64 signature.",
+      "expect": "The archive checksum is valid. The CLI runs embedded modules in the JIT and a native executable, and runs an existing non-desktop program with the older runtime layout. The packaged LSP initializes and reports document diagnostics. On macOS both executables have valid ARM64 signatures.",
       "kind": "workflow",
       "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "Formula/pear.rb", "crates/pear-backend/src/lib.rs", ".groundwork/scripts/check-release.sh", ".groundwork/scripts/check-macos.sh"],
       "covers": ["relocatable-toolkit"],
-      "artifacts": ["build.log", "package.log", "smoke.log", "checksum.txt", "contents.txt", "version.txt", "help.txt", "check.json", "run.json", "compile.json", "native.txt"]
+      "artifacts": ["build.log", "package.log", "smoke.log", "checksum.txt", "contents.txt", "version.txt", "help.txt", "check.json", "run.json", "compile.json", "native.txt", "legacy-fib.txt", "legacy-desktop.txt"]
     }
   },
   "behaviours": {
