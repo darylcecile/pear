@@ -1,4 +1,15 @@
 fn main() -> std::process::ExitCode {
+    // `pear lsp install` links `pear-lsp` to this executable.
+    let invoked_as_server = std::env::args_os()
+        .next()
+        .map(std::path::PathBuf::from)
+        .and_then(|path| path.file_stem().map(|stem| stem.to_owned()))
+        .is_some_and(|stem| stem == "pear-lsp");
+    if invoked_as_server {
+        return std::process::ExitCode::from(
+            pear_cli::lsp::serve(&mut std::io::stderr().lock()) as u8
+        );
+    }
     let arguments = match std::env::args_os()
         .skip(1)
         .map(std::ffi::OsString::into_string)

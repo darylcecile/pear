@@ -1,5 +1,6 @@
 //! The Pear command line and its shared, check-only compiler pipeline.
 
+pub mod lsp;
 mod options;
 mod output;
 mod testing;
@@ -20,6 +21,7 @@ pub const HELP: &str = "\
 Pear — check and compile Pear source
 
 Usage: pear <check|expand|test|run|compile|lint|fmt> [FILE ...] [OPTIONS]
+       pear lsp [serve|install]
 
   check              Check types, ownership, effects, and required proofs.
   expand             Show annotations and generated Pear declarations.
@@ -28,6 +30,7 @@ Usage: pear <check|expand|test|run|compile|lint|fmt> [FILE ...] [OPTIONS]
   compile            Build a native executable or a WebAssembly module.
   lint               Check source and report unused imports.
   fmt                Format source with two spaces per level.
+  lsp                Run the language server; `pear lsp install` sets up editors.
 
 Options:
   --json             Write one JSON result to standard output.
@@ -122,6 +125,9 @@ fn file_error(path: &Path, message: impl Into<String>) -> Diagnostic {
 
 /// Execute a command with explicit output streams for embedding and testing.
 pub fn run_with_io(arguments: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    if arguments.first().is_some_and(|command| command == "lsp") {
+        return lsp::run(&arguments[1..], stdout, stderr);
+    }
     let json = arguments
         .iter()
         .take_while(|arg| arg.as_str() != "--")

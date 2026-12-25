@@ -826,3 +826,38 @@ fn benchmark_tool_rejects_wrong_workloads_and_incremental_results() {
         assert!(expected_directory.join("benchmark-failure.json").is_file());
     }
 }
+
+#[test]
+fn lsp_install_links_a_working_language_server() {
+    let fixture = Fixture::new();
+    let dir = fixture.0.join("bin");
+    let dir_text = dir.to_str().unwrap();
+    let output = cli(&["lsp", "install", "--dir", dir_text, "--no-editor"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Installed pear-lsp"), "{stdout}");
+    let server = dir.join(format!("pear-lsp{}", std::env::consts::EXE_SUFFIX));
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+    let mut child = Command::new(&server)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(
+        child.stdin.take().unwrap(),
+        "Content-Length: {}\r\n\r\n{body}Content-Length: {}\r\n\r\n{exit}",
+        body.len(),
+        exit.len()
+    )
+    .unwrap();
+    let response = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(
+        response.contains("\"inlayHintProvider\":true"),
+        "{response}"
+    );
+    let again = cli(&["lsp", "install", "--dir", dir_text, "--no-editor"]);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("already installed"));
+    let conflict = cli(&["lsp", "install", "--vsix", "x.vsix", "--no-editor"]);
+    assert_eq!(conflict.status.code(), Some(2));
+}
