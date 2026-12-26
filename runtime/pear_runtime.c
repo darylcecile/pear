@@ -1317,13 +1317,18 @@ static int serialize(const PearValue *v, const char **text, size_t *size, size_t
     *count = utf8_scalars(*text, *size);
     return 1;
 }
+static const char *text_find(const PearValue *source, const PearValue *needle) {
+    /* Darwin's memmem returns NULL for an empty needle. Pear matches at byte zero. */
+    if (!needle->as.text.size) return source->as.text.bytes;
+    return memmem(source->as.text.bytes, source->as.text.size, needle->as.text.bytes, needle->as.text.size);
+}
 PearScalar pear_test(PearContext *c, PearOperator op, const PearValue *a, const PearValue *b) {
     if (op == PEAR_EQUAL) return pear_scalar_bool(pear_equal(a, b));
     if (op == PEAR_NOT_EQUAL) return pear_scalar_bool(!pear_equal(a, b));
     if (op == PEAR_IN) {
         if (b && b->tag == PEAR_STRING) {
             if (!require(c, a, PEAR_STRING)) return pear_no_scalar();
-            return pear_scalar_bool(memmem(b->as.text.bytes, b->as.text.size, a->as.text.bytes, a->as.text.size) != NULL);
+            return pear_scalar_bool(text_find(b, a) != NULL);
         }
         if (b && b->tag == PEAR_MAP) return pear_scalar_bool(map_find(b, a) != SIZE_MAX);
         if (b && is_sequence(b->tag)) {
@@ -2760,9 +2765,9 @@ void pear_report_error(PearContext *c, const PearValue *payload) {
 static PearValue *replace_first(PearContext *c, size_t count, PearValue *const *args) {
     if (!arity(c, count, 3)) return NULL;
     for (size_t i = 0; i < 3; ++i) if (!require(c, args[i], PEAR_STRING)) return NULL;
-    const char *source = args[0]->as.text.bytes, *search = args[1]->as.text.bytes;
+    const char *source = args[0]->as.text.bytes;
     size_t n = args[0]->as.text.size, search_n = args[1]->as.text.size, replace_n = args[2]->as.text.size;
-    const char *match = memmem(source, n, search, search_n);
+    const char *match = text_find(args[0], args[1]);
     if (!match) return pear_clone(c, args[0]);
     size_t found = (size_t)(match - source);
     if (replace_n > SIZE_MAX - (n - search_n) - 1) return arithmetic_error(c);

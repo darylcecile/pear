@@ -710,6 +710,7 @@ static void strings_data_math(void) {
     text(B("String.replace", source, S("green"), S("ripe")), "ripe green pear");
     text(source, "green green pear");
     text(B("string_replace_first", source, S(""), S("a ")), "a green green pear");
+    text(B("String.replace", S(""), S(""), S("pear")), "pear");
     text(B("string_replace_first", source, S("missing"), S("x")), "green green pear");
     CHECK(!pear_builtin(c, "String.replace", 2, (PearValue *[]){source, source})); clear_error();
     CHECK(!B("String.replace", I(1), source, source)); clear_error();
@@ -1747,6 +1748,7 @@ static void primitive_values(void) {
     CHECK(pear_as_bool(c, O(pear_binary(c, "in", S("ea"), S("pear")))));
     CHECK(pear_as_bool(c, O(pear_binary(c, "in", S("🍐"), S("a🍐b")))));
     CHECK(pear_as_bool(c, O(pear_binary(c, "in", S(""), S("")))));
+    CHECK(pear_as_bool(c, O(pear_binary(c, "in", S(""), S("pear")))));
     CHECK(!pear_as_bool(c, O(pear_binary(c, "in", S("pears"), S("pear")))));
     CHECK(!pear_as_bool(c, O(pear_binary(c, "in", S("z"), S("pear")))));
     CHECK(pear_as_bool(c, O(pear_binary(c, "in", O(pear_string("\0", 1)), nul))));
