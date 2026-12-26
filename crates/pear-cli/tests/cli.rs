@@ -1010,3 +1010,34 @@ fn lsp_install_links_a_working_language_server() {
     let conflict = cli(&["lsp", "install", "--vsix", "x.vsix", "--no-editor"]);
     assert_eq!(conflict.status.code(), Some(2));
 }
+
+#[test]
+fn environment_secrets_stay_redacted_and_output_streams_keep_raw_bytes() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "main.pr",
+        r#"
+import std.cli as cli
+import std.env as env
+
+let token = try env.get("PEAR_TEST_TOKEN")
+log(token)
+log(token.use() == "a=b")
+try cli.write_stdout(try Bytes.from_list([0, 255]))
+try cli.write_stderr("problem".bytes())
+"#,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_pear"))
+        .args(["compile", "main.pr", "--output", "program"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = Command::new(fixture.0.join("program"))
+        .env("PEAR_TEST_TOKEN", "a=b")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"[env.PEAR_TEST_TOKEN]\ntrue\n\0\xff");
+    assert_eq!(output.stderr, b"problem");
+}

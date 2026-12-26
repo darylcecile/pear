@@ -432,7 +432,9 @@ log(try maths.pow(2.0, 3.0))
 match maths.sqrt(-1.0) {{ Ok(value) => log(value); Err(error) => log("math error") }}
 log(data.sort([3, 1, 2]))
 log(data.range(1, 3))
-log(len(data.list[Int]()))
+var grown = data.list[Int]()
+data.append(mut grown, 4)
+log(len(grown) - 1)
 log(len(data.set[Int]()))
 var mapping = data.map[String, Int]()
 data.put(mut mapping, "pear", 4)
@@ -774,4 +776,135 @@ log(try maths.sqrt(9.0))
         );
     }
     assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
+}
+
+#[test]
+fn text_secret_and_json_values_agree_on_every_target() {
+    let result = checked(
+        r#"
+import std.builder as builder
+import std.data as data
+import std.env as env
+import std.json as json
+import std.secret as secret
+
+class Login { construct(user: String, password: secret.Secret) {} }
+
+let fruit = try String.from_codepoint(0x1F350)
+log(fruit)
+log(try fruit.codepoint_at(0))
+log(try String.from_codepoints([72, 105, 127824]))
+log("Hi🍐".codepoints())
+log(try data.text(try Bytes.from_list([240, 159, 141, 144])))
+match String.from_codepoint(0xD800) { Ok(text) => log(text); Err(error) => log(error.message) }
+match String.from_codepoints([0x110000]) { Ok(text) => log(text); Err(error) => log(error.message) }
+match fruit.codepoint_at(1) { Ok(code) => log(code); Err(error) => log(error.message) }
+match Bytes.from_list([256]) { Ok(bytes) => log(bytes); Err(error) => log(error.message) }
+
+let password = secret.create("hunter2")
+log(password)
+log(Login("ada", password))
+log(password.use())
+var line = "key: " + password
+line += password
+log(line)
+match env.get("PEAR_TEST_MISSING") { Ok(value) => log(value); Err(error) => log(error.message) }
+
+var text = builder.create()
+builder.append(mut text, "gre")
+builder.append_bytes(mut text, "en".bytes())
+log(try builder.to_text(text))
+var numbers = [1]
+data.append(mut numbers, 2)
+log(numbers)
+
+let value = try json.parse("{\"items\": [1, 2.0, null], \"name\": \"\\u00e9\"}")
+log(try json.stringify(value))
+log(try (try (try value.field("items")).item(0)).as_int())
+match json.parse("[1,]") { Ok(item) => log(item.kind()); Err(error) => log(error.message) }
+"#,
+    );
+    let directory = Directory::new();
+    let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
+    assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
+    assert_eq!(
+        jit.stdout,
+        concat!(
+            "🍐\n127824\nHi🍐\n[72, 105, 127824]\n🍐\n",
+            "expected a Unicode scalar value\nexpected Unicode scalar values\n",
+            "codepoint index is out of bounds\nexpected bytes from 0 through 255\n",
+            "[redacted]\n__main__.Login{user: ada, password: [redacted]}\nhunter2\nkey: [redacted][redacted]\n",
+            "PEAR_TEST_MISSING is not set\ngreen\n[1, 2]\n",
+            "{\"items\":[1,2.0,null],\"name\":\"é\"}\n1\ninvalid JSON near byte 4\n",
+        )
+    );
+    assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
+    assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);
+}
+
+#[test]
+fn effects_carry_secret_and_json_values_and_only_json_replays() {
+    let directory = Directory::new();
+    let recording = directory.0.join("recording.json");
+    fs::write(
+        &recording,
+        r#"{"version":1,"calls":[{"effect":"__main__.Vault","operation":"config","arguments":[],"result":{"Ok":[3,2.5,null,{"n":true}]}}]}"#,
+    )
+    .unwrap();
+    let result = checked(&format!(
+        r#"
+import std.json.{{Value, from_int}}
+import std.secret.{{Secret, create}}
+effect Vault {{
+  fn key() -> Secret
+  fn config() -> List[Value]
+}}
+class Memory {{
+  fn key() -> Secret {{ create("hunter2") }}
+  fn config() -> List[Value] {{ [from_int(3)] }}
+}}
+provide Vault = Memory() {{
+  log(Vault.key())
+  log(Vault.key().use())
+  log(Vault.config())
+}}
+provide Vault = Replay({:?}) {{ log(Vault.config()) }}
+"#,
+        recording.display()
+    ));
+    assert_eq!(
+        compiled(&result, &directory, Target::Native),
+        "[redacted]\nhunter2\n[3]\n[3, 2.5, (), {n: true}]\n"
+    );
+}
+
+#[test]
+fn streams_copy_files_natively_and_report_missing_wasm_support() {
+    let directory = Directory::new();
+    let path = directory.0.join("lines.txt");
+    let result = checked(&format!(
+        r#"
+import std.files.{{Files, FileError}}
+import std.stream as stream
+
+fn copy(path: String) uses Files fails FileError {{
+  var writer = try stream.writer(path)
+  try stream.write(mut writer, "one\ntwo".bytes())
+  try stream.close(mut writer)
+  var reader = try stream.reader(path)
+  log((try stream.read_line(mut reader)).trim())
+  let rest = try stream.read(mut reader)
+  log(rest == "two".bytes())
+  let end = try stream.read(mut reader)
+  log(end == "".bytes())
+}}
+match copy({:?}) {{ Ok(done) => log("done"); Err(error) => log(error.message) }}
+"#,
+        path.to_str().unwrap()
+    ));
+    let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
+    assert_eq!(jit.stdout, "one\ntrue\ntrue\ndone\n", "{}", jit.stderr);
+    assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
+    let wasm = compiled(&result, &directory, Target::Wasm);
+    assert!(wasm.contains("unavailable"), "{wasm}");
 }

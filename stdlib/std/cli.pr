@@ -21,3 +21,11 @@ export fn read_line() -> String fails CliError {
 export fn set_exit_code(code: Nat) fails CliError {
   try runtime.set_exit_code(code)
 }
+
+export fn write_stdout(data: Bytes) fails CliError {
+  try runtime.write_stdout(data)
+}
+
+export fn write_stderr(data: Bytes) fails CliError {
+  try runtime.write_stderr(data)
+}

@@ -14,7 +14,7 @@ pub use macros::{expand_macros, is_test};
 pub use resolver::{load_modules, standard_module, standard_module_names};
 
 use pear_core::{
-    Diagnostic, Span,
+    Diagnostic, Severity, Span,
     ast::*,
     contracts::{CheckedProgram, ModuleUnit},
     types::*,
@@ -368,6 +368,20 @@ impl Checker {
         }
     }
 
+    /// Text plus a Secret is safe because it adds only the redacted label, but that is rarely the intent.
+    fn warn_redacted(&mut self, span: &Span) {
+        self.error(
+            "P602",
+            "This adds the secret's redacted label, not its value. Call .use() if you need the value.",
+            span,
+        );
+        if self.emit
+            && let Some(diagnostic) = self.result.diagnostics.last_mut()
+        {
+            diagnostic.severity = Severity::Warning;
+        }
+    }
+
     fn identity(&mut self) -> u64 {
         let id = self.next_identity;
         self.next_identity += 1;
@@ -503,7 +517,9 @@ impl Checker {
                         visiting.remove(name);
                         linear
                     } else {
-                        name.starts_with("std.") && !name.ends_with("Error")
+                        name.starts_with("std.")
+                            && !name.ends_with("Error")
+                            && !matches!(name.as_str(), "std.secret.Secret" | "std.json.Value")
                             || arguments
                                 .iter()
                                 .any(|argument| visit(checker, argument, destructors, visiting))
@@ -625,6 +641,10 @@ fn error_members(ty: &Type) -> &[Type] {
         Type::Never => &[],
         ty => std::slice::from_ref(ty),
     }
+}
+
+fn is_secret(ty: &Type) -> bool {
+    matches!(ty, Type::Named(name, _) if name == "std.secret.Secret")
 }
 
 fn assertion_result(ty: &Type) -> bool {

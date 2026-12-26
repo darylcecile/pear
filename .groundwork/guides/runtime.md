@@ -3,7 +3,7 @@
 ## Ownership and tasks
 
 The implementation is `runtime/pear_runtime.c`. It includes `pear_regex.c`,
-`pear_captures.c`, `pear_process.c` and `pear_cli.c`.
+`pear_captures.c`, `pear_process.c`, `pear_cli.c` and `pear_std.c`.
 The public ABI is `runtime/pear_runtime.h`.
 The foundation owns ABI declarations.
 The compiler calls native functions. There is no source interpreter.
@@ -98,8 +98,8 @@ return a capability error without starting a command.
 Use the [regular expression guide](../../docs/regex.md) to compare accelerated
 and scalar matching. Check the same patterns and input on both paths.
 Check group participation, scalar positions and the copied-text limit.
-Keep all runtime sources, including `pear_unicode.c` and `pear_categories.inc`, in
-the installed toolkit and the backend cache key. Regenerate the category
+Keep all runtime sources, including `pear_scalar.h`, `pear_unicode.c` and
+`pear_categories.inc`, in the installed toolkit and the backend cache key. Regenerate the category
 index with `python3 scripts/generate-regex-unicode.py` using Unicode 15.0.0.
 Crypto vectors exercise OpenSSL SHA-256 and RFC 4231 HMAC.
 

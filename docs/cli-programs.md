@@ -88,6 +88,12 @@ through pipes. `--json` captures the complete output for the final report.
 ## Output and exit status
 
 `print` and `log` write a value and a newline to standard output.
+Use `try cli.write_stderr("missing file\n".bytes())` for an error message.
+`cli.write_stdout` writes exact bytes, such as an image or text without a newline.
+Each call flushes, so join small parts with a
+[builder](standard-library.md#builders) first.
+
+Read settings with [`std.env`](standard-library.md#environment-and-secrets).
 Use `try` at script level to stop on an error. For example,
 `pear run examples/cli.pr -- 20 bad` writes a `DataError` to standard
 error. It does not print a partial sum.

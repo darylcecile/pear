@@ -464,6 +464,14 @@ impl Checker {
                 Type::Bool
             }
             "+" if a == Type::String && b == Type::String => Type::String,
+            "+" if a == Type::String && is_secret(&b) || is_secret(&a) && b == Type::String => {
+                self.warn_redacted(if is_secret(&a) {
+                    &left.span
+                } else {
+                    &right.span
+                });
+                Type::String
+            }
             "+" | "-" | "*" | "/" | "%" | "**" if a.is_numeric() && a == b => {
                 self.check_constant_arithmetic(expression, &a);
                 a
@@ -1221,7 +1229,8 @@ impl Checker {
             return;
         };
         context.observed_uses.extend(effects.iter().cloned());
-        let forbidden = if context.exported {
+        let exported = context.exported;
+        let forbidden = if exported || !context.signature.uses.is_empty() {
             effects
                 .difference(&context.signature.uses)
                 .cloned()
@@ -1230,11 +1239,12 @@ impl Checker {
             vec![]
         };
         for effect in forbidden {
-            self.error(
-                "P301",
-                format!("Exported function must declare `uses {effect}`."),
-                span,
-            );
+            let message = if exported {
+                format!("Exported function must declare `uses {effect}`.")
+            } else {
+                format!("The function's `uses` list omits `{effect}`.")
+            };
+            self.error("P301", message, span);
         }
     }
 

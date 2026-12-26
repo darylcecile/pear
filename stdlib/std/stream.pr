@@ -1,0 +1,37 @@
+module std.stream
+#runtime.bindings.stream
+import std.files.{Files, FileError}
+
+export type Reader = runtime.Reader
+export type Writer = runtime.Writer
+
+export fn reader(path: String) -> Reader uses Files fails FileError {
+  try runtime.reader(path)
+}
+
+export fn writer(path: String) -> Writer uses Files fails FileError {
+  try runtime.writer(path)
+}
+
+export fn appender(path: String) -> Writer uses Files fails FileError {
+  try runtime.appender(path)
+}
+
+// Returns empty bytes at the end of the file.
+export fn read(mut reader: Reader, limit: Nat = 65536) -> Bytes fails FileError {
+  try runtime.read(mut reader, limit)
+}
+
+// Keeps the line ending. Returns an empty string at the end of the file.
+export fn read_line(mut reader: Reader) -> String fails FileError {
+  try runtime.read_line(mut reader)
+}
+
+export fn write(mut writer: Writer, data: Bytes) fails FileError {
+  try runtime.write(mut writer, data)
+}
+
+// Close reports write errors that buffering delayed.
+export fn close(mut writer: Writer) fails FileError {
+  try runtime.close(mut writer)
+}

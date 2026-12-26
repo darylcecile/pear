@@ -32,8 +32,14 @@ See the [benchmark method](../benchmarks/README.md).
   Use `take` when the caller no longer needs the value.
 - Use `with` for an independent object, not to read one field.
   It copies nested data and cannot copy a socket.
-- Use `for` to visit values once. `data.iterator` makes a separate snapshot.
-  `data.range` creates a list. Use `repeat` if you need only the count.
+- Use `for` to visit values once. It does not copy the collection.
+  It also does not copy the elements if the loop body cannot change them.
+  `data.iterator` makes a separate snapshot.
+- Write `for n in data.range(a, b)` directly. It counts without a list.
+  `let numbers = data.range(a, b)` creates the list.
+- Build long text with a [builder](standard-library.md#builders), not with `+` in a loop.
+- Read a large file through a [stream](standard-library.md#stream-a-file) to keep
+  memory use small.
 - Convert text to bytes once when a protocol needs a byte count.
   Do not use the number of Unicode characters for a network length.
 - Compile a [regular expression](regex.md) once, outside the loop.
@@ -81,6 +87,10 @@ the complete command through linking, checks every executable's output and
 records its size. Report cold and warm results separately. This cache improves
 repeated builds, not the first runtime compilation, and does not trade larger
 executables for speed.
+
+Compiled programs contain only the functions and runtime services they can reach.
+Importing a module does not add its unused functions to the executable.
+See [compiled output](backends.md#compile).
 
 Use `pear expand` to inspect repeated generated work.
 A macro can add many functions. It does not make their bodies free to run.

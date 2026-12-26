@@ -516,3 +516,41 @@ log("after join")
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn recorded_json_numbers_keep_their_kind() {
+    let fixture = Fixture::new();
+    let recording = fixture.0.join("json.json");
+    let program = |provider: &str| {
+        format!(
+            r#"
+import std.json.{{Value, JsonError, parse}}
+effect Config {{ fn load() -> Value fails JsonError }}
+class Live {{ fn load() -> Value fails JsonError {{ try parse("[2.0, 2, 1e-310, 18446744073709551615]") }} }}
+provide Config = {provider} {{
+  let value = try Config.load()
+  for item in try value.as_list() {{ log(item.kind()) }}
+  log(value)
+}}
+"#
+        )
+    };
+    let live = fixture.write("live.pr", &program("Live()"));
+    let recorded = run(&live, Some(&recording));
+    assert!(recorded.status.success(), "{}", support::json(&recorded));
+    let again = fixture.write(
+        "again.pr",
+        &program(&format!("Replay({})", literal(&recording))),
+    );
+    let replayed = run(&again, None);
+    assert!(replayed.status.success(), "{}", support::json(&replayed));
+    let stdout = support::json(&replayed)["stdout"].clone();
+    assert_eq!(stdout, support::json(&recorded)["stdout"]);
+    assert!(
+        stdout
+            .as_str()
+            .unwrap()
+            .starts_with("float\nint\nfloat\nint\n"),
+        "{stdout}"
+    );
+}

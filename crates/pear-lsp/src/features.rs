@@ -607,6 +607,18 @@ impl Server {
                 "kind": 1
             }));
         }
+        for (offset, label) in &analysis.inferred_clauses {
+            if visible(*offset) {
+                hints.push(json!({
+                    "position": position_to_json(
+                        source,
+                        source.position(*offset).unwrap_or_default()
+                    ),
+                    "label": label,
+                    "kind": 1
+                }));
+            }
+        }
         for node in &analysis.nodes {
             let NodeKind::Call { callee, arguments } = &node.kind else {
                 continue;

@@ -53,7 +53,8 @@ typedef enum PearTypeKind {
 
 /* Immutable checked call-site schema, alive through the complete call.
  * Children: primitives=0, list/set/refinement=1, map/result=2, tuple/object=count,
- * union=alternatives. Object field_names align with children; name is canonical.
+ * union=alternatives; a named union replays as its first match. Object
+ * field_names align with children; name is canonical.
  * Refinement callbacks borrow one base value and return an owned Bool. */
 typedef struct PearType {
     PearTypeKind kind;

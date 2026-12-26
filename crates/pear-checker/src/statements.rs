@@ -119,9 +119,14 @@ impl Checker {
         if !context.captures.is_empty() {
             resolved.call_contracts.insert(name.into());
         }
-        if !function.exported {
+        // A declared list stays as written so that a later pass can report what it omits.
+        if !function.exported && function.uses.is_empty() {
             resolved.uses.extend(context.observed_uses);
-            resolved.fails.extend(context.observed_fails);
+        }
+        if !function.exported {
+            if function.fails.is_empty() {
+                resolved.fails.extend(context.observed_fails);
+            }
             resolved.fails.sort();
             resolved.fails.dedup();
         }
@@ -352,6 +357,7 @@ impl Checker {
                         Type::Tuple(arguments.clone())
                     }
                     Type::String => Type::String,
+                    Type::Bytes => Type::Nat,
                     Type::Unknown => Type::Unknown,
                     _ => {
                         self.error(
@@ -752,7 +758,11 @@ impl Checker {
                 );
             }
             self.access(target, Ownership::Ref);
-            self.expect(&left, actual, value);
+            if operator == "+=" && left == Type::String && is_secret(&self.base_type(actual)) {
+                self.warn_redacted(&value.span);
+            } else {
+                self.expect(&left, actual, value);
+            }
             self.check_compound_refinement(&expected, target, value, operator);
         }
         self.access_for_write(target, &place, &binding);

@@ -102,6 +102,9 @@ import bindings. It follows block scopes, parameters, patterns, and type
 annotations. Each warning uses the import statement's range because the AST
 does not retain a separate range for each imported name.
 
+The checker reports warning P602 when `+` joins text and a Secret. The result
+contains the redacted label.
+
 The CLI sets warning exit policy. A warning is not a semantic error.
 
 ## Checks

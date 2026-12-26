@@ -70,8 +70,10 @@ fn execute(command: &mut Command) -> Result<std::process::Output> {
 
 const RUNTIME_FILES: &[&str] = &[
     "pear_runtime.h",
+    "pear_scalar.h",
     "pear_runtime.c",
     "pear_cli.c",
+    "pear_std.c",
     "pear_native.h",
     "pear_process.c",
     "pear_regex.c",
@@ -166,7 +168,8 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         return Err(error("use run for the JIT target"));
     }
     let tools = discover_toolchain(options.target == Target::Wasm)?;
-    let program = lower::lower(&result.program)?;
+    let mut program = lower::lower(&result.program, false)?;
+    let families = program.prune();
     let mut work = WorkDir::new(options)?;
     let c_path = work.path.join("program.c");
     let ir_path = work.path.join("program.ll");
@@ -219,7 +222,7 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         );
     }
     objects.push(cache.artifact(&program.entry_source(), "o", &work.path)?.0);
-    let runtime = runtime_source(desktop);
+    let runtime = runtime_source(desktop, &families);
     objects.push(cache.artifact(&runtime, "o", &work.path)?.0);
     if options.target == Target::Wasm {
         toolchain::compile_wasm(&tools, &objects, &executable)?;
@@ -248,14 +251,14 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     })
 }
 
-fn runtime_source(desktop: bool) -> String {
+fn runtime_source(desktop: bool, families: &str) -> String {
     let flags = if desktop {
         "#define PEAR_DESKTOP 1\n"
     } else {
         ""
     };
     format!(
-        "{flags}#include {}\n",
+        "{flags}#define PEAR_FAMILIES ({families})\n#include {}\n",
         lower::quoted(&runtime_dir().join("pear_runtime.c").to_string_lossy())
     )
 }

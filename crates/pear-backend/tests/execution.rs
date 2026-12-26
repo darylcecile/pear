@@ -131,6 +131,37 @@ fn fibonacci_uses_native_code_in_all_three_modes() {
 }
 
 #[test]
+fn compiled_programs_leave_out_code_they_cannot_reach() {
+    let result = checked(
+        r#"
+effect Greeter { fn greet() -> String }
+class Friend { fn greet() -> String { salute() } }
+class Stranger { fn greet() -> String { "unused" } }
+fn salute() -> String { "hello" }
+fn unused() -> Int { 928 }
+fn dead() -> Int { unused() }
+provide Greeter = Friend() { log(Greeter.greet()) }
+"#,
+    );
+    let directory = Directory::new();
+    for target in [Target::Native, Target::Wasm] {
+        let artifact = pear_backend::compile(&result, &directory.options(target)).unwrap();
+        let source = fs::read_to_string(artifact.generated_c.unwrap()).unwrap();
+        let kept = |name: &str| {
+            let symbol: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
+            source.contains(&format!("pear_fn_{symbol}("))
+        };
+        assert!(kept("__main__.Friend.greet") && kept("__main__.salute"));
+        assert!(!kept("__main__.Stranger.greet") && !kept("__main__.unused"));
+        assert!(!kept("__main__.dead"));
+        let binary = fs::read(&artifact.path).unwrap();
+        let contains = |text: &[u8]| binary.windows(text.len()).any(|part| part == text);
+        assert!(!contains(b"std.net.NetError") && !contains(b"std.regex.RegexError"));
+    }
+    assert_eq!(native(&result, &directory), "hello\n");
+}
+
+#[test]
 fn control_flow_recursion_implicit_returns_and_short_circuit() {
     let source = r#"
 fn factorial(n: Int) -> Int {

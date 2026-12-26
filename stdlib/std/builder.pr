@@ -1,0 +1,25 @@
+module std.builder
+#runtime.bindings.builder
+import std.data.{DataError}
+
+export type Builder = runtime.Builder
+
+export fn create() -> Builder {
+  runtime.create()
+}
+
+export fn append(mut builder: Builder, text: String) {
+  runtime.append(mut builder, text)
+}
+
+export fn append_bytes(mut builder: Builder, data: Bytes) {
+  runtime.append_bytes(mut builder, data)
+}
+
+export fn to_text(builder: Builder) -> String fails DataError {
+  try runtime.to_text(builder)
+}
+
+export fn to_bytes(builder: Builder) -> Bytes {
+  runtime.to_bytes(builder)
+}

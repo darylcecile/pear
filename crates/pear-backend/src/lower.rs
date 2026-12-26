@@ -1,5 +1,8 @@
+mod analysis;
 mod boundary;
 mod emit;
+mod facts;
+mod reach;
 
 use crate::{Result, error};
 use pear_core::{ast::*, contracts::CheckedProgram};
@@ -127,6 +130,7 @@ struct Catalog<'a> {
     checked: &'a CheckedProgram,
     definitions: BTreeMap<String, Definition>,
     globals: BTreeSet<String>,
+    mutable_globals: bool,
     effects: BTreeSet<String>,
 }
 
@@ -311,7 +315,10 @@ impl Catalog<'_> {
                 StmtKind::Effect(effect) => {
                     self.effects.insert(format!("{module}.{}", effect.name));
                 }
-                StmtKind::Binding { pattern, .. } => {
+                StmtKind::Binding {
+                    pattern, mutable, ..
+                } => {
+                    self.mutable_globals |= mutable;
                     let mut names = vec![];
                     pattern_names(pattern, &mut names);
                     self.globals
@@ -327,11 +334,13 @@ impl Catalog<'_> {
     }
 }
 
-pub(crate) fn lower(checked: &CheckedProgram) -> Result<Lowered> {
+/// `lazy` makes direct calls resolve their target when they first run.
+pub(crate) fn lower(checked: &CheckedProgram, lazy: bool) -> Result<Lowered> {
     let mut catalog = Catalog {
         checked,
         definitions: BTreeMap::new(),
         globals: BTreeSet::new(),
+        mutable_globals: false,
         effects: BTreeSet::new(),
     };
     for (name, unit) in &checked.modules {
@@ -421,7 +430,7 @@ pub(crate) fn lower(checked: &CheckedProgram) -> Result<Lowered> {
         let Some(definition) = pending else {
             break;
         };
-        let function = emit::emit(&mut catalog, &definition)?;
+        let function = emit::emit(&mut catalog, &definition, lazy)?;
         functions.insert(definition.name, function);
     }
     Ok(Lowered {

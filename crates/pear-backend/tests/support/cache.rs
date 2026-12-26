@@ -72,7 +72,7 @@ fn transitive_body_edits_invalidate_an_unchanged_caller_object() {
         let program = pear_parser::parse(&source).unwrap();
         let checked = pear_checker::check(ModuleUnit { source, program }, BTreeMap::new());
         assert!(checked.is_ok(), "{:?}", checked.diagnostics);
-        crate::lower::lower(&checked).unwrap()
+        crate::lower::lower(&checked, false).unwrap()
     };
     let before = lower(3);
     let after = lower(4);

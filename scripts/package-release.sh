@@ -41,7 +41,7 @@ toolkit="$stage/$name"
 "$clang" --version | grep -q 'clang version 20\.'
 cp "$binary" "$toolkit/bin/pear"
 cp "$lsp" "$toolkit/bin/pear-lsp"
-cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_cli.c,pear_native.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
+cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_scalar.h,pear_cli.c,pear_std.c,pear_native.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
   "$toolkit/share/pear/runtime/"
 cp -R "$root/runtime/desktop" "$toolkit/share/pear/runtime/"
 "$clang" "${flags[@]}" \

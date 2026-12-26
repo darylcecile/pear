@@ -220,6 +220,12 @@ impl Compiler {
         self.compiled.insert(name.into(), address);
         Ok(address)
     }
+
+    fn materialize_direct(&mut self, name: &str) -> Result<u64> {
+        self.materialize(name)?;
+        let symbol = &self.program.functions[name].symbol;
+        self.engine.lookup(&format!("{symbol}_d"))
+    }
 }
 
 struct ResolverState {
@@ -242,6 +248,9 @@ unsafe extern "C" fn resolve(
             .compiler
             .lock()
             .map_err(|_| error("JIT resolver lock is poisoned"))?;
+        if let Some(name) = name.strip_prefix("$direct:") {
+            return compiler.materialize_direct(name).map(Some);
+        }
         static BUILTINS: OnceLock<std::collections::BTreeSet<String>> = OnceLock::new();
         if !compiler.program.functions.contains_key(name)
             && BUILTINS
@@ -295,7 +304,7 @@ pub(crate) fn run(
         .collect::<Result<Vec<_>>>()?;
     let argv = arguments.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
     let tools = toolchain::discover_toolchain(false)?;
-    let program = lower::lower(&result.program)?;
+    let program = lower::lower(&result.program, true)?;
     let work = WorkDir::new(options)?;
     let directory = work.path.clone();
     let desktop = result.program.modules.contains_key("std.desktop");
@@ -344,7 +353,7 @@ pub(crate) fn run(
          const char *recording,size_t count,const char *const *args){{\
          PearContext *ctx=pear_context_new_with_args(count,args);if(!ctx)return NULL;pear_set_output(ctx,output,error);{}\
          pear_set_resolver(ctx,resolver,user);if(recording)pear_record_begin(ctx,recording);return ctx;}}\n{}",
-        runtime_source(desktop),
+        runtime_source(desktop, "~0"),
         compiler.program.registrations(true),
         lower::finish_source()
     );
