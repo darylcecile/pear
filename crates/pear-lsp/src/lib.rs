@@ -1744,6 +1744,8 @@ fn lexical_tokens(source: &SourceFile) -> Vec<LexicalToken> {
         .collect()
 }
 
+const COMMENT: usize = 8;
+
 fn lexical_spans(text: &str) -> Vec<(usize, usize, usize)> {
     let bytes = text.as_bytes();
     let mut tokens = vec![];
@@ -1761,7 +1763,7 @@ fn lexical_spans(text: &str) -> Vec<(usize, usize, usize)> {
             index = text[index..]
                 .find('\n')
                 .map_or(bytes.len(), |offset| index + offset);
-            kind = 8;
+            kind = COMMENT;
         } else if rest.starts_with("/*") {
             index += 2;
             let mut depth = 1;
@@ -1776,7 +1778,7 @@ fn lexical_spans(text: &str) -> Vec<(usize, usize, usize)> {
                     index += text[index..].chars().next().unwrap_or('\0').len_utf8();
                 }
             }
-            kind = 8;
+            kind = COMMENT;
         } else if ch == '"' {
             index += 1;
             while index < bytes.len() {
@@ -1946,6 +1948,24 @@ mod tests {
                 .as_array()
                 .is_some_and(|diagnostics| !diagnostics.is_empty())
         );
+    }
+
+    #[test]
+    fn joining_text_with_a_secret_is_a_warning_in_the_editor() {
+        let mut server = Server::default();
+        let messages = server.handle(json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": "file:///tmp/pear-lsp-secret.pr",
+                "version": 1,
+                "text": "import std.secret as secret\nlog(\"key: \" + secret.create(\"x\"))"
+            }}
+        }));
+        let diagnostics = &messages[0]["params"]["diagnostics"];
+        assert_eq!(diagnostics.as_array().unwrap().len(), 1, "{diagnostics}");
+        assert_eq!(diagnostics[0]["code"], "P602");
+        assert_eq!(diagnostics[0]["severity"], 2);
     }
 
     #[test]
@@ -2364,6 +2384,92 @@ mod tests {
         }));
         assert_eq!(selection[0]["range"]["start"]["character"], 14);
         assert!(selection[0]["parent"]["parent"].is_object());
+    }
+
+    #[test]
+    fn inlay_hints_show_inferred_effects_and_errors() {
+        let mut server = Server::default();
+        let uri = "file:///tmp/pear-lsp-effect-hints.pr";
+        let text = r#"import std.files as files
+class Problem {}
+effect Store { fn load() -> Nat fails Problem }
+fn read(path: String) -> String { try files.read(path) }
+fn outer() /* { */
+{ log(try read("a")) }
+fn both() { log(try Store.load())
+ log(try files.read("a")) }
+fn declared() -> String uses files.Files fails files.FileError { try files.read("a") }
+fn uses_only() -> String uses files.Files { try files.read("a") }
+fn fails_only() -> String fails files.FileError { try files.read("a") }
+export fn api() -> String uses files.Files fails files.FileError { try files.read("a") }
+fn pure(n: Nat) -> Nat { n }
+fn callback() -> fn() -> Nat { log(try files.read("a"))
+ fn() -> Nat { 1 } }
+class Reader {
+  construct() { log(try files.read("a")) }
+  fn load() -> String { try files.read("a") }
+}
+macro reader() on function {
+  fn read_$target() -> String { try files.read("a") }
+}
+@reader()
+fn annotated() {}
+"#;
+        open(&mut server, uri, text);
+        assert!(
+            server.documents[uri].diagnostics.is_empty(),
+            "{:?}",
+            server.documents[uri].diagnostics
+        );
+        let clauses = |params: Value| {
+            server
+                .inlay_hints(&params)
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|hint| hint["label"].as_str().unwrap().starts_with(' '))
+                .map(|hint| {
+                    (
+                        hint["position"]["line"].as_u64().unwrap() as usize,
+                        hint["position"]["character"].as_u64().unwrap() as usize,
+                        hint["label"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            (
+                3,
+                "fn read(path: String) -> String",
+                " uses Files fails FileError",
+            ),
+            (4, "fn outer()", " uses Files fails FileError"),
+            (
+                6,
+                "fn both()",
+                " uses Store, Files fails Problem, FileError",
+            ),
+            (
+                9,
+                "fn uses_only() -> String uses files.Files",
+                " fails FileError",
+            ),
+            (10, "fn fails_only() -> String", " uses Files"),
+            (16, "  construct()", " uses Files fails FileError"),
+            (17, "  fn load() -> String", " uses Files fails FileError"),
+        ]
+        .map(|(line, before, label)| (line, before.len(), label.to_owned()));
+        assert_eq!(clauses(json!({"textDocument": {"uri": uri}})), expected);
+        assert_eq!(
+            clauses(json!({
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": 4, "character": 0},
+                    "end": {"line": 5, "character": 0}
+                }
+            })),
+            expected[1..2]
+        );
     }
 
     #[test]

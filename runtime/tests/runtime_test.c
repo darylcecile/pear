@@ -579,6 +579,128 @@ static void calls(void) {
     owned = pear_int(5); pear_fail(c, "caller already failed"); CHECK(!pear_call(c, "take", 1, &owned)); clear_error();
     finish();
 }
+static int equal_scalars(PearScalar a, PearScalar b) {
+    return a.tag == b.tag && a.as.natural == b.as.natural;
+}
+static void unboxed_scalars(void) {
+    start();
+    PearValue *values[] = {O(pear_unit()), O(pear_bool(1)), I(-4), N(4), O(pear_float(2.5))};
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+        PearScalar raw = pear_unbox(c, values[i]);
+        CHECK(raw.tag == (int32_t)pear_tag(values[i]) && pear_equal(O(pear_box(raw)), values[i]));
+        CHECK(pear_is_scalar(values[i], raw) && equal_scalars(pear_unbox_owned(c, pear_clone(c, values[i])), raw));
+    }
+    CHECK(!pear_is_scalar(I(1), pear_no_scalar()) && !pear_is_scalar(NULL, pear_scalar_int(1)));
+    CHECK(!pear_box(pear_no_scalar()) && !pear_box(pear_omitted()));
+    CHECK(pear_unbox(c, S("x")).tag == PEAR_NO_SCALAR); clear_error();
+    CHECK(pear_unbox_owned(c, pear_string("x", 1)).tag == PEAR_NO_SCALAR); clear_error();
+    PearValue *frozen = I(3); pear_freeze(frozen);
+    CHECK(pear_unbox(c, frozen).frozen);
+
+    /* The inline paths, the scalar helper and the boxed operator must agree. */
+    PearScalar numbers[] = {
+        pear_scalar_int(INT64_MIN), pear_scalar_int(-1), pear_scalar_int(0), pear_scalar_int(3), pear_scalar_int(INT64_MAX),
+        pear_scalar_nat(0), pear_scalar_nat(2), pear_scalar_nat((uint64_t)INT64_MAX + 1), pear_scalar_nat(UINT64_MAX),
+        pear_scalar_float(-1.5), pear_scalar_float(0), pear_scalar_bool(1), pear_scalar_unit()};
+    const char *names[] = {"+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">="};
+    PearScalar (*const inlined[])(PearContext *, PearScalar, PearScalar) = {
+        pear_scalar_add, pear_scalar_subtract, pear_scalar_multiply, pear_scalar_divide, pear_scalar_remainder, NULL,
+        pear_scalar_equal, pear_scalar_not_equal, pear_scalar_less, pear_scalar_less_equal, pear_scalar_greater, pear_scalar_greater_equal};
+    size_t total = sizeof(numbers) / sizeof(*numbers);
+    for (size_t op = 0; op < 12; ++op) for (size_t i = 0; i < total; ++i) for (size_t j = 0; j < total; ++j) {
+        PearScalar outcome[3];
+        PearValue *boxed = pear_binary(c, names[op], O(pear_box(numbers[i])), O(pear_box(numbers[j])));
+        int failed = pear_context_failed(c);
+        CHECK(failed == !boxed);
+        if (failed) clear_error();
+        outcome[0] = boxed ? pear_unbox_owned(c, boxed) : pear_no_scalar();
+        outcome[1] = pear_operate_scalar(c, (PearOperator)op, numbers[i], numbers[j]);
+        CHECK(pear_context_failed(c) == failed);
+        if (failed) clear_error();
+        outcome[2] = inlined[op] ? inlined[op](c, numbers[i], numbers[j]) : outcome[1];
+        if (inlined[op] && failed) clear_error();
+        CHECK(!pear_context_failed(c));
+        CHECK(outcome[0].tag == outcome[1].tag && outcome[1].tag == outcome[2].tag);
+        if (!failed) CHECK(equal_scalars(outcome[0], outcome[1]) && equal_scalars(outcome[1], outcome[2]));
+    }
+    CHECK(pear_operate_scalar(c, PEAR_ADD, pear_no_scalar(), numbers[0]).tag == PEAR_NO_SCALAR); clear_error();
+    CHECK(pear_truth(c, pear_scalar_bool(1)) && !pear_truth(c, pear_scalar_bool(0)));
+    pear_truth(c, pear_scalar_int(1)); clear_error();
+    CHECK(pear_scalar_to_int(c, pear_scalar_nat(5)) == 5 && pear_scalar_to_nat(c, pear_scalar_int(5)) == 5);
+    pear_scalar_to_int(c, pear_scalar_nat(UINT64_MAX)); clear_error();
+    pear_scalar_to_nat(c, pear_scalar_int(-1)); clear_error();
+    CHECK(equal_scalars(pear_scalar_negate(c, pear_scalar_int(4)), pear_scalar_int(-4)));
+    CHECK(equal_scalars(pear_negate(c, pear_scalar_nat((uint64_t)INT64_MAX + 1)), pear_scalar_int(INT64_MIN)));
+    CHECK(pear_negate(c, pear_scalar_float(1.5)).as.floating == -1.5);
+    pear_scalar_negate(c, pear_scalar_int(INT64_MIN)); clear_error();
+    pear_negate(c, pear_scalar_nat(UINT64_MAX)); clear_error();
+    finish();
+}
+static void positional_access(void) {
+    start();
+    PearValue *items[] = {pear_int(4), pear_int(5)};
+    PearValue *list = O(pear_sequence_owned(c, PEAR_LIST, 2, items));
+    CHECK(integer(pear_index_at(c, list, pear_scalar_nat(1))) == 5 && integer(pear_item(c, list, 0)) == 4);
+    pear_set_index_at(c, list, pear_scalar_nat(0), pear_int(6)); CHECK(integer(pear_item(c, list, 0)) == 6);
+    CHECK(!pear_index_at(c, list, pear_scalar_int(-1))); clear_error();
+    CHECK(!pear_index_at(c, list, pear_no_scalar())); clear_error();
+    CHECK(!pear_item(c, list, 2)); clear_error();
+    CHECK(!pear_item_key(c, list, 0)); clear_error();
+    CHECK(!pear_item(c, I(1), 0)); clear_error();
+    CHECK(integer(O(pear_index_take_at(c, list, pear_scalar_nat(1)))) == 5);
+
+    PearValue *keys[] = {pear_string("b", 1), pear_string("a", 1)}, *entries[] = {pear_int(1), pear_int(2)};
+    PearValue *map = O(pear_map_owned(c, 2, keys, entries));
+    text(pear_item_key(c, map, 0), "b"); CHECK(integer(pear_item(c, map, 1)) == 2);
+    CHECK(!pear_item_key(c, map, 2)); clear_error();
+
+    const char *names[] = {"x", "y"};
+    PearValue *fields[] = {pear_int(1), pear_int(2)};
+    PearValue *object = O(pear_object_owned(c, "Point", 2, names, fields, NULL));
+    CHECK(integer(pear_field_at(c, object, 1, "y")) == 2);
+    CHECK(integer(pear_field_at(c, object, 0, "y")) == 2 && integer(pear_field_at(c, object, 9, "x")) == 1);
+    CHECK(!pear_field_at(c, object, 0, "z")); clear_error();
+    CHECK(!pear_field_at(c, list, 0, "x")); clear_error();
+
+    PearValue *source = S("aé🍐"); size_t offset = 0;
+    CHECK(pear_text_size(c, source) == 7);
+    text(O(pear_character(c, source, &offset)), "a"); text(O(pear_character(c, source, &offset)), "é");
+    text(O(pear_character(c, source, &offset)), "🍐"); CHECK(offset == 7);
+    CHECK(!pear_character(c, source, &offset)); clear_error();
+    CHECK(!pear_text_size(c, list)); clear_error();
+    PearValue *bytes = B("String.bytes", source);
+    CHECK(equal_scalars(pear_byte(c, bytes, 1), pear_scalar_nat(0xc3)));
+    CHECK(equal_scalars(pear_byte_at(c, bytes, pear_scalar_int(0)), pear_scalar_nat('a')));
+    CHECK(pear_byte(c, bytes, 7).tag == PEAR_NO_SCALAR); clear_error();
+    CHECK(pear_byte_at(c, bytes, pear_scalar_int(-1)).tag == PEAR_NO_SCALAR); clear_error();
+    CHECK(pear_is_text(source, "aé🍐", 7) && !pear_is_text(source, "a", 1) && !pear_is_text(list, "", 0));
+
+    PearValue *shared = pear_share(c, source); CHECK(shared == source); pear_drop(c, shared);
+    CHECK(!pear_share(c, NULL)); clear_error();
+    text(source, "aé🍐");
+    finish();
+}
+static PearScalar direct_target(PearContext *context) { (void)context; return pear_scalar_int(9); }
+static PearFunction direct_resolver(PearContext *context, const char *name, void *data) {
+    (void)context; (void)data;
+    PearFunction function = NULL;
+    PearScalar (*target)(PearContext *) = direct_target;
+    if (!strcmp(name, "$direct:target")) memcpy(&function, &target, sizeof(function));
+    return function;
+}
+static void direct_calls(void) {
+    start();
+    CHECK(!pear_resolve_direct(c, "target")); clear_error();
+    pear_set_resolver(c, direct_resolver, NULL);
+    PearScalar (*target)(PearContext *);
+    void *address = pear_resolve_direct(c, "target"); CHECK(address);
+    memcpy(&target, &address, sizeof(target)); CHECK(target(c).as.integer == 9);
+    CHECK(!pear_resolve_direct(c, "absent")); clear_error();
+    pear_set_resolver(c, NULL, NULL);
+    CHECK(pear_ready(c));
+    pear_fail(c, "first"); CHECK(!pear_ready(c) && !strcmp(pear_context_error(c), "first")); clear_error();
+    finish();
+}
 static void strings_data_math(void) {
     start();
     PearValue *source = S("green green pear");
@@ -905,6 +1027,12 @@ static void concurrency(void) {
     PearValue *failure = O(pear_scope_leave(c, group)); err(failure);
     CHECK(!strcmp(pear_class_name(c, pear_result_value(c, failure)), "FirstCause"));
     CHECK(atomic_load(&cancelled_seen) == 1);
+    group = pear_scope_enter(c);
+    O(pear_spawn(c, group, "fail", 0, NULL));
+    while (!atomic_load(&group->cancelled)) sched_yield();
+    owned = pear_int(9); CHECK(!pear_spawn(c, group, "take", 1, &owned));
+    failure = O(pear_scope_leave(c, group)); err(failure);
+    CHECK(!strcmp(pear_class_name(c, pear_result_value(c, failure)), "FirstCause"));
     pear_register(c, "nested_exit", nested_exit, "");
     group = pear_scope_enter(c);
     O(pear_spawn(c, group, "nested_exit", 0, NULL));
@@ -1898,6 +2026,490 @@ static void terminal_io(void) {
     close(input_fd); close(output_fd); close(null_fd); close(master); close(slave);
     finish();
 }
+/* Every allocation failure must stop the call cleanly. The sanitizers check for leaks. */
+#define EDGES(name, ...) do { \
+    PearValue *edge_args[] = {__VA_ARGS__}; int done = 0; \
+    for (long i = 0; !done; ++i) { \
+        CHECK(i < 200); fail_allocation = i; \
+        PearValue *v = pear_builtin(c, name, sizeof(edge_args) / sizeof(*edge_args), edge_args); \
+        done = fail_allocation >= 0; fail_allocation = -1; \
+        CHECK(done ? !pear_context_failed(c) && v : pear_context_failed(c) || !v); \
+        pear_drop(c, v); c->error[0] = 0; \
+    } } while (0)
+static char *printed(const PearValue *v) {
+    static char out[512];
+    FILE *stream = tmpfile(); CHECK(stream);
+    print_value(stream, v); rewind(stream);
+    out[fread(out, 1, sizeof(out) - 1, stream)] = 0; fclose(stream);
+    return out;
+}
+static void secrets_and_environment(void) {
+    start();
+    PearValue *secret = B("std.secret.create", S("hunter2")), *same = B("std.secret.create", S("hunter2"));
+    CHECK(!strcmp(printed(secret), "[redacted]"));
+    CHECK(!strcmp(printed(O(pear_sequence(c, PEAR_LIST, 1, &secret))), "[[redacted]]"));
+    text(B("std.secret.use", secret), "hunter2");
+    CHECK(pear_equal(secret, same) && !pear_equal(secret, B("std.secret.create", S("hunter3"))));
+    CHECK(!pear_equal(secret, B("std.secret.create", S("h"))));
+    CHECK(!pear_equal(secret, B("std.builder.create")));
+    const char *field = "key";
+    PearValue *config = O(pear_object(c, "Config", 1, &field, &secret, NULL));
+    CHECK(pear_equal(O(pear_with(c, config, 1, &field, &same)), config));
+    secret_wipe(same->as.resource->state);
+    CHECK(((Secret *)same->as.resource->state)->text[0] == 0);
+    text(B("std.secret.use", secret), "hunter2");
+    CHECK(!B("std.secret.use", S("x"))); clear_error();
+    CHECK(!B("std.secret.create", N(1))); clear_error();
+    CHECK(!B("std.secret.missing", secret)); clear_error();
+    CHECK(!B("std.secret.create")); clear_error();
+    text(O(pear_binary(c, "+", S("key: "), secret)), "key: [redacted]");
+    text(O(pear_binary(c, "+", secret, S("!"))), "[redacted]!");
+    CHECK(!pear_binary(c, "+", secret, same)); clear_error();
+    CHECK(!pear_binary(c, "+", S("x"), N(1))); clear_error();
+    EDGES("std.secret.create", S("value")); EDGES("std.secret.use", secret);
+
+    CHECK(!setenv("PEAR_TEST", "a=b", 1) && !setenv("PEAR_EMPTY", "", 1) && !setenv("PEAR_BAD", "\xff", 1) && !setenv("PEAR_\xff", "x", 1));
+    const PearValue *value = ok(B("std.env.get", S("PEAR_TEST")));
+    CHECK(!strcmp(printed(value), "[env.PEAR_TEST]"));
+    PearValue *copy = O(pear_clone(c, value));
+    text(B("std.secret.use", copy), "a=b");
+    copy = O(pear_clone(c, ok(B("std.env.get", S("PEAR_EMPTY")))));
+    text(B("std.secret.use", copy), "");
+    err(B("std.env.get", S("PEAR_BAD"))); err(B("std.env.get", S("PEAR_MISSING")));
+    err(B("std.env.get", S(""))); err(B("std.env.get", S("A=B"))); err(B("std.env.get", O(pear_string("A\0B", 3))));
+    PearValue *names = B("std.env.names");
+    int found = 0;
+    for (size_t i = 0; i < names->as.sequence.count; ++i) {
+        const PearValue *name = names->as.sequence.items[i];
+        CHECK(strcmp(name->as.text.bytes, "PEAR_\xff"));
+        found |= !strcmp(name->as.text.bytes, "PEAR_TEST");
+        CHECK(!i || strcmp(names->as.sequence.items[i - 1]->as.text.bytes, name->as.text.bytes) < 0);
+    }
+    CHECK(found);
+    char **saved = environ, *raw[] = {"B=1", "A=1", "B=2", "=x", "junk", NULL};
+    environ = raw;
+    CHECK(pear_length(c, B("std.env.names")) == 2);
+    EDGES("std.env.names");
+    environ = saved;
+    EDGES("std.env.get", S("PEAR_TEST")); EDGES("std.env.get", S("PEAR_MISSING"));
+    CHECK(!B("std.env.missing", S("x"))); clear_error();
+    CHECK(!B("std.env.get", N(1))); clear_error();
+    finish();
+}
+static void builders_and_codepoints(void) {
+    start();
+    text(ok(B("String.from_codepoint", N(0x1f350))), "\xf0\x9f\x8d\x90");
+    text(ok(B("String.from_codepoint", N(0x7f))), "\x7f"); text(ok(B("String.from_codepoint", N(0x80))), "\xc2\x80");
+    text(ok(B("String.from_codepoint", N(0x7ff))), "\xdf\xbf"); text(ok(B("String.from_codepoint", N(0x800))), "\xe0\xa0\x80");
+    text(ok(B("String.from_codepoint", N(0xffff))), "\xef\xbf\xbf"); text(ok(B("String.from_codepoint", N(0x10ffff))), "\xf4\x8f\xbf\xbf");
+    CHECK(pear_length(c, ok(B("String.from_codepoint", N(0)))) == 1);
+    err(B("String.from_codepoint", N(0xd800))); err(B("String.from_codepoint", N(0xdfff)));
+    err(B("String.from_codepoint", N(0x110000))); err(B("String.from_codepoint", N(UINT64_MAX)));
+    CHECK(!B("String.from_codepoint", S("x"))); clear_error();
+    CHECK(!B("String.from_codepoint")); clear_error();
+    EDGES("String.from_codepoint", N(65));
+
+    /* Every Unicode scalar must survive encoding and decoding, one block at a time. */
+    unsigned scalars = 0;
+    for (uint64_t code = 0; code <= 0x10ffff;) {
+        PearFrame *outer = f; f = pear_frame_new(c); CHECK(f);
+        PearValue *list = O(pear_sequence(c, PEAR_LIST, 0, NULL));
+        for (unsigned i = 0; i < 4096 && code <= 0x10ffff; ++i, ++code) {
+            if (code == 0xd800) code = 0xe000;
+            CHECK(append_owned(c, list, pear_nat(code))); ++scalars;
+        }
+        PearValue *all = O(pear_result_take(c, B("String.from_codepoints", list)));
+        size_t valid;
+        CHECK(utf8_count(all->as.text.bytes, all->as.text.size, &valid) && valid == pear_length(c, list));
+        CHECK(pear_equal(B("String.codepoints", all), list));
+        pear_frame_free(f); f = outer;
+    }
+    CHECK(scalars == 1112064);
+    PearValue *mixed = O(pear_string("a\0\xc2\xa2\xe2\x82\xac\xf0\x9f\x8d\x90", 11));
+    const uint64_t points[] = {'a', 0, 0xa2, 0x20ac, 0x1f350};
+    for (size_t i = 0; i < 5; ++i) CHECK(pear_as_nat(c, ok(B("String.codepoint_at", mixed, N(i)))) == points[i]);
+    CHECK(pear_as_nat(c, ok(B("String.codepoint_at", S("abc"), N(2)))) == 'c');
+    err(B("String.codepoint_at", mixed, N(5))); err(B("String.codepoint_at", S(""), N(0)));
+    CHECK(!B("String.codepoint_at", mixed, S("0"))); clear_error();
+    CHECK(!B("String.codepoints", N(1))); clear_error();
+    CHECK(!pear_length(c, B("String.codepoints", S(""))));
+    PearValue *surrogate[] = {N(65), N(0xd800)}, *raw[] = {N(240), N(0), N(255)}, *wide[] = {N(256)}, *word[] = {S("x")};
+#define LIST(items) O(pear_sequence(c, PEAR_LIST, sizeof(items) / sizeof(*items), items))
+    err(B("String.from_codepoints", LIST(surrogate))); err(B("Bytes.from_list", LIST(wide)));
+    CHECK(!memcmp(ok(B("Bytes.from_list", LIST(raw)))->as.text.bytes, "\xf0\0\xff", 4));
+    CHECK(!B("Bytes.from_list", LIST(word))); clear_error();
+    CHECK(!B("String.from_codepoints", LIST(word))); clear_error();
+    CHECK(!B("Bytes.from_list", N(1))); clear_error();
+    CHECK(!B("String.from_codepoints", N(1))); clear_error();
+    EDGES("Bytes.from_list", LIST(raw)); EDGES("String.from_codepoints", LIST(raw)); EDGES("String.codepoints", mixed);
+
+    PearValue *items = O(pear_sequence(c, PEAR_LIST, 0, NULL));
+    for (int i = 0; i < 100; ++i) B("std.data.append", items, I(i));
+    CHECK(pear_length(c, items) == 100 && integer(items->as.sequence.items[99]) == 99);
+    B("std.data.append", items, items);
+    CHECK(pear_length(c, items) == 101 && pear_length(c, items->as.sequence.items[100]) == 100);
+    CHECK(!B("std.data.append", S("x"), I(1))); clear_error();
+
+    PearValue *builder = B("std.builder.create");
+    text(ok(B("std.builder.to_text", builder)), "");
+    for (int i = 0; i < 1000; ++i) B("std.builder.append", builder, S("\xf0\x9f\x8d\x90"));
+    CHECK(pear_length(c, ok(B("std.builder.to_text", builder))) == 1000);
+    B("std.builder.append_bytes", builder, O(pear_bytes((const uint8_t *)"\xff", 1)));
+    err(B("std.builder.to_text", builder));
+    CHECK(pear_length(c, B("std.builder.to_bytes", builder)) == 4001);
+    CHECK(!B("std.builder.append", builder, N(1))); clear_error();
+    CHECK(!B("std.builder.append", S("x"), S("x"))); clear_error();
+    CHECK(!B("std.builder.missing", builder)); clear_error();
+    Buffer full = {.size = SIZE_MAX / 2, .capacity = SIZE_MAX / 2};
+    CHECK(!buffer_append(c, &full, "xx", 2)); clear_error();
+    EDGES("std.builder.create"); EDGES("std.builder.to_text", B("std.builder.create"));
+    fail_allocation = 0; CHECK(!B("std.builder.append", B("std.builder.create"), S("x"))); fail_allocation = -1; c->error[0] = 0;
+    finish();
+}
+static void json_values(void) {
+    start();
+    static const char document[] = "{\"a\":[1,-2,2.0,1e300,0.1,18446744073709551615],\"b\\n\\\"\\\\\\t\\r\\u0001\":\"\\ud83c\\udf50\",\"c\":[null,true,false,{},[]]}";
+    PearValue *v = O(pear_clone(c, ok(B("std.json.parse", S(document)))));
+    text(ok(B("std.json.stringify", v)),
+         "{\"a\":[1,-2,2.0,1e+300,0.1,18446744073709551615],\"b\\n\\\"\\\\\\t\\r\\u0001\":\"\xf0\x9f\x8d\x90\",\"c\":[null,true,false,{},[]]}");
+    CHECK(pear_equal(ok(B("std.json.parse", O(pear_clone(c, ok(B("std.json.stringify", v)))))), v));
+    PearValue *a = O(pear_clone(c, ok(B("std.json.field", v, S("a")))));
+#define ITEM(i) O(pear_clone(c, ok(B("std.json.item", a, N(i)))))
+    CHECK(integer(ok(B("std.json.as_int", ITEM(1)))) == -2);
+    CHECK(pear_as_float(c, ok(B("std.json.as_float", ITEM(0)))) == 1.0 && pear_as_float(c, ok(B("std.json.as_float", ITEM(2)))) == 2.0);
+    CHECK(pear_tag(ok(B("std.json.as_float", ITEM(0)))) == PEAR_FLOAT);
+    err(B("std.json.as_int", ITEM(5))); err(B("std.json.as_int", ITEM(2))); err(B("std.json.as_float", v));
+    err(B("std.json.field", v, S("missing"))); err(B("std.json.field", a, S("a")));
+    err(B("std.json.item", a, N(6))); err(B("std.json.item", v, N(0)));
+    CHECK(!B("std.json.item", a, S("0"))); clear_error();
+    text(ok(B("std.json.as_string", B("std.json.from_string", S("x")))), "x");
+    CHECK(pear_as_bool(c, ok(B("std.json.as_bool", B("std.json.from_bool", O(pear_bool(1)))))));
+    CHECK(pear_length(c, ok(B("std.json.as_list", B("std.json.from_list", a)))) == 6 && pear_length(c, ok(B("std.json.as_map", B("std.json.from_map", v)))) == 3);
+    err(B("std.json.as_bool", v)); err(B("std.json.as_string", v)); err(B("std.json.as_list", v)); err(B("std.json.as_map", a));
+    CHECK(integer(ok(B("std.json.as_int", B("std.json.from_int", N(300))))) == 300);
+    text(ok(B("std.json.stringify", O(pear_clone(c, ok(B("std.json.from_float", N(3))))))), "3.0");
+    PearValue *tiny = O(pear_clone(c, ok(B("std.json.parse", S("[1e-310,1e-400]")))));
+    CHECK(pear_equal(ok(B("std.json.parse", O(pear_clone(c, ok(B("std.json.stringify", tiny)))))), tiny));
+    ok(B("std.json.from_float", O(pear_float(1.5)))); err(B("std.json.from_float", O(pear_float(NAN)))); err(B("std.json.from_float", O(pear_float(INFINITY))));
+    PearValue *kinds[] = {B("std.json.null"), O(pear_bool(0)), I(1), O(pear_float(1)), S("x"), a, v};
+    const char *expected[] = {"null", "bool", "int", "float", "string", "list", "map"};
+    for (size_t i = 0; i < 7; ++i) text(B("std.json.kind", kinds[i]), expected[i]);
+    const char *invalid[] = {"", " ", "[1,", "{} x", "{\"a\":1,\"a\":2}", "01", "1.", "1e999", "18446744073709551616", "\"\\ud800\"", "\"\\udc00\"", "\"\\", "\"\\\"", "\"a", "\"\n\"", "nul", "[1 2]", "{1:2}"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) err(B("std.json.parse", S(invalid[i])));
+    char deep[260];
+    memset(deep, '[', 129); memset(deep + 129, ']', 129); deep[258] = 0;
+    err(B("std.json.parse", S(deep)));
+    PearValue *nested = O(pear_sequence(c, PEAR_LIST, 0, NULL));
+    for (int i = 0; i < 129; ++i) nested = O(pear_sequence(c, PEAR_LIST, 1, &nested));
+    err(B("std.json.stringify", nested));
+    CHECK(!B("std.json.parse", N(1))); clear_error();
+    CHECK(!B("std.json.missing", v)); clear_error();
+    CHECK(!B("std.json.kind")); clear_error();
+    EDGES("std.json.stringify", v); EDGES("std.json.field", v, S("a")); EDGES("std.json.parse", S("[1,{\"a\":\"b\"}]"));
+    finish();
+}
+static void file_streams(void) {
+    start();
+    char path[] = "/tmp/pear-stream-XXXXXX";
+    int fd = mkstemp(path); CHECK(fd >= 0); close(fd);
+    static const char padding[1 << 16];
+    PearValue *name = S(path);
+    PearValue *writer = O(pear_result_take(c, B("std.stream.writer", name)));
+    ok(B("std.stream.write", writer, O(pear_bytes((const uint8_t *)"one\ntwo\n\xff\n", 10))));
+    ok(B("std.stream.close", writer)); err(B("std.stream.close", writer)); err(B("std.stream.write", writer, O(pear_bytes(NULL, 0))));
+    writer = O(pear_result_take(c, B("std.stream.appender", name)));
+    ok(B("std.stream.write", writer, O(pear_bytes((const uint8_t *)"end", 3)))); ok(B("std.stream.close", writer));
+    PearValue *reader = O(pear_result_take(c, B("std.stream.reader", name)));
+    CHECK(fcntl(fileno(reader->as.resource->state), F_GETFD) & FD_CLOEXEC);
+    text(ok(B("std.stream.read_line", reader)), "one\n");
+    CHECK(pear_length(c, ok(B("std.stream.read", reader, N(4)))) == 4);
+    err(B("std.stream.read_line", reader)); text(ok(B("std.stream.read_line", reader)), "end");
+    text(ok(B("std.stream.read_line", reader)), ""); CHECK(!pear_length(c, ok(B("std.stream.read", reader, N(9)))));
+    err(B("std.stream.read", reader, N(0))); err(B("std.stream.read", reader, N(UINT64_MAX)));
+    CHECK(!B("std.stream.read", reader, S("x"))); clear_error();
+    CHECK(!B("std.stream.write", reader, O(pear_bytes(NULL, 0)))); clear_error();
+    CHECK(!B("std.stream.missing", reader)); clear_error();
+    CHECK(!B("std.stream.reader", O(pear_string("a\0b", 3)))); clear_error();
+    err(B("std.stream.reader", S("/missing/pear")));
+    PearValue *directory = O(pear_result_take(c, B("std.stream.reader", S("/tmp"))));
+    err(B("std.stream.read", directory, N(1))); err(B("std.stream.read_line", directory));
+    if (!access("/dev/full", W_OK)) {
+        PearValue *full = O(pear_result_take(c, B("std.stream.writer", S("/dev/full"))));
+        ok(B("std.stream.write", full, O(pear_bytes((const uint8_t *)"x", 1)))); err(B("std.stream.close", full));
+        full = O(pear_result_take(c, B("std.stream.writer", S("/dev/full"))));
+        PearValue *large = O(pear_bytes((const uint8_t *)padding, sizeof(padding)));
+        err(B("std.stream.write", full, large)); err(B("std.stream.close", full));
+    }
+    EDGES("std.stream.reader", name);
+    reader = O(pear_result_take(c, B("std.stream.reader", name)));
+    fail_allocation = 0; CHECK(!B("std.stream.read_line", reader)); fail_allocation = -1; c->error[0] = 0;
+    fail_allocation = 0; CHECK(!B("std.stream.read", reader, N(4))); fail_allocation = -1; c->error[0] = 0;
+    PearValue *fake = O(pear_object(c, "Fake", 0, NULL, NULL, NULL));
+    PearProviderScope *scope = pear_provide(c, "Other", fake), *files = pear_provide(c, "std.files.Files", fake);
+    err(B("std.stream.reader", name));
+    pear_end_provide(c, files); pear_end_provide(c, scope);
+    CHECK(!truncate(path, 0));
+    writer = O(pear_result_take(c, B("std.stream.writer", name)));
+    char *block = calloc(1, 1u << 20); CHECK(block); memset(block, 'x', 1u << 20);
+    PearValue *bytes = O(pear_bytes((const uint8_t *)block, 1u << 20)); free(block);
+    for (int i = 0; i < 17; ++i) ok(B("std.stream.write", writer, bytes));
+    ok(B("std.stream.close", writer));
+    err(B("std.stream.read_line", O(pear_result_take(c, B("std.stream.reader", name)))));
+    CHECK(!unlink(path));
+
+    FILE *out = tmpfile(), *errors = tmpfile(), *saved_out = c->shared->output, *saved_errors = c->shared->errors;
+    CHECK(out && errors); c->shared->output = out; c->shared->errors = errors;
+    PearContext *child = child_context(c, NULL); CHECK(child);
+    PearValue *raw = O(pear_bytes((const uint8_t *)"\0\xff", 2));
+    ok(O(pear_builtin(child, "std.cli.write_stdout", 1, &raw))); pear_context_free(child);
+    ok(B("std.cli.write_stderr", raw)); ok(B("std.cli.write_stderr", raw));
+    CHECK(ftell(out) == 2 && ftell(errors) == 4);
+    CHECK(!B("std.cli.write_stdout", S("x"))); clear_error();
+    fclose(out);
+    if ((out = fopen("/dev/full", "w"))) { c->shared->output = out; err(B("std.cli.write_stdout", raw)); fclose(out); }
+    fclose(errors); c->shared->output = saved_out; c->shared->errors = saved_errors;
+    finish();
+}
+static size_t scan_find(const PearValue *map, const PearValue *key) {
+    for (size_t i = 0; i < pear_length(c, map); ++i) if (pear_equal(map->as.sequence.keys[i], key)) return i;
+    return SIZE_MAX;
+}
+static void map_index(void) {
+    start();
+    const char *names[] = {"x", "y"};
+    PearValue *pair[] = {I(1), O(pear_float(2.5))}, *natural_pair[] = {N(1), O(pear_float(2.5))}, *other_pair[] = {I(2), O(pear_float(2.5))};
+    PearValue *many = B("std.data.map");
+    for (int i = 0; i < 20; ++i) B("std.data.put", many, I(i), I(i));
+    PearValue *function = O(pear_function(c, "f", 1, (PearValue *[]){pear_int(1)}));
+    PearValue *probes[] = {
+        I(0), N(0), O(pear_float(0)), O(pear_float(-0.0)), I(-1), O(pear_float(-1)), I(7), N(7), O(pear_float(7)),
+        O(pear_float(7.5)), O(pear_float(-7.5)), O(pear_float(NAN)), O(pear_float(1e300)), O(pear_float(-1e300)),
+        I(INT64_MAX), N(INT64_MAX), N(UINT64_MAX), O(pear_float(0x1p64)), I(INT64_MIN), O(pear_float(-0x1p63)), O(pear_float(0x1p63)), N(UINT64_C(1) << 63),
+        I((INT64_C(1) << 53) + 1), N((UINT64_C(1) << 53) + 1), O(pear_float(0x1p53)), I(INT64_C(1) << 53),
+        O(pear_unit()), O(pear_bool(0)), O(pear_bool(1)), S(""), S("a"), S("pear tree"), S("pear trees"), S("été"),
+        B("std.data.bytes", S("a")), B("std.data.bytes", S("pear tree")),
+        O(pear_sequence(c, PEAR_TUPLE, 2, pair)), O(pear_sequence(c, PEAR_TUPLE, 2, natural_pair)), O(pear_sequence(c, PEAR_LIST, 2, pair)),
+        O(pear_sequence(c, PEAR_SET, 2, pair)), O(pear_sequence(c, PEAR_SET, 2, (PearValue *[]){pair[1], pair[0]})), many,
+        O(pear_object(c, "P", 2, names, pair, NULL)), O(pear_object(c, "P", 2, names, natural_pair, NULL)),
+        O(pear_object(c, "P", 2, names, other_pair, NULL)), O(pear_object(c, "Q", 2, names, pair, NULL)),
+        O(pear_result(1, pear_int(1))), O(pear_result(1, pear_nat(1))), O(pear_result(0, pear_int(1))), function, O(pear_clone(c, function)),
+    };
+    enum { PROBES = sizeof(probes) / sizeof(*probes) };
+    for (int hashed = 1; hashed >= 0; --hashed) {
+        CHECK(hash_available()); hash_ready = hashed;
+        PearValue *map = B("std.data.map"), *order = B("std.data.list");
+        for (int i = 0; i < PROBES; ++i) {
+            int present = scan_find(map, probes[i]) != SIZE_MAX;
+            B("std.data.put", map, probes[i], I(i));
+            if (!present) append_owned(c, order, pear_clone(c, probes[i]));
+        }
+        CHECK(!pear_context_failed(c) && (map->as.sequence.index != NULL) == hashed);
+        CHECK(pear_length(c, map) == pear_length(c, order) && pear_length(c, map) > 30);
+        for (size_t i = 0; i < pear_length(c, map); ++i) {
+            const PearValue *key = pear_index(c, order, N(i)), *kept = map->as.sequence.keys[i];
+            CHECK(kept->tag == key->tag && (pear_equal(kept, key) || key->tag == PEAR_FLOAT || key->tag == PEAR_FUNCTION));
+        }
+        PearValue *copy = O(pear_clone(c, map));
+        for (int i = 0; i < PROBES; ++i) {
+            CHECK(map_find(map, probes[i]) == scan_find(map, probes[i]));
+            CHECK(map_find(copy, probes[i]) == scan_find(copy, probes[i]));
+        }
+        CHECK(map_find(map, S("absent")) == SIZE_MAX);
+        B("std.data.put", copy, S("absent"), I(1)); B("std.data.put", copy, I(7), S("changed"));
+        CHECK(map_find(map, S("absent")) == SIZE_MAX && map_find(copy, S("absent")) == pear_length(c, map));
+        text(pear_index(c, copy, O(pear_float(7))), "changed"); CHECK(integer(pear_index(c, map, I(7))) == 8);
+        pear_drop(c, pear_index_take(c, copy, N(7))); CHECK(pear_index(c, copy, I(7))->tag == PEAR_UNIT);
+    }
+    hash_ready = 1;
+
+    PearValue *keys[40], *values[40], *forward = B("std.data.map"), *backward = B("std.data.map");
+    for (int i = 0; i < 40; ++i) { keys[i] = I(i % 25); values[i] = I(i); }
+    PearValue *copied = O(pear_map(c, 40, keys, values));
+    for (int i = 0; i < 40; ++i) { keys[i] = pear_nat((uint64_t)i % 25); values[i] = pear_int(i); }
+    PearValue *owned = O(pear_map_owned(c, 40, keys, values));
+    CHECK(pear_length(c, copied) == 25 && pear_equal(copied, owned));
+    for (int i = 0; i < 25; ++i) {
+        CHECK(integer(pear_index(c, copied, I(i))) == (i < 15 ? i + 25 : i));
+        CHECK(integer(pear_index(c, B("std.data.keys", owned), I(i))) == i);
+        B("std.data.put", forward, I(i), I(i)); B("std.data.put", backward, I(24 - i), I(24 - i));
+    }
+    CHECK(pear_equal(forward, backward) && !pear_equal(forward, copied));
+    pear_set_index_owned(c, forward, I(25), pear_int(25)); CHECK(!pear_equal(forward, backward));
+
+    const char *json = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"i\":8,\"j\":9,\"k\\n\":\"\\\"\\u00e9\\ud83c\\udf50 tail\"}";
+    Json reader = {c, json, json + strlen(json), 0, 0};
+    PearValue *document = O(json_value(&reader));
+    CHECK(!reader.invalid && reader.p == reader.end && pear_length(c, document) == 11);
+    CHECK(integer(pear_index(c, document, S("j"))) == 9);
+    text(pear_index(c, document, S("k\n")), "\"é🍐 tail");
+    const char *repeated = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5,\"g\":6,\"h\":7,\"i\":8,\"j\":9,\"\\u0061\":10}";
+    reader = (Json){c, repeated, repeated + strlen(repeated), 0, 0};
+    pear_drop(c, json_value(&reader)); CHECK(reader.invalid);
+
+    long failure = 0;
+    for (;; ++failure) {
+        PearValue *map = pear_clone(c, copied), *key = pear_int(100), *item = pear_int(1);
+        fail_allocation = failure;
+        while (map->as.sequence.count < 60 && !pear_context_failed(c)) {
+            ++key->as.integer; pear_set_index(c, map, key, item);
+        }
+        PearValue *copy = pear_context_failed(c) ? NULL : pear_clone(c, map);
+        int failed = fail_allocation == -1;
+        fail_allocation = -1; CHECK(failed == pear_context_failed(c) && failed == !copy);
+        c->error[0] = 0;
+        size_t count = pear_length(c, map);
+        pear_set_index(c, map, key, item); CHECK(map_find(map, key) != SIZE_MAX && pear_length(c, map) - count <= 1);
+        for (size_t i = 0; i < pear_length(c, map); ++i) CHECK(map_find(map, map->as.sequence.keys[i]) == i);
+        pear_drop(c, copy); pear_drop(c, key); pear_drop(c, item); pear_drop(c, map);
+        if (!failed) break;
+    }
+    CHECK(failure > 100);
+    finish();
+}
+static void shared_text(void) {
+    start();
+    PearValue *original = S("héllo wörld"), *copy = O(pear_clone(c, original)), *bytes = B("std.data.bytes", original);
+    CHECK(copy != original && copy->as.text.bytes == original->as.text.bytes && bytes->as.text.bytes == original->as.text.bytes);
+    CHECK(pear_length(c, copy) == 11 && pear_length(c, bytes) == 13);
+    const PearValue *second = pear_index(c, original, I(1));
+    text(second, "é"); text(pear_index(c, second, I(0)), "é"); CHECK(pear_index(c, copy, I(1)) == second);
+    PearValue *kept = O(pear_clone(c, second));
+    pear_assign(c, copy, S("other")); text(copy, "other"); text(original, "héllo wörld");
+    pear_assign_owned(c, original, pear_string("gone", 4)); text(original, "gone"); text(kept, "é");
+    CHECK(pear_as_nat(c, pear_index(c, bytes, I(1))) == 0xc3 && !pear_index(c, bytes, I(13))); clear_error();
+    text(ok(B("std.data.text", bytes)), "héllo wörld");
+    CHECK(!pear_index(c, original, I(4))); clear_error();
+    CHECK(!pear_index(c, original, I(-1))); clear_error();
+
+    PearValue *character = O(pear_clone(c, pear_index(c, original, I(0))));
+    CHECK(character->frozen && !byte_nats[0].as.natural); pear_assign(c, character, S("z")); clear_error();
+    PearValue *list = O(pear_sequence(c, PEAR_LIST, 1, (PearValue *[]){character}));
+    thaw(list); pear_assign(c, list->as.sequence.items[0], S("zz"));
+    text(pear_index(c, original, I(0)), "g"); text(character, "g");
+
+    const char *odd[] = {"", "a", "é", "🍐", "1234567", "12345678", "123456789", "1234567é", "12345678é", "é12345678", "12345678🍐12345678中"};
+    for (size_t i = 0; i < sizeof(odd) / sizeof(*odd); ++i) {
+        PearValue *joined = O(pear_binary(c, "+", S(odd[i]), S("é")));
+        size_t size = strlen(odd[i]), count = 0;
+        for (size_t at = 0; at < size; ++count) at += utf8_width((const unsigned char *)odd[i] + at, size - at);
+        CHECK(pear_length(c, S(odd[i])) == count && pear_length(c, joined) == count + 1);
+        for (size_t at = 0, n = 0; n < count; ++n) {
+            const PearValue *lent = pear_index(c, joined, N(n));
+            size_t width = utf8_width((const unsigned char *)odd[i] + at, size - at);
+            CHECK(lent->as.text.size == width && !memcmp(lent->as.text.bytes, odd[i] + at, width)); at += width;
+        }
+        char damaged[32]; memcpy(damaged, odd[i], size); damaged[size] = '\x80';
+        CHECK(!pear_string(damaged, size + 1));
+    }
+    CHECK(!pear_string("12345678\xed\xa0\x80", 11) && !pear_string("12345678\xc0\xaf", 10) && !pear_string("1234567\xe2\x82", 9));
+    CHECK(!text_new(PEAR_BYTES, SIZE_MAX, 0));
+    PearValue *fresh = S("né");
+    fail_allocation = 0; CHECK(!pear_index(c, fresh, I(1))); fail_allocation = -1;
+    clear_error(); text(pear_index(c, fresh, I(1)), "é");
+    finish();
+}
+static pthread_barrier_t gate;
+static void *clone_worker(void *shared) {
+    PearContext *context = pear_context_new();
+    const PearValue *value = shared;
+    pthread_barrier_wait(&gate);
+    for (int i = 0; i < 200; ++i) {
+        PearValue *copy = pear_clone(context, value), *index = pear_nat(1), *key = pear_int(i % 20);
+        const PearValue *last = pear_index(context, copy, index);
+        const PearValue *word = pear_index(context, last, key);
+        const PearValue *mine = pear_index(context, word, index);
+        const PearValue *theirs = pear_index(context, pear_index(context, pear_index(context, value, index), key), index);
+        assert(mine->as.text.size == 2 && pear_equal(mine, theirs));
+        PearValue *joined = pear_binary(context, "+", word, mine);
+        pear_assign(context, (PearValue *)word, joined);
+        assert(pear_length(context, word) == 4 && !pear_context_failed(context));
+        pear_drop(context, joined); pear_drop(context, key); pear_drop(context, index); pear_drop(context, copy);
+    }
+    pear_context_free(context); return NULL;
+}
+static void shared_across_threads(void) {
+    start();
+    PearValue *map = B("std.data.map"), *word = S("aéz");
+    for (int i = 0; i < 20; ++i) B("std.data.put", map, I(i), i % 2 ? word : S("xñy"));
+    PearValue *object_value = O(pear_object(c, "Shared", 1, (const char *[]){"word"}, &word, NULL));
+    PearValue *shared = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){object_value, map}));
+    pthread_t threads[4];
+    CHECK(!pthread_barrier_init(&gate, NULL, 4));
+    for (int i = 0; i < 4; ++i) CHECK(!pthread_create(&threads[i], NULL, clone_worker, shared));
+    for (int i = 0; i < 4; ++i) CHECK(!pthread_join(threads[i], NULL));
+    pthread_barrier_destroy(&gate); text(word, "aéz");
+    finish();
+}
+static void sorting(void) {
+    start();
+    uint32_t seed = 1;
+    for (int count = 0; count < 70; ++count) {
+        PearValue *list = B("std.data.list");
+        /* Int 3 and Float 3.0 are equal but distinguishable, so order among them shows stability. */
+        for (int i = 0; i < count; ++i) {
+            seed = seed * 1103515245 + 12345;
+            int n = (int)(seed >> 16) % 6;
+            append_owned(c, list, seed >> 30 & 1 ? pear_float(n) : pear_int(n));
+        }
+        PearValue *sorted = B("std.data.sort", list), *expected = B("std.data.list");
+        for (int n = 0; n < 6; ++n) for (int i = 0; i < count; ++i)
+            if (pear_equal(list->as.sequence.items[i], I(n))) append_owned(c, expected, pear_clone(c, list->as.sequence.items[i]));
+        CHECK(pear_equal(sorted, expected) && pear_length(c, sorted) == (size_t)count);
+        for (int i = 0; i < count; ++i) CHECK(sorted->as.sequence.items[i]->tag == expected->as.sequence.items[i]->tag);
+        for (int bad = 0; count > 1 && bad < count; ++bad) {
+            PearValue *broken = pear_clone(c, list);
+            pear_drop(c, broken->as.sequence.items[bad]);
+            broken->as.sequence.items[bad] = bad % 2 ? pear_float(NAN) : pear_string("text", 4);
+            CHECK(!pear_builtin(c, "std.data.sort", 1, &broken));
+            CHECK(!strcmp(pear_context_error(c), "sort requires ordered elements")); clear_error(); pear_drop(c, broken);
+        }
+    }
+    CHECK(pear_length(c, B("std.data.sort", O(pear_sequence(c, PEAR_LIST, 1, (PearValue *[]){O(pear_float(NAN))})))) == 1);
+    PearValue *pair = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){I(2), I(1)}));
+    for (long failure = 0;; ++failure) {
+        fail_allocation = failure; PearValue *sorted = pear_builtin(c, "std.data.sort", 1, &pair);
+        int failed = fail_allocation == -1; fail_allocation = -1;
+        CHECK(failed == !sorted && failed == pear_context_failed(c)); c->error[0] = 0; pear_drop(c, sorted);
+        if (!failed) { CHECK(failure > 4); break; }
+    }
+    finish();
+}
+static void container_growth(void) {
+    start(); destructors = 0;
+    PearValue *items[30], *list = B("std.data.list");
+    for (int i = 0; i < 30; ++i) { items[i] = pear_int(i % 12); append_owned(c, list, pear_int(i)); }
+    CHECK(pear_length(c, list) == 30 && integer(pear_index(c, list, I(29))) == 29);
+    PearValue *copied = O(pear_sequence(c, PEAR_SET, 30, items)), *owned = O(pear_sequence_owned(c, PEAR_SET, 30, items));
+    CHECK(pear_length(c, copied) == 12 && pear_equal(copied, owned) && pear_equal(O(pear_clone(c, owned)), copied));
+    for (int i = 0; i < 12; ++i) CHECK(integer(owned->as.sequence.items[i]) == i);
+    PearValue *bounds[] = {I(0), I(6)};
+    for (long failure = 0;; ++failure) {
+        fail_allocation = failure; PearValue *range = pear_builtin(c, "std.data.range", 2, bounds);
+        int failed = fail_allocation == -1; fail_allocation = -1;
+        CHECK(failed == !range && failed == pear_context_failed(c)); c->error[0] = 0; pear_drop(c, range);
+        if (!failed) { CHECK(failure > 6); break; }
+    }
+    PearValue *huge = B("std.data.list");
+    CHECK(!reserve(c, huge, SIZE_MAX / sizeof(PearValue *) + 1)); clear_error();
+    CHECK(!index_new(SIZE_MAX / 2));
+
+    PearValue *linear = object(c, I(1)), *moved = linear;
+    PearValue *deep = pear_sequence_owned(c, PEAR_LIST, 1, &moved);
+    for (int i = 0; i < 5; ++i) { PearValue *inner = i % 2 ? pear_result(1, deep) : deep; deep = pear_sequence_owned(c, PEAR_LIST, 2, (PearValue *[]){pear_string("before", 6), inner}); }
+    CHECK(!pear_clone(c, deep)); CHECK(!strcmp(pear_context_error(c), "linear value requires ownership transfer")); clear_error();
+    CHECK(!destructors);
+    PearValue *closure = pear_function(c, "f", 2, (PearValue *[]){pear_int(1), pear_int(2)});
+    pear_drop(c, closure->as.function.captures[1]); closure->as.function.captures[1] = deep;
+    CHECK(noncopyable(closure) && !pear_clone(c, closure)); clear_error(); CHECK(!destructors);
+    pear_drop(c, closure); CHECK(destructors == 1);
+
+    PearFrame *frame = pear_frame_new(c);
+    for (int i = 0; i < 40; ++i) CHECK(pear_frame_track(frame, items[0] = pear_int(i)));
+    CHECK(pear_frame_track(frame, items[0]) == items[0] && frame->count == 40);
+    pear_drop(c, pear_frame_take(frame, frame->values[3])); CHECK(frame->count == 39 && integer(frame->values[3]) == 4);
+    pear_frame_free(frame);
+    finish();
+}
 int main(int argc, char **argv) {
 #if defined(PEAR_DESKTOP) && defined(__linux__)
     if (argc == 2 && !strcmp(argv[1], "--desktop")) {
@@ -1926,9 +2538,11 @@ int main(int argc, char **argv) {
         network(); network_server(); puts("runtime network: loopback and socket cleanup passed"); return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "--adapter")) native_adapter(argv[2]);
-    cli_streams(); terminal_io(); program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); strings_data_math(); primitive_values(); temporal_values();
+    cli_streams(); terminal_io(); program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); unboxed_scalars(); positional_access(); direct_calls(); strings_data_math(); primitive_values(); temporal_values();
     regex_values(); capture_matches(); filesystem_replay(); temporal_crypto(); network(); network_server(); concurrency(); allocation_cleanup();
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
+    secrets_and_environment(); builders_and_codepoints(); json_values(); file_streams();
+    map_index(); shared_text(); shared_across_threads(); sorting(); container_growth();
     printf("runtime: %u behavioral groups passed\n", cases);
     return 0;
 }

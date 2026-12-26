@@ -169,6 +169,9 @@ impl Lexer<'_> {
     }
 
     fn number(&mut self, start: Position) {
+        if self.rest().starts_with("0x") {
+            return self.hexadecimal(start);
+        }
         while self
             .peek()
             .is_some_and(|ch| ch.is_ascii_digit() || ch == '_')
@@ -214,6 +217,31 @@ impl Lexer<'_> {
                     || !bytes[i + 1].is_ascii_digit())
         }) {
             self.error(start, "Put a numeric separator between two digits.");
+        }
+        self.token(start, Kind::Number);
+    }
+
+    fn hexadecimal(&mut self, start: Position) {
+        self.bump();
+        self.bump();
+        let digits = self.position.offset;
+        while self
+            .peek()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            self.bump();
+        }
+        let text = &self.source.text[digits..self.position.offset];
+        if !text
+            .strip_suffix('n')
+            .unwrap_or(text)
+            .split('_')
+            .all(|group| !group.is_empty() && group.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            self.error(
+                start,
+                "Write a hexadecimal number as 0x followed by hex digits.",
+            );
         }
         self.token(start, Kind::Number);
     }

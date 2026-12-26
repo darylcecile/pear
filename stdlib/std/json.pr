@@ -1,0 +1,40 @@
+module std.json
+#runtime.bindings.json
+
+export class JsonError {
+  construct(message: String) {}
+}
+
+export type Value = runtime.Value
+
+export prototype Value {
+  // One of null, bool, int, float, string, list or map.
+  fn kind() -> String { runtime.kind(self) }
+  fn as_bool() -> Bool fails JsonError { try runtime.as_bool(self) }
+  fn as_int() -> Int fails JsonError { try runtime.as_int(self) }
+  fn as_float() -> Float fails JsonError { try runtime.as_float(self) }
+  fn as_string() -> String fails JsonError { try runtime.as_string(self) }
+  fn as_list() -> List[Value] fails JsonError { try runtime.as_list(self) }
+  fn as_map() -> Map[String, Value] fails JsonError { try runtime.as_map(self) }
+  fn field(name: String) -> Value fails JsonError { try runtime.field(self, name) }
+  fn item(index: Nat) -> Value fails JsonError { try runtime.item(self, index) }
+}
+
+export fn parse(text: String) -> Value fails JsonError {
+  try runtime.parse(text)
+}
+
+export fn stringify(value: Value) -> String fails JsonError {
+  try runtime.stringify(value)
+}
+
+export fn null() -> Value { runtime.null() }
+export fn from_bool(value: Bool) -> Value { runtime.from_bool(value) }
+export fn from_int(value: Int) -> Value { runtime.from_int(value) }
+export fn from_string(value: String) -> Value { runtime.from_string(value) }
+export fn from_list(items: List[Value]) -> Value { runtime.from_list(items) }
+export fn from_map(fields: Map[String, Value]) -> Value { runtime.from_map(fields) }
+
+export fn from_float(value: Float) -> Value fails JsonError {
+  try runtime.from_float(value)
+}

@@ -107,6 +107,26 @@ impl Descriptors {
                     _ => "PEAR_TYPE_SET",
                 }
             }
+            Type::Named(class, _) if class == "std.json.Value" => {
+                nominal = quoted(class);
+                children.extend([
+                    Type::Unit,
+                    Type::Bool,
+                    Type::Int,
+                    Type::Nat,
+                    Type::Float,
+                    Type::String,
+                    Type::Named("List".into(), vec![ty.clone()]),
+                    Type::Named("Map".into(), vec![Type::String, ty.clone()]),
+                ]);
+                "PEAR_TYPE_UNION"
+            }
+            Type::Named(class, _)
+                if ["std.secret.Secret", "std.regex.Regex"].contains(&class.as_str()) =>
+            {
+                nominal = quoted(class);
+                "PEAR_TYPE_RESOURCE"
+            }
             Type::Named(class, _) if checked.refinements.contains_key(class) => {
                 nominal = quoted(class);
                 children.push(checked.refinements[class].base.clone());

@@ -19,6 +19,11 @@ standard module does not depend on the working directory or a checkout.
 | [`std.maths`](std/maths.pr) | Checked integers and system libm |
 | [`std.net`](std/net.pr) | libcurl HTTP/HTTPS and POSIX TCP sockets |
 | [`std.data`](std/data.pr) | Owned collections and iterators |
+| [`std.env`](std/env.pr) | Read-only environment variables, returned as Secrets |
+| [`std.secret`](std/secret.pr) | Private storage, redacted output and wiping on drop |
+| [`std.json`](std/json.pr) | JSON parsing, writing and typed access |
+| [`std.builder`](std/builder.pr) | A growable text and byte buffer |
+| [`std.stream`](std/stream.pr) | Buffered file reads and writes |
 | [`std.temporal`](std/temporal.pr) | Host clocks and UTC conversion |
 | [`std.concurrency`](std/concurrency.pr) | POSIX threads and shared locks |
 | [`std.crypto`](std/crypto.pr) | OpenSSL |

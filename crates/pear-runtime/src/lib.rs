@@ -52,6 +52,14 @@ pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../stdlib/std/concurrency.pr"),
         ),
         ("std.crypto", include_str!("../../../stdlib/std/crypto.pr")),
+        ("std.secret", include_str!("../../../stdlib/std/secret.pr")),
+        ("std.env", include_str!("../../../stdlib/std/env.pr")),
+        (
+            "std.builder",
+            include_str!("../../../stdlib/std/builder.pr"),
+        ),
+        ("std.json", include_str!("../../../stdlib/std/json.pr")),
+        ("std.stream", include_str!("../../../stdlib/std/stream.pr")),
     ]
 }
 
@@ -86,6 +94,8 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "cli.read_stdin",
         "cli.read_line",
         "cli.set_exit_code",
+        "cli.write_stdout",
+        "cli.write_stderr",
         "native.call",
         "terminal.write",
         "terminal.size",
@@ -128,6 +138,7 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "data.values",
         "data.iterator",
         "data.next",
+        "data.append",
         "data.text",
         "regex.compile",
         "regex.is_match",
@@ -148,6 +159,40 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "crypto.hmac_sha256",
         "crypto.random_bytes",
         "crypto.constant_time_equal",
+        "secret.create",
+        "secret.use",
+        "env.get",
+        "env.names",
+        "builder.create",
+        "builder.append",
+        "builder.append_bytes",
+        "builder.to_text",
+        "builder.to_bytes",
+        "json.parse",
+        "json.stringify",
+        "json.kind",
+        "json.field",
+        "json.item",
+        "json.null",
+        "json.from_bool",
+        "json.from_int",
+        "json.from_float",
+        "json.from_string",
+        "json.from_list",
+        "json.from_map",
+        "json.as_bool",
+        "json.as_int",
+        "json.as_float",
+        "json.as_string",
+        "json.as_list",
+        "json.as_map",
+        "stream.reader",
+        "stream.writer",
+        "stream.appender",
+        "stream.read",
+        "stream.read_line",
+        "stream.write",
+        "stream.close",
     )
 }
 
@@ -166,6 +211,11 @@ pub fn primitive_type(name: &str) -> Option<(usize, Type)> {
         "pear.runtime.desktop.Window" => (0, Type::named("std.desktop.Window")),
         "pear.runtime.net.Socket" => (0, Type::named("std.net.Socket")),
         "pear.runtime.regex.Regex" => (0, Type::named("std.regex.Regex")),
+        "pear.runtime.secret.Secret" => (0, Type::named("std.secret.Secret")),
+        "pear.runtime.builder.Builder" => (0, Type::named("std.builder.Builder")),
+        "pear.runtime.json.Value" => (0, Type::named("std.json.Value")),
+        "pear.runtime.stream.Reader" => (0, Type::named("std.stream.Reader")),
+        "pear.runtime.stream.Writer" => (0, Type::named("std.stream.Writer")),
         "pear.runtime.concurrency.Lock" => (0, Type::named("std.concurrency.Lock")),
         "pear.runtime.data.Iterator" => (
             1,
@@ -190,6 +240,7 @@ pub fn builtin_bounds() -> BTreeMap<String, BTreeMap<String, BTreeSet<BuiltinBou
         ("std.data.put", &[("K", &[Copyable]), ("V", &[Copyable])]),
         ("std.data.keys", &[("K", &[Copyable])]),
         ("std.data.values", &[("V", &[Copyable])]),
+        ("std.data.append", &[("T", &[Copyable])]),
         ("std.data.iterator", &[("T", &[Copyable])]),
         ("std.data.next", &[("T", &[Copyable])]),
     ];
@@ -297,6 +348,179 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         vec![("code", Nat, Ref)],
         Unit,
         cli_error,
+    );
+    for name in ["write_stdout", "write_stderr"] {
+        add(
+            &format!("std.cli.{name}"),
+            vec![("data", Bytes, Ref)],
+            Unit,
+            cli_error,
+        );
+    }
+    let secret = Type::named("std.secret.Secret");
+    add(
+        "std.secret.create",
+        vec![("value", String, Ref)],
+        secret.clone(),
+        None,
+    );
+    add(
+        "std.secret.use",
+        vec![("secret", secret.clone(), Ref)],
+        String,
+        None,
+    );
+    add(
+        "std.env.get",
+        vec![("name", String, Ref)],
+        secret,
+        Some("std.env.EnvError"),
+    );
+    add("std.env.names", vec![], list(String), None);
+    let builder = Type::named("std.builder.Builder");
+    add("std.builder.create", vec![], builder.clone(), None);
+    for (name, ty) in [("append", String), ("append_bytes", Bytes)] {
+        add(
+            &format!("std.builder.{name}"),
+            vec![("builder", builder.clone(), Mut), ("value", ty, Ref)],
+            Unit,
+            None,
+        );
+    }
+    add(
+        "std.builder.to_text",
+        vec![("builder", builder.clone(), Ref)],
+        String,
+        Some("std.data.DataError"),
+    );
+    add(
+        "std.builder.to_bytes",
+        vec![("builder", builder, Ref)],
+        Bytes,
+        None,
+    );
+    let json = Type::named("std.json.Value");
+    let json_error = Some("std.json.JsonError");
+    let json_list = list(json.clone());
+    let json_map = map(String, json.clone());
+    add(
+        "std.json.parse",
+        vec![("text", String, Ref)],
+        json.clone(),
+        json_error,
+    );
+    add("std.json.null", vec![], json.clone(), None);
+    add(
+        "std.json.from_float",
+        vec![("value", Float, Ref)],
+        json.clone(),
+        json_error,
+    );
+    for (name, ty) in [
+        ("from_bool", Bool),
+        ("from_int", Int),
+        ("from_string", String),
+        ("from_list", json_list.clone()),
+        ("from_map", json_map.clone()),
+    ] {
+        add(
+            &format!("std.json.{name}"),
+            vec![("value", ty, Ref)],
+            json.clone(),
+            None,
+        );
+    }
+    add(
+        "std.json.kind",
+        vec![("value", json.clone(), Ref)],
+        String,
+        None,
+    );
+    for (name, ty) in [
+        ("stringify", String),
+        ("as_bool", Bool),
+        ("as_int", Int),
+        ("as_float", Float),
+        ("as_string", String),
+        ("as_list", json_list),
+        ("as_map", json_map),
+    ] {
+        add(
+            &format!("std.json.{name}"),
+            vec![("value", json.clone(), Ref)],
+            ty,
+            json_error,
+        );
+    }
+    for (name, ty) in [("field", String), ("item", Nat)] {
+        add(
+            &format!("std.json.{name}"),
+            vec![("value", json.clone(), Ref), ("key", ty, Ref)],
+            json.clone(),
+            json_error,
+        );
+    }
+    let reader = Type::named("std.stream.Reader");
+    let writer = Type::named("std.stream.Writer");
+    for (name, args, result) in [
+        ("reader", vec![("path", String, Ref)], reader.clone()),
+        ("writer", vec![("path", String, Ref)], writer.clone()),
+        ("appender", vec![("path", String, Ref)], writer.clone()),
+        (
+            "read",
+            vec![("reader", reader.clone(), Mut), ("limit", Nat, Ref)],
+            Bytes,
+        ),
+        ("read_line", vec![("reader", reader, Mut)], String),
+        (
+            "write",
+            vec![("writer", writer.clone(), Mut), ("data", Bytes, Ref)],
+            Unit,
+        ),
+        ("close", vec![("writer", writer, Mut)], Unit),
+    ] {
+        add(
+            &format!("std.stream.{name}"),
+            args,
+            result,
+            Some("std.files.FileError"),
+        );
+    }
+    add(
+        "String.from_codepoint",
+        vec![("codepoint", Nat, Ref)],
+        String,
+        Some("std.data.DataError"),
+    );
+    add(
+        "String.from_codepoints",
+        vec![("codepoints", list(Nat), Ref)],
+        String,
+        Some("std.data.DataError"),
+    );
+    add(
+        "String.codepoint_at",
+        vec![("self", String, Ref), ("index", Nat, Ref)],
+        Nat,
+        Some("std.data.DataError"),
+    );
+    add(
+        "String.codepoints",
+        vec![("self", String, Ref)],
+        list(Nat),
+        None,
+    );
+    add(
+        "Bytes.from_list",
+        vec![("values", list(Nat), Ref)],
+        Bytes,
+        Some("std.data.DataError"),
+    );
+    add(
+        "std.data.append",
+        vec![("items", list(t.clone()), Mut), ("value", t.clone(), Ref)],
+        Unit,
+        None,
     );
     add(
         "std.native.call",

@@ -339,6 +339,10 @@ fn literal_values_and_boundaries() {
         ("0n", Literal::Nat(0)),
         ("1.25e+2", Literal::Float(125.0)),
         ("12E-1", Literal::Float(1.2)),
+        ("0x1F350", Literal::Int(0x1f350)),
+        ("0xff_ffn", Literal::Nat(0xffff)),
+        ("-0x8000000000000000", Literal::Int(i64::MIN)),
+        ("0xffffffffffffffff", Literal::Nat(u64::MAX)),
         (
             r#""pear\n\r\t\0\"\\\u{1f350}""#,
             Literal::String("pear\n\r\t\0\"\\🍐".into()),
@@ -348,6 +352,22 @@ fn literal_values_and_boundaries() {
     for (text, expected) in fixtures {
         assert_eq!(expression(text).kind, ExprKind::Literal(expected));
         round_trip(text);
+    }
+}
+
+#[test]
+fn malformed_hexadecimal_literals_are_rejected() {
+    for text in [
+        "0x",
+        "0xg",
+        "0x_1",
+        "0x1_",
+        "0x1__2",
+        "0xn",
+        "0x1.5",
+        "0x10000000000000000",
+    ] {
+        assert!(parse(&SourceFile::new("hex.pr", text)).is_err(), "{text}");
     }
 }
 

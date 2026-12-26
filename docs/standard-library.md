@@ -20,6 +20,11 @@ You can use the methods in the prelude without an import.
 | Maths and generic functions | [maths.pr](../stdlib/std/maths.pr) |
 | Network resources | [net.pr](../stdlib/std/net.pr) |
 | Data and collections | [data.pr](../stdlib/std/data.pr) |
+| Environment variables | [env.pr](../stdlib/std/env.pr) |
+| Secrets | [secret.pr](../stdlib/std/secret.pr) |
+| JSON | [json.pr](../stdlib/std/json.pr) |
+| Text and byte building | [builder.pr](../stdlib/std/builder.pr) |
+| File streams | [stream.pr](../stdlib/std/stream.pr) |
 | Time | [temporal.pr](../stdlib/std/temporal.pr) |
 | Tasks and locks | [concurrency.pr](../stdlib/std/concurrency.pr) |
 | Secure-library operations | [crypto.pr](../stdlib/std/crypto.pr) |
@@ -56,12 +61,13 @@ The tables below show the success type and the error type separately.
 `std.cli.args() -> List[String]` returns the program arguments in order.
 It omits the program name. See [Write a command-line tool](cli-programs.md).
 
-Use these calls in the main task. Each can fail with `std.cli.CliError`.
+Use these calls in the main task, except where noted. Each can fail with `std.cli.CliError`.
 
 | Call | Result |
 | --- | --- |
 | `cli.read_stdin(limit: Nat = 65536) -> Bytes` | Read up to `limit` bytes (1 through 16777216). A short read is not EOF. |
 | `cli.read_line() -> String` | Read one UTF-8 line, including its line ending if present. Limit: 16 MiB including the ending. |
+| `cli.write_stdout(data: Bytes)`, `cli.write_stderr(data: Bytes)` | Write exact bytes with no newline, then flush. Any task can call these. |
 | `cli.set_exit_code(code: Nat)` | Set the status for normal completion to 0 through 255. Execution continues. |
 
 Both readers return an empty value at EOF. They share a buffer. See
@@ -262,12 +268,44 @@ Bytes can contain any byte value. A byte index returns a `Nat` from 0 to 255.
 | `String.bytes` | `(self: String) -> Bytes` |
 | `std.data.bytes` | `(text: String) -> Bytes` |
 | `std.data.text` | `(bytes: Bytes) -> String fails std.data.DataError` |
+| `String.from_codepoint` | `(codepoint: Nat) -> String fails std.data.DataError` |
+| `String.from_codepoints` | `(codepoints: List[Nat]) -> String fails std.data.DataError` |
+| `String.codepoint_at` | `(self: String, index: Nat) -> Nat fails std.data.DataError` |
+| `String.codepoints` | `(self: String) -> List[Nat]` |
+| `Bytes.from_list` | `(values: List[Nat]) -> Bytes fails std.data.DataError` |
 
 Both output functions append one newline.
 Byte output uses lowercase hexadecimal.
 Replacement changes the first literal match only.
 An empty search inserts the replacement once at the start.
 The receiver does not change.
+
+### Code points
+
+A code point is the number of a Unicode character. These calls need no import:
+
+```pear
+let fruit = try String.from_codepoint(0x1F350)
+log(fruit)                                          // 🍐
+log(try fruit.codepoint_at(0))                      // 127824
+log(try String.from_codepoints([72, 105, 127824]))  // Hi🍐
+log("Hi🍐".codepoints())                            // [72, 105, 127824]
+```
+
+`from_codepoint` and `from_codepoints` accept every Unicode scalar value,
+including 0. Surrogates (0xD800 through 0xDFFF) and values above 0x10FFFF
+return `DataError`. An index past the end also returns `DataError`.
+`codepoint_at` takes constant time for ASCII text. Otherwise it scans from the
+start, so call `codepoints()` once to visit every character.
+Use `from_codepoints` instead of joining many one-character strings.
+
+`Bytes.from_list` builds binary data. Each value must be 0 through 255:
+
+```pear
+import std.data as data
+let pear = try Bytes.from_list([240, 159, 141, 144])
+log(try data.text(pear))  // 🍐
+```
 
 ### String methods
 
@@ -355,6 +393,44 @@ Paths must not contain a NUL character.
 Missing paths make `exists` return `Ok(false)`.
 Other filesystem errors return `Err`.
 
+### Stream a file
+
+`std.stream` reads or writes a large file in parts instead of loading all of it.
+Opening a file `uses Files`. Every call can fail with `std.files.FileError`.
+
+```pear
+import std.files.{Files, FileError}
+import std.stream as stream
+
+export fn count_lines(path: String) -> Int uses Files fails FileError {
+  var reader = try stream.reader(path)
+  var lines: Int = 0
+  while true {
+    let line = try stream.read_line(mut reader)
+    if line.is_empty() { break }
+    lines += 1
+  }
+  return lines
+}
+```
+
+| Operation | Signature |
+| --- | --- |
+| `std.stream.reader` | `(path: String) -> Reader` |
+| `std.stream.writer` | `(path: String) -> Writer`. Creates or empties the file. |
+| `std.stream.appender` | `(path: String) -> Writer`. Creates the file or adds to its end. |
+| `std.stream.read` | `(mut reader: Reader, limit: Nat = 65536) -> Bytes` |
+| `std.stream.read_line` | `(mut reader: Reader) -> String` |
+| `std.stream.write` | `(mut writer: Writer, data: Bytes) -> Unit` |
+| `std.stream.close` | `(mut writer: Writer) -> Unit` |
+
+Reads return an empty value at the end of the file. A line keeps its ending and
+must be UTF-8. Each read or line is limited to 16 MiB.
+Dropping a stream closes it, but only `close` reports a failed final write.
+Close a writer before you rely on its file.
+Streams read the real filesystem, so they return `FileError` under Record, Replay
+or a custom `Files` provider.
+
 ## Maths
 
 | Operation | Signature | Error |
@@ -423,6 +499,7 @@ An explicit second close returns an error.
 | `std.data.contains` | `(items: T, key: K) -> Bool` | — |
 | `std.data.get` | `(items: Map[K,V], key: K) -> V` | `std.data.DataError` |
 | `std.data.put` | `(mut items: Map[K,V], key: K, value: V) -> Unit` | — |
+| `std.data.append` | `(mut items: List[T], value: T) -> Unit` | — |
 | `std.data.keys` | `(items: Map[K,V]) -> List[K]` | — |
 | `std.data.values` | `(items: Map[K,V]) -> List[V]` | — |
 | `std.data.iterator` | `(items: List[T]) -> std.data.Iterator[T]` | — |
@@ -439,6 +516,7 @@ Keys and values use insertion order.
 It orders numbers, strings, or bytes.
 It does not change the input.
 `range` excludes `end`. An empty or descending range returns an empty list.
+A `for` loop directly over `range` counts without creating the list.
 `iterator` owns an independent snapshot of the list.
 `next` returns `Err(EndOfIteration)` after the last item.
 Linear elements require an explicit move. Copying operations reject them.
@@ -446,6 +524,105 @@ Linear elements require an explicit move. Copying operations reject them.
 `get` and `values` require copyable values. `keys` requires copyable keys.
 `put` requires copyable keys and values.
 `iterator` and `next` require copyable elements.
+
+## Environment and secrets
+
+`std.env` reads environment variables. Each value arrives as a `Secret`.
+
+| Operation | Signature | Error |
+| --- | --- | --- |
+| `std.env.get` | `(name: String) -> std.secret.Secret` | `std.env.EnvError` |
+| `std.env.names` | `() -> List[String]` | — |
+| `std.secret.create` | `(value: String) -> std.secret.Secret` | — |
+| `Secret.use` | `() -> String` | — |
+
+```pear
+import std.env as env
+import std.secret as secret
+
+let token = try env.get("API_TOKEN")
+log(token)                            // [env.API_TOKEN]
+log("token: " + token)                // token: [env.API_TOKEN], with warning P602
+let header = "Bearer " + token.use()  // the real value
+
+let pin = secret.create("1234")
+log(pin)                              // [redacted]
+```
+
+A Secret stays redacted when printed, logged, joined to text or nested in
+another value. Code that needs a String, such as a file or network call, does not
+accept a Secret. Call `.use()` where you need the value, and keep that String
+short-lived: Pear no longer protects it. For example, Record saves a used value
+in plain text if you pass it to an effect.
+
+`==` compares the contents of two Secrets. The time taken can reveal the length
+but not where they differ. Pear clears a Secret's own memory after its last
+owner drops it. It cannot clear the process environment or Strings from `.use()`.
+
+`get` fails for a missing variable, a value that is not UTF-8, or a name that is
+empty or contains `=` or NUL. An empty value is valid. `names` returns sorted
+names without values. It skips names that are not UTF-8. Pear cannot change the
+environment. WASI programs see only the variables that the host passes.
+
+## JSON
+
+`std.json` parses and writes JSON. `Value` can hold only valid JSON data.
+Every error is `std.json.JsonError`.
+
+```pear
+import std.json as json
+
+let order = try json.parse("{\"fruit\": \"pear\", \"counts\": [3, 4]}")
+let counts = try order.field("counts")
+log(try (try counts.item(0)).as_int())  // 3
+log(try json.stringify(order))          // {"fruit":"pear","counts":[3,4]}
+```
+
+| Operation | Signature |
+| --- | --- |
+| `std.json.parse` | `(text: String) -> Value fails JsonError` |
+| `std.json.stringify` | `(value: Value) -> String fails JsonError` |
+| `Value.kind` | `() -> String`: `null`, `bool`, `int`, `float`, `string`, `list` or `map` |
+| `Value.as_bool`, `as_int`, `as_float`, `as_string` | The plain Pear value, or `JsonError` for another kind |
+| `Value.as_list`, `as_map` | `List[Value]` or `Map[String, Value]`, or `JsonError` |
+| `Value.field` | `(name: String) -> Value fails JsonError` |
+| `Value.item` | `(index: Nat) -> Value fails JsonError` |
+| `std.json.null` | `() -> Value` |
+| `std.json.from_bool`, `from_int`, `from_string`, `from_list`, `from_map` | One Pear value to `Value` |
+| `std.json.from_float` | `(value: Float) -> Value`. NaN or infinity gives `JsonError`. |
+
+Parsing is strict. It rejects duplicate keys, trailing text and more than 128
+nested levels. A parse error gives a byte position. Maps keep their key order.
+Integers from −2⁶³ to 2⁶⁴ − 1 keep every digit. `as_int` fails above 2⁶³ − 1.
+`as_float` also accepts integers. Floats keep a fraction, so `2.0` stays `2.0`.
+
+`field` and `item` copy the value they return. Fetch a nested part once and
+keep it instead of repeating the full path in a loop.
+
+## Builders
+
+Joining strings in a loop copies the text each time. A builder grows one
+buffer instead, so the total work follows the size of the result.
+
+```pear
+import std.builder as builder
+
+var page = builder.create()
+builder.append(mut page, "green ")
+builder.append_bytes(mut page, "pear".bytes())
+log(try builder.to_text(page))  // green pear
+```
+
+| Operation | Signature |
+| --- | --- |
+| `std.builder.create` | `() -> Builder` |
+| `std.builder.append` | `(mut builder: Builder, text: String) -> Unit` |
+| `std.builder.append_bytes` | `(mut builder: Builder, data: Bytes) -> Unit` |
+| `std.builder.to_text` | `(builder: Builder) -> String fails std.data.DataError` |
+| `std.builder.to_bytes` | `(builder: Builder) -> Bytes` |
+
+A builder has one owner. `to_text` fails if the bytes are not UTF-8.
+Both `to_` calls copy the contents and leave the builder ready for more.
 
 ## Temporal
 
@@ -586,7 +763,8 @@ String-key maps use JSON objects.
 Other maps use `{"$map":[[key,value]]}`.
 A single string key named `$map` also uses the pair form to avoid ambiguity.
 Objects use `{"type":"module.Class","fields":{"field":value}}`.
-Functions, tasks, and OS resources cannot be saved or reconstructed.
+A `std.json` value uses its plain JSON form.
+Functions, tasks, OS resources, and secrets cannot be saved or reconstructed.
 Live provider results keep their original ownership identity after validation.
 Replay ignores unrelated top-level metadata.
 It matches the effect, operation, and arguments under a lock.
@@ -620,7 +798,7 @@ Link with `-lcurl -lcrypto -lm -pthread`.
 WebAssembly builds use Clang, wasm-ld, a WASI sysroot, and a real WASI host.
 Pure values, arithmetic, strings, and collections work in that target.
 Console and clock operations require host support.
-The current wasm runtime returns explicit capability errors for live filesystem,
+The current wasm runtime returns explicit capability errors for live filesystem, file stream,
 network, process, thread, lock, recording capture, terminal input and size,
 native windows, and cryptographic operations.
 Replay can load a saved recording from a directory preopened by the WASI host.

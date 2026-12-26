@@ -336,7 +336,9 @@ provide Price = Fixed(25) {
 ```
 
 Pear infers effect and error lists for private functions.
-Declare all required effects and propagated errors on exported functions.
+If a private function declares a list, that list must be complete.
+Declare all required effects and propagated errors on exported functions, even
+when a private function called by the exported function causes them.
 Separate multiple names with commas.
 `uses Price` does not install a provider. A missing custom provider can
 cause `P301`. Native Pear supplies a default provider for `std.files.Files`,
@@ -790,6 +792,25 @@ Keep the toolchain installed. See [cache tests](../crates/pear-backend/tests/sup
 Measure startup and execution separately. Compare clean checks with one-line
 edits. See [performance](performance.md) and the [benchmark method](../benchmarks/README.md).
 
+## Secrets
+
+A `Secret` holds a password, token or other private text. Environment variables
+always arrive as Secrets. Output shows a label instead of the value:
+
+```pear
+import std.env as env
+
+let token = try env.get("API_TOKEN")
+log(token)                            // [env.API_TOKEN]
+let header = "Bearer " + token.use()  // the real value
+```
+
+Only `.use()` returns the text. A Secret is not a String, so you cannot pass it to
+a file, network or JSON call by accident. `+` accepts a Secret beside a
+String but adds only the label. Pear and the editor report this as warning
+`P602`, because the program may have meant `token.use()`. The warning does not
+stop the build. See [Environment and secrets](standard-library.md#environment-and-secrets).
+
 ## Required standard-library coverage
 
 Choose the module for the operation. See the [standard library](standard-library.md)
@@ -805,6 +826,12 @@ for signatures, failure types, ownership and target limits.
 | Compare numbers, round or calculate a square root | [`std.maths`](standard-library.md#maths) |
 | Make a request or manage a connection | [`std.net`](standard-library.md#net) |
 | Sort, iterate, look up a key or convert bytes | [`std.data`](standard-library.md#data) |
+| Read an environment variable | [`std.env`](standard-library.md#environment-and-secrets) |
+| Keep a password or token out of output | [`std.secret`](standard-library.md#environment-and-secrets) |
+| Parse or write JSON | [`std.json`](standard-library.md#json) |
+| Build text or bytes from many parts | [`std.builder`](standard-library.md#builders) |
+| Read or write a large file in parts | [`std.stream`](standard-library.md#stream-a-file) |
+| Convert between characters and code points | [Code points](standard-library.md#code-points) |
 | Read a clock, parse a time or wait | [`std.temporal`](standard-library.md#temporal), [DateTime](datetime.md) |
 | Start a callback, join a task or use a lock | [`std.concurrency`](standard-library.md#concurrency) |
 | Use standard cryptographic operations | [`std.crypto`](standard-library.md#crypto) |

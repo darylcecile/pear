@@ -1,5 +1,5 @@
 use pear_checker::{check, check_reusing, load_modules};
-use pear_core::{SourceFile, ast::*, contracts::*, types::*};
+use pear_core::{Severity, SourceFile, ast::*, contracts::*, types::*};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -44,7 +44,7 @@ fn function_annotations_preserve_the_call_contract() {
 
 #[test]
 fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
-    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.native\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nlog(\"pear\".replace(\"p\", \"b\"))";
+    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.native\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nimport std.env\nimport std.secret\nimport std.json\nimport std.builder\nimport std.stream\nlog(\"pear\".replace(\"p\", \"b\"))";
     let entry = unit(text);
     let modules = load_modules(&entry, &[]).unwrap();
     assert_eq!(modules.len(), pear_runtime::standard_sources().len());
@@ -649,6 +649,14 @@ fn lexical_bindings_tuple_updates_and_control_flow() {
     accepts(
         "var (a,b) = (0,1)\n(a,b) = (b,a+b)\nif true { let a=5\nlog(a) } else { log(b) }\nrepeat 2 { a += 1 }\nwhile a < 5 { a += 1\nif a == 4 { continue }\nbreak }\nfor n in [1,2] { log(n) }\nlog(a)",
     );
+    accepts("for byte in \"é\".bytes() { let n: Nat = byte\nlog(n) }");
+    accepts("for (key, value) in {\"a\": -1} { let k: String = key\nlet v: Int = value }");
+    rejects(
+        "for byte in \"é\".bytes() { let text: String = byte }",
+        "P101",
+    );
+    rejects("for byte in \"é\".bytes() { byte += 1 }", "P200");
+    rejects("for digit in 12 { log(digit) }", "P101");
     rejects("let x=1\nx=2", "P200");
     rejects("if true { let x=1 }\nlog(x)", "P100");
     rejects("break", "P102");
@@ -951,6 +959,28 @@ fn root_effect_capabilities_are_lexical_and_transitive() {
         ),
         "P301",
     );
+}
+
+#[test]
+fn declared_private_effect_and_error_lists_must_be_complete() {
+    let effects = "effect A { fn read()->Int }\neffect B { fn read()->Int }\n";
+    let body = "{A.read() + B.read()}";
+    accepts(&format!("{effects}fn both()->Int {body}"));
+    accepts(&format!("{effects}fn both()->Int uses A, B {body}"));
+    rejects(&format!("{effects}fn both()->Int uses A {body}"), "P301");
+    rejects(
+        &format!("{effects}fn both()->Int {body}\nfn caller()->Int uses A {{both()}}"),
+        "P301",
+    );
+    rejects(
+        &format!("{effects}fn both()->Int {body}\nexport fn caller()->Int {{both()}}"),
+        "P301",
+    );
+    let errors = "class A {}\nclass B {}\nfn a()->Int fails A {1}\nfn b()->Int fails B {2}\n";
+    let body = "{try a() + try b()}";
+    accepts(&format!("{errors}fn both()->Int {body}"));
+    accepts(&format!("{errors}fn both()->Int fails A, B {body}"));
+    rejects(&format!("{errors}fn both()->Int fails A {body}"), "P302");
 }
 
 #[test]
@@ -2148,5 +2178,49 @@ fn state_payloads_do_not_duplicate_linear_owners_or_hide_effects() {
     rejects(
         "effect E { fn read() -> Nat }\nstate S { start Empty\nEmpty on Set -> Full(E.read()) }",
         "P401",
+    );
+}
+
+#[test]
+fn secrets_must_be_used_explicitly_before_they_become_text() {
+    let header =
+        "import std.secret as secret\nimport std.json as json\nlet token = secret.create(\"x\")\n";
+    accepts(&format!(
+        "{header}let text = \"a\" + token.use()\nlet copy = token\nlog(token)"
+    ));
+    for text in [
+        "let text: String = token",
+        "let text = json.from_string(token)",
+        "let text = json.stringify(token)",
+        "let bytes = token.bytes()",
+    ] {
+        assert!(
+            !check(unit(&format!("{header}{text}")), BTreeMap::new()).is_ok(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn text_joined_with_a_secret_warns_that_it_stays_redacted() {
+    for text in [
+        "let text: String = \"a\" + token",
+        "let text: String = token + \"a\"",
+        "var text = \"a\"\ntext += token",
+    ] {
+        let result = accepts(&format!(
+            "import std.secret as secret\nlet token = secret.create(\"x\")\n{text}"
+        ));
+        let [warning] = result.diagnostics.as_slice() else {
+            panic!("{text}: {:#?}", result.diagnostics)
+        };
+        assert_eq!(
+            (warning.code.as_str(), warning.severity),
+            ("P602", Severity::Warning)
+        );
+    }
+    rejects(
+        "import std.secret as secret\nlet token = secret.create(\"x\")\nlet text = token + token",
+        "P101",
     );
 }

@@ -1,0 +1,164 @@
+#ifndef PEAR_SCALAR_H
+#define PEAR_SCALAR_H
+
+#include "pear_runtime.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* An unboxed Unit, Bool, Int, Nat or Float for compiler-generated code.
+ * It carries the run-time tag because a checked Int can hold a Nat constant,
+ * and the frozen flag because copies of a frozen value stay frozen.
+ * A negative tag never reaches a box: PEAR_NO_SCALAR means the context has
+ * failed, and PEAR_OMITTED selects a parameter default. */
+typedef struct PearScalar {
+    int32_t tag;
+    uint32_t frozen;
+    union { int64_t integer; uint64_t natural; double floating; } as;
+} PearScalar;
+enum { PEAR_NO_SCALAR = -1, PEAR_OMITTED = -2 };
+
+typedef enum PearOperator {
+    PEAR_ADD, PEAR_SUBTRACT, PEAR_MULTIPLY, PEAR_DIVIDE, PEAR_REMAINDER, PEAR_POWER,
+    PEAR_EQUAL, PEAR_NOT_EQUAL, PEAR_LESS, PEAR_LESS_EQUAL, PEAR_GREATER, PEAR_GREATER_EQUAL,
+    PEAR_IN, PEAR_AND, PEAR_OR, PEAR_IMPLIES, PEAR_NO_OPERATOR
+} PearOperator;
+
+/* unbox fails the context for a missing or non-scalar value. The owned form
+ * also consumes its argument. box returns a new owner. */
+PearScalar pear_unbox(PearContext *context, const PearValue *value);
+PearScalar pear_unbox_owned(PearContext *context, PearValue *owned);
+PearValue *pear_box(PearScalar value);
+PearValue *pear_operate(PearContext *context, PearOperator operation,
+                        const PearValue *left, const PearValue *right);
+PearScalar pear_operate_scalar(PearContext *context, PearOperator operation,
+                               PearScalar left, PearScalar right);
+/* Comparison and membership without allocating the Bool. */
+PearScalar pear_test(PearContext *context, PearOperator operation,
+                     const PearValue *left, const PearValue *right);
+PearScalar pear_negate(PearContext *context, PearScalar value);
+int pear_is_text(const PearValue *value, const char *data, size_t length);
+int pear_is_scalar(const PearValue *value, PearScalar scalar);
+
+/* The checks before every compiled call: record cancellation, then return
+ * whether the context may still run the callee. */
+int pear_ready(PearContext *context);
+/* Ask the JIT resolver for the direct entry of a compiled function. */
+void *pear_resolve_direct(PearContext *context, const char *name);
+
+const PearValue *pear_index_at(PearContext *context, const PearValue *value, PearScalar index);
+void pear_set_index_at(PearContext *context, PearValue *value, PearScalar index, PearValue *owned);
+PearValue *pear_index_take_at(PearContext *context, PearValue *value, PearScalar index);
+/* The Nat that indexing a Bytes value gives, without building its item cache. */
+PearScalar pear_byte_at(PearContext *context, const PearValue *value, PearScalar index);
+/* position is a hint: the field name is verified and searched on a mismatch. */
+const PearValue *pear_field_at(PearContext *context, const PearValue *value,
+                               size_t position, const char *name);
+/* Loop access by position. Results are borrowed until the container changes. */
+const PearValue *pear_item(PearContext *context, const PearValue *value, size_t position);
+const PearValue *pear_item_key(PearContext *context, const PearValue *map, size_t position);
+PearScalar pear_byte(PearContext *context, const PearValue *bytes, size_t position);
+/* Copy the character at a byte offset and advance the offset past it. */
+PearValue *pear_character(PearContext *context, const PearValue *text, size_t *offset);
+size_t pear_text_size(PearContext *context, const PearValue *text);
+/* Share one more reference to a copyable value. The caller must only read it. */
+PearValue *pear_share(PearContext *context, const PearValue *value);
+
+static inline PearScalar pear_no_scalar(void) {
+    PearScalar r; r.tag = PEAR_NO_SCALAR; r.frozen = 0; r.as.natural = 0; return r;
+}
+static inline PearScalar pear_omitted(void) {
+    PearScalar r; r.tag = PEAR_OMITTED; r.frozen = 0; r.as.natural = 0; return r;
+}
+static inline PearScalar pear_scalar_unit(void) {
+    PearScalar r; r.tag = PEAR_UNIT; r.frozen = 0; r.as.natural = 0; return r;
+}
+static inline PearScalar pear_scalar_bool(int value) {
+    PearScalar r; r.tag = PEAR_BOOL; r.frozen = 0; r.as.natural = value != 0; return r;
+}
+static inline PearScalar pear_scalar_int(int64_t value) {
+    PearScalar r; r.tag = PEAR_INT; r.frozen = 0; r.as.integer = value; return r;
+}
+static inline PearScalar pear_scalar_nat(uint64_t value) {
+    PearScalar r; r.tag = PEAR_NAT; r.frozen = 0; r.as.natural = value; return r;
+}
+static inline PearScalar pear_scalar_float(double value) {
+    PearScalar r; r.tag = PEAR_FLOAT; r.frozen = 0; r.as.floating = value; return r;
+}
+static inline int pear_truth(PearContext *context, PearScalar value) {
+    if (value.tag == PEAR_BOOL) return value.as.natural != 0;
+    pear_fail(context, "runtime type mismatch");
+    return 0;
+}
+/* The conversions of pear_as_int and pear_as_nat. */
+static inline int64_t pear_scalar_to_int(PearContext *context, PearScalar value) {
+    if (value.tag == PEAR_INT || (value.tag == PEAR_NAT && value.as.integer >= 0)) return value.as.integer;
+    pear_fail(context, "runtime type mismatch");
+    return 0;
+}
+static inline uint64_t pear_scalar_to_nat(PearContext *context, PearScalar value) {
+    if (value.tag == PEAR_NAT || (value.tag == PEAR_INT && value.as.integer >= 0)) return value.as.natural;
+    pear_fail(context, "runtime type mismatch");
+    return 0;
+}
+static inline PearScalar pear_scalar_negate(PearContext *context, PearScalar value) {
+    if ((value.tag == PEAR_INT && value.as.integer != INT64_MIN) || (value.tag == PEAR_NAT && value.as.integer >= 0))
+        return pear_scalar_int(-value.as.integer);
+    return pear_negate(context, value);
+}
+/* Mixed Int and Nat arithmetic is signed when the Nat fits, as in pear_as_int. */
+static inline int pear_signed_pair(PearScalar a, PearScalar b) {
+    if (a.tag == PEAR_INT) return b.tag == PEAR_INT || (b.tag == PEAR_NAT && b.as.integer >= 0);
+    return a.tag == PEAR_NAT && a.as.integer >= 0 && b.tag == PEAR_INT;
+}
+#define PEAR_SCALAR_ARITHMETIC(function, operation, builtin, symbol) \
+    static inline PearScalar function(PearContext *context, PearScalar a, PearScalar b) { \
+        if (a.tag == PEAR_NAT && b.tag == PEAR_NAT) { \
+            unsigned long long r; \
+            if (!__builtin_u##builtin##ll_overflow(a.as.natural, b.as.natural, &r)) return pear_scalar_nat(r); \
+        } else if (pear_signed_pair(a, b)) { \
+            long long r; \
+            if (!__builtin_s##builtin##ll_overflow(a.as.integer, b.as.integer, &r)) return pear_scalar_int(r); \
+        } else if (a.tag == PEAR_FLOAT && b.tag == PEAR_FLOAT) { \
+            double r = a.as.floating symbol b.as.floating; \
+            if (__builtin_isfinite(r)) return pear_scalar_float(r); \
+        } \
+        return pear_operate_scalar(context, operation, a, b); \
+    }
+PEAR_SCALAR_ARITHMETIC(pear_scalar_add, PEAR_ADD, add, +)
+PEAR_SCALAR_ARITHMETIC(pear_scalar_subtract, PEAR_SUBTRACT, sub, -)
+PEAR_SCALAR_ARITHMETIC(pear_scalar_multiply, PEAR_MULTIPLY, mul, *)
+#undef PEAR_SCALAR_ARITHMETIC
+#define PEAR_SCALAR_DIVISION(function, operation, symbol) \
+    static inline PearScalar function(PearContext *context, PearScalar a, PearScalar b) { \
+        if (a.tag == PEAR_NAT && b.tag == PEAR_NAT) { \
+            if (b.as.natural) return pear_scalar_nat(a.as.natural symbol b.as.natural); \
+        } else if (pear_signed_pair(a, b) && b.as.integer && !(a.as.integer == INT64_MIN && b.as.integer == -1)) \
+            return pear_scalar_int(a.as.integer symbol b.as.integer); \
+        return pear_operate_scalar(context, operation, a, b); \
+    }
+PEAR_SCALAR_DIVISION(pear_scalar_divide, PEAR_DIVIDE, /)
+PEAR_SCALAR_DIVISION(pear_scalar_remainder, PEAR_REMAINDER, %)
+#undef PEAR_SCALAR_DIVISION
+/* Unordered floats take the shared path: ordering fails and equality is false. */
+#define PEAR_SCALAR_COMPARISON(function, operation, symbol) \
+    static inline PearScalar function(PearContext *context, PearScalar a, PearScalar b) { \
+        if (a.tag == PEAR_NAT && b.tag == PEAR_NAT) return pear_scalar_bool(a.as.natural symbol b.as.natural); \
+        if (pear_signed_pair(a, b)) return pear_scalar_bool(a.as.integer symbol b.as.integer); \
+        if (a.tag == PEAR_FLOAT && b.tag == PEAR_FLOAT && !__builtin_isunordered(a.as.floating, b.as.floating)) \
+            return pear_scalar_bool(a.as.floating symbol b.as.floating); \
+        return pear_operate_scalar(context, operation, a, b); \
+    }
+PEAR_SCALAR_COMPARISON(pear_scalar_equal, PEAR_EQUAL, ==)
+PEAR_SCALAR_COMPARISON(pear_scalar_not_equal, PEAR_NOT_EQUAL, !=)
+PEAR_SCALAR_COMPARISON(pear_scalar_less, PEAR_LESS, <)
+PEAR_SCALAR_COMPARISON(pear_scalar_less_equal, PEAR_LESS_EQUAL, <=)
+PEAR_SCALAR_COMPARISON(pear_scalar_greater, PEAR_GREATER, >)
+PEAR_SCALAR_COMPARISON(pear_scalar_greater_equal, PEAR_GREATER_EQUAL, >=)
+#undef PEAR_SCALAR_COMPARISON
+
+#ifdef __cplusplus
+}
+#endif
+#endif

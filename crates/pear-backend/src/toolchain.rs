@@ -114,7 +114,13 @@ pub fn discover_toolchain(require_wasm: bool) -> Result<Toolchain> {
 
 pub(crate) fn clang(tools: &Toolchain, options: &BuildOptions) -> Command {
     let mut command = Command::new(&tools.clang);
-    command.args(["-std=c11", "-fPIC", "-Werror=implicit-function-declaration"]);
+    command.args([
+        "-std=c11",
+        "-fPIC",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Werror=implicit-function-declaration",
+    ]);
     command.arg(format!("-O{}", options.optimize));
     command.arg("-I").arg(runtime_dir());
     if options.debug {
@@ -137,9 +143,19 @@ pub(crate) fn clang(tools: &Toolchain, options: &BuildOptions) -> Command {
 
 pub(crate) fn link_flags(command: &mut Command) {
     #[cfg(target_os = "macos")]
-    command.arg("-lcurl").arg(libcrypto());
+    command
+        .args(["-Wl,-dead_strip", "-Wl,-dead_strip_dylibs", "-lcurl"])
+        .arg(libcrypto());
     #[cfg(not(target_os = "macos"))]
-    command.args(["-pthread", "-lcurl", "-lcrypto", "-lm", "-ldl"]);
+    command.args([
+        "-Wl,--gc-sections",
+        "-Wl,--as-needed",
+        "-pthread",
+        "-lcurl",
+        "-lcrypto",
+        "-lm",
+        "-ldl",
+    ]);
 }
 
 pub(crate) fn desktop(command: &mut Command) -> Result<()> {

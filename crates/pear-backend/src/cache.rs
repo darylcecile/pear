@@ -26,7 +26,7 @@ impl Cache {
         let root = io(root.canonicalize())?;
         let digests = root.join("tool-digests-v1");
         io(fs::create_dir_all(&digests))?;
-        let mut identity = b"pear-llvm-cache-v1\0".to_vec();
+        let mut identity = b"pear-llvm-cache-v2\0".to_vec();
         let runtime = runtime_dir();
         let desktop_files = if desktop { DESKTOP_RUNTIME_FILES } else { &[] };
         for name in RUNTIME_FILES.iter().chain(desktop_files) {

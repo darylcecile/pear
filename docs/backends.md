@@ -5,8 +5,8 @@ errors and required proofs that are not proved. It does not parse the source
 again. It does not interpret user functions.
 
 The Rust backend lowers each function to C with the Pear runtime ABI. Clang 20
-converts that C to LLVM IR. Native output contains all compiled functions.
-WebAssembly output contains wasm32 objects linked by `wasm-ld`.
+converts that C to LLVM IR. WebAssembly output contains wasm32 objects linked by
+`wasm-ld`.
 
 ## Run
 
@@ -16,8 +16,9 @@ pear run fibonacci.pr
 
 `run` creates an LLVM ORC LLJIT engine. It compiles the runtime and script entry
 first. The runtime resolver compiles each user function on its first call.
-Unused functions do not enter LLVM. A mutex protects materialization. The
-engine retains code until all task groups join and the runtime context closes.
+Unused functions do not enter LLVM. Each direct call site then keeps the
+address in an atomic pointer. Calls through values, effects and `spawn` stay
+dynamic. A mutex protects materialization. The engine retains code until all task groups join and the runtime context closes.
 Output streams belong to that context. The JIT does not redirect the host
 process's stdout or stderr.
 When a program imports `std.terminal` and standard output is a terminal,
@@ -60,7 +61,16 @@ Wasm output is a WASI Preview 1 command. WASI provides console output. The
 backend invokes `wasm-ld` directly. A successful link is not an execution test.
 Use a real WASI host to test the command.
 
+Compiled output leaves out code that the program cannot reach. Starting at the
+script entry, the compiler keeps each function whose name or symbol appears in a
+kept function. If a kept function names a class, all methods of that class stay,
+because an effect can call them by name. The same names select the runtime
+services to link. A program that never uses `std.net` or `std.crypto` does not
+load libcurl or libcrypto when it starts. The JIT keeps the complete runtime and
+compiles functions on their first call.
+
 Native runtime linking needs pthreads, libm, libcurl and OpenSSL libcrypto.
+All of them must be installed to compile, even if the program uses none of them.
 Wasm runtime capability errors report services that its host cannot provide.
 They must not return simulated success.
 
@@ -110,8 +120,11 @@ each iteration. Return, error, break and continue paths release active frames.
 Task groups join before their borrowed values are released. Provider scopes
 restore the previous provider after their owned values are released.
 
-The runtime implements checked integer arithmetic. The backend does not emit
-C signed arithmetic for Pear integer operations. Tuple assignment evaluates
+Integer arithmetic is always checked. `runtime/pear_scalar.h` handles the common
+cases inline with overflow-checking builtins. All other cases go to the runtime,
+which reports overflow and zero divisors. Generated code keeps `Bool`, `Int`,
+`Nat` and `Float` locals unboxed, and calls known functions directly. These calls
+still check for cancellation and earlier failures. Tuple assignment evaluates
 all right-hand values before it changes a target. Methods use checker-selected
 symbols. Closures call compiled functions with captured values.
 

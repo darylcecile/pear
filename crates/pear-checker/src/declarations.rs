@@ -438,7 +438,11 @@ impl Checker {
                         self.generics.extend(class.type_parameters.iter().cloned());
                     }
                     let mut ty = self.function_signature(&function);
-                    let primitive = matches!(parent, "String" | "Int" | "Nat" | "Bool");
+                    let native = self.definitions.get(parent).is_some_and(|definition| {
+                        matches!(&definition.kind, DefinitionKind::Alias(alias)
+                            if alias.type_parameters.is_empty() && alias.target.refinement.is_none())
+                    });
+                    let primitive = native || matches!(parent, "String" | "Int" | "Nat" | "Bool");
                     if self.fields.contains_key(parent) || primitive {
                         let receiver = if primitive {
                             Type::named(parent)

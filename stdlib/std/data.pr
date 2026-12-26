@@ -35,6 +35,10 @@ export fn set[T]() -> Set[T] {
   runtime.set[T]()
 }
 
+export fn append[T](mut items: List[T], value: T) {
+  runtime.append(mut items, value)
+}
+
 export fn contains[T, K](items: T, key: K) -> Bool {
   runtime.contains(items, key)
 }

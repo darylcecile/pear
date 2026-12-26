@@ -1,6 +1,7 @@
 //! Checker-backed facts for editor features: expression types, resolved
 //! symbols, member tables, and declaration sites across loaded modules.
 
+use crate::{COMMENT, lexical_spans};
 use pear_core::{
     ast::{Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Stmt, StmtKind},
     contracts::{CheckedProgram, ModuleUnit},
@@ -71,6 +72,8 @@ pub(crate) struct Analysis {
     pub fields: BTreeMap<String, BTreeMap<String, Type>>,
     pub nodes: Vec<Node>,
     pub bindings: Vec<BindingNode>,
+    /// Inferred `uses` and `fails` text by the entry offset where it belongs.
+    pub inferred_clauses: Vec<(usize, String)>,
     pub sites: BTreeMap<String, Site>,
     /// Source text by path for every loaded module, including the entry.
     pub sources: BTreeMap<String, String>,
@@ -106,6 +109,9 @@ impl Analysis {
                 .map(|(name, unit)| (name.clone(), unit)),
         ) {
             let module = unit.program.module.clone().unwrap_or(module);
+            if unit.source.path == entry_path {
+                analysis.inferred_clauses = inferred_clauses(&module, unit, checked);
+            }
             analysis
                 .sources
                 .insert(unit.source.path.clone(), unit.source.text.clone());
@@ -292,29 +298,25 @@ pub(crate) fn signature_label(canonical: &str, function: &FunctionType, hide_sel
         visible_parameters(function, method && hide_self).join(", "),
         display_type(&function.returns)
     );
-    if !function.uses.is_empty() {
-        text.push_str(" uses ");
-        text.push_str(
-            &function
-                .uses
-                .iter()
-                .map(|effect| display_name(effect))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-    }
-    if !function.fails.is_empty() {
-        text.push_str(" fails ");
-        text.push_str(
-            &function
-                .fails
-                .iter()
-                .map(display_type)
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-    }
+    text.push_str(&display_uses(function));
+    text.push_str(&display_fails(function));
     text
+}
+
+fn display_uses(function: &FunctionType) -> String {
+    if function.uses.is_empty() {
+        return String::new();
+    }
+    let effects = function.uses.iter().map(|effect| display_name(effect));
+    format!(" uses {}", effects.collect::<Vec<_>>().join(", "))
+}
+
+fn display_fails(function: &FunctionType) -> String {
+    if function.fails.is_empty() {
+        return String::new();
+    }
+    let errors = function.fails.iter().map(display_type);
+    format!(" fails {}", errors.collect::<Vec<_>>().join(", "))
 }
 
 struct Collector<'a> {
@@ -578,6 +580,77 @@ impl Collector<'_> {
             ExprKind::Literal(_) => {}
         }
     }
+}
+
+fn inferred_clauses(
+    module: &str,
+    unit: &ModuleUnit,
+    checked: &CheckedProgram,
+) -> Vec<(usize, String)> {
+    let mut clauses = vec![];
+    let mut add = |canonical: String, declaration: &FunctionDecl| {
+        if let Some(function) = checked.functions.get(&canonical) {
+            clauses.extend(inferred_clause(&unit.source.text, declaration, function));
+        }
+    };
+    for statement in &unit.program.statements {
+        match &statement.kind {
+            StmtKind::Function(function) => add(format!("{module}.{}", function.name), function),
+            StmtKind::Class(class) => {
+                if let Some(constructor) = &class.constructor {
+                    add(format!("{module}.{}", class.name), constructor);
+                }
+                for method in &class.methods {
+                    add(format!("{module}.{}.{}", class.name, method.name), method);
+                }
+            }
+            StmtKind::TypePrototype { methods, .. } => {
+                if let Some(base) = checked.symbols.get(&statement.id) {
+                    for method in methods {
+                        add(format!("{base}.{}", method.name), method);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    clauses
+}
+
+fn inferred_clause(
+    text: &str,
+    declaration: &FunctionDecl,
+    function: &FunctionType,
+) -> Option<(usize, String)> {
+    let body = declaration.body.as_ref()?;
+    let mut label = String::new();
+    if declaration.uses.is_empty() {
+        // Clauses written after `-> fn() -> T` belong to the returned function.
+        let returned = declaration.return_type.as_ref();
+        if returned.is_some_and(|ty| ty.function.as_ref().is_some_and(|ty| ty.fails.is_none())) {
+            return None;
+        }
+        label.push_str(&display_uses(function));
+    }
+    if declaration.fails.is_empty() {
+        label.push_str(&display_fails(function));
+    }
+    if label.is_empty() {
+        return None;
+    }
+    let start = declaration.span.start.offset;
+    let end = declaration
+        .fails
+        .first()
+        .map_or(body.span.start.offset, |error| error.span.start.offset);
+    // Macro-generated declarations have no header text, so they yield no tokens.
+    let mut tokens = lexical_spans(text.get(start..end)?);
+    tokens.retain(|(_, _, kind)| *kind != COMMENT);
+    if !declaration.fails.is_empty() {
+        tokens.pop();
+    }
+    let (_, end, _) = tokens.last()?;
+    Some((start + end, label))
 }
 
 fn collect_sites(

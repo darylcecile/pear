@@ -1165,7 +1165,7 @@ impl<'a> Parser<'a> {
             Kind::Word if !negative && token.text == "true" => Literal::Bool(true),
             Kind::Word if !negative && token.text == "false" => Literal::Bool(false),
             Kind::Number => {
-                let text = token.text.replace('_', "");
+                let text = decimal(&token.text);
                 let text = if negative { format!("-{text}") } else { text };
                 if text.contains(['.', 'e', 'E']) {
                     let number = text.parse::<f64>().ok().filter(|number| number.is_finite());
@@ -1300,9 +1300,7 @@ impl<'a> Parser<'a> {
             }
             "-" if self.tokens.get(self.at + 1).is_some_and(|token| {
                 token.kind == Kind::Number
-                    && token
-                        .text
-                        .replace('_', "")
+                    && decimal(&token.text)
                         .parse::<u64>()
                         .is_ok_and(|number| number > i64::MAX as u64)
             }) =>
@@ -1649,4 +1647,18 @@ fn reserved(name: &str) -> bool {
         "false",
     ]
     .contains(&name)
+}
+
+/// Remove separators and rewrite a hexadecimal token in base 10.
+fn decimal(text: &str) -> String {
+    let text = text.replace('_', "");
+    let Some(digits) = text.strip_prefix("0x") else {
+        return text;
+    };
+    let (digits, suffix) = digits
+        .strip_suffix('n')
+        .map_or((digits, ""), |digits| (digits, "n"));
+    // Saturation stays outside the Nat range, so the caller still reports it.
+    let value = u128::from_str_radix(digits, 16).unwrap_or(u128::MAX);
+    format!("{value}{suffix}")
 }

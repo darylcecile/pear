@@ -9,17 +9,22 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "pear_runtime.h"
+#include "pear_scalar.h"
 #include <errno.h>
 #include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 #if !defined(__wasm__)
 #include "pear_native.h"
@@ -60,9 +65,39 @@ static void mutex_free(Mutex *m) { (void)m; }
 
 typedef struct Resource Resource;
 typedef struct Task Task;
+/* A compiled program links only the builtin families it can name. See lower/reach.rs. */
+enum {
+    FAMILY_CLI = 1 << 0, FAMILY_NATIVE = 1 << 1, FAMILY_PROCESS = 1 << 2, FAMILY_TERMINAL = 1 << 3, FAMILY_FILES = 1 << 4,
+    FAMILY_UNICODE = 1 << 5, FAMILY_SECRET = 1 << 6, FAMILY_ENV = 1 << 7, FAMILY_BUILDER = 1 << 8, FAMILY_JSON = 1 << 9,
+    FAMILY_STREAM = 1 << 10, FAMILY_STRING = 1 << 11, FAMILY_CONVERT = 1 << 12, FAMILY_MATHS = 1 << 13, FAMILY_DATA = 1 << 14,
+    FAMILY_REGEX = 1 << 15, FAMILY_TEMPORAL = 1 << 16, FAMILY_NET = 1 << 17, FAMILY_CRYPTO = 1 << 18, FAMILY_CONCURRENCY = 1 << 19
+};
+#ifndef PEAR_FAMILIES
+#define PEAR_FAMILIES (~0)
+#endif
+#define USES(family) ((PEAR_FAMILIES) & FAMILY_##family)
+
 typedef struct Entry Entry;
 typedef struct Shared Shared;
 typedef struct Global Global;
+
+/* Shared by every clone of a String or Bytes value. The bytes never change
+   once a second value can reach them. */
+typedef struct Text {
+    atomic_size_t references;
+    _Atomic(PearValue *) characters;
+    char bytes[];
+} Text;
+/* Open-addressed positions for the keys of a larger map. A stored position is
+   one too high, so that zero means an empty slot. */
+typedef struct Slot { uint32_t hash, position; } Slot;
+typedef struct Index { size_t mask; Slot slots[]; } Index;
+/* Class and field names, shared by every clone of an object. */
+typedef struct Shape {
+    atomic_size_t references;
+    char *name;
+    char *names[];
+} Shape;
 
 struct PearValue {
     atomic_size_t references;
@@ -73,8 +108,10 @@ struct PearValue {
         int64_t integer;
         uint64_t natural;
         double floating;
-        struct { char *bytes; size_t size; PearValue **indices; size_t count; } text;
-        struct { PearValue **items, **keys; size_t count; } sequence;
+        /* storage is NULL for static text of at most one byte, and for the
+           characters pear_index lends out, whose bytes are in scalar. */
+        struct { char *bytes; size_t size, count; Text *storage; char scalar[8]; } text;
+        struct { PearValue **items, **keys; size_t count, capacity; Index *index; } sequence;
         struct {
             char *name;
             char **names;
@@ -93,14 +130,15 @@ struct Entry {
     char *name, *modes;
     PearFunction function;
     int resolving;
-    Entry *next;
+    Entry *next, *chain;
 };
+enum { ENTRY_BUCKETS = 512 };
 struct Global { char *name; PearValue *value; int borrowed; Global *next; };
 struct Shared {
     atomic_size_t references;
     Mutex mutex;
     Cond resolved;
-    Entry *entries;
+    Entry *entries, *entry_buckets[ENTRY_BUCKETS];
     Global *globals;
     PearValue **arguments;
     size_t argument_count;
@@ -150,8 +188,10 @@ struct PearFrame {
     PearContext *context;
     PearValue **values;
     size_t count, capacity;
+    PearValue *local[8];
 };
-enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX, RESOURCE_WINDOW };
+enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX, RESOURCE_WINDOW,
+    RESOURCE_SECRET, RESOURCE_BUILDER, RESOURCE_READER, RESOURCE_WRITER };
 struct Resource {
     atomic_size_t references;
     enum ResourceKind kind;
@@ -160,6 +200,7 @@ struct Resource {
     size_t position;
     unsigned char *used;
     struct Regex *regex;
+    void *state;
 #ifdef PEAR_DESKTOP
     PearWindow *window;
     Shared *window_owner;
@@ -196,6 +237,10 @@ struct PearTaskGroup {
     char fatal[512];
 };
 
+static int secret_equal(const Resource *a, const Resource *b);
+static const char *secret_label(const Resource *resource, size_t *size);
+static void std_resource_drop(Resource *resource);
+
 static char *copy_string(const char *data, size_t n) {
     if (n == SIZE_MAX || (!data && n)) return NULL;
     char *copy = malloc(n + 1);
@@ -209,8 +254,8 @@ static void *allocate(PearContext *c, size_t n, size_t size) {
     return p;
 }
 static PearValue *value_new(PearTag tag) {
-    PearValue *v = calloc(1, sizeof(*v));
-    if (v) { atomic_init(&v->references, 1); v->tag = tag; }
+    PearValue *v = malloc(sizeof(*v));
+    if (v) { memset(v, 0, sizeof(*v)); atomic_init(&v->references, 1); v->tag = tag; }
     return v;
 }
 static int require(PearContext *c, const PearValue *v, PearTag tag) {
@@ -236,14 +281,32 @@ static size_t utf8_width(const unsigned char *s, size_t remaining) {
     return n;
 }
 static int utf8_count(const char *s, size_t n, size_t *count) {
+    size_t continuation = 0;
     *count = 0;
     if (!s && n) return 0;
-    for (size_t i = 0; i < n; ++*count) {
+    for (size_t i = 0; i < n;) {
+        uint64_t word;
+        if (n - i >= sizeof(word)) {
+            memcpy(&word, s + i, sizeof(word));
+            if (!(word & UINT64_C(0x8080808080808080))) { i += sizeof(word); continue; }
+        }
         size_t width = utf8_width((const unsigned char *)s + i, n - i);
         if (!width) return 0;
-        i += width;
+        i += width; continuation += width - 1;
     }
+    *count = n - continuation;
     return 1;
+}
+/* Only for text that is already known to be valid UTF-8. */
+static size_t utf8_scalars(const char *s, size_t n) {
+    size_t count = 0;
+    for (size_t i = 0; i < n; ++i) count += ((unsigned char)s[i] & 0xc0) != 0x80;
+    return count;
+}
+static int release(atomic_size_t *references) {
+    /* Nobody can add a reference to a value with one owner, so that owner needs no atomic update. */
+    if (atomic_load_explicit(references, memory_order_acquire) == 1) return 1;
+    return atomic_fetch_sub(references, 1) == 1;
 }
 static void resource_drop(PearContext *c, Resource *resource);
 static void task_drop(PearContext *c, Task *task);
@@ -258,7 +321,9 @@ static void globals_drop(PearContext *c) {
     }
 }
 static PearValue *error_result(PearContext *c, const char *type, const char *message) {
-    return pear_result(0, error_value(c, type, message));
+    PearValue *error = error_value(c, type, message), *result = error ? pear_result(0, error) : NULL;
+    if (!result) pear_fail(c, "out of memory");
+    return result;
 }
 
 PearValue *pear_unit(void) { return value_new(PEAR_UNIT); }
@@ -266,20 +331,84 @@ PearValue *pear_bool(int n) { PearValue *v = value_new(PEAR_BOOL); if (v) v->as.
 PearValue *pear_int(int64_t n) { PearValue *v = value_new(PEAR_INT); if (v) v->as.integer = n; return v; }
 PearValue *pear_nat(uint64_t n) { PearValue *v = value_new(PEAR_NAT); if (v) v->as.natural = n; return v; }
 PearValue *pear_float(double n) { PearValue *v = value_new(PEAR_FLOAT); if (v) v->as.floating = n; return v; }
-PearValue *pear_bytes(const uint8_t *data, size_t length) {
-    PearValue *v = value_new(PEAR_BYTES);
-    if (!v) return NULL;
-    v->as.text.bytes = copy_string((const char *)data, length);
-    if (!v->as.text.bytes) { free(v); return NULL; }
-    v->as.text.size = v->as.text.count = length;
+#define BYTES_4(M, n) M(n) M((n) + 1) M((n) + 2) M((n) + 3)
+#define BYTES_16(M, n) BYTES_4(M, n) BYTES_4(M, (n) + 4) BYTES_4(M, (n) + 8) BYTES_4(M, (n) + 12)
+#define BYTES_64(M, n) BYTES_16(M, n) BYTES_16(M, (n) + 16) BYTES_16(M, (n) + 32) BYTES_16(M, (n) + 48)
+#define BYTES_128(M, n) BYTES_64(M, n) BYTES_64(M, (n) + 64)
+#define BYTE_TEXT(n) {(char)(n), 0},
+#define BYTE_NAT(n) {.references = 1, .tag = PEAR_NAT, .frozen = 1, .as.natural = (n)},
+#define BYTE_CHARACTER(n) {.references = 1, .tag = PEAR_STRING, .frozen = 1, \
+    .as.text = {.bytes = (char *)byte_text[n], .size = 1, .count = 1}},
+static const char byte_text[256][2] = {BYTES_128(BYTE_TEXT, 0) BYTES_128(BYTE_TEXT, 128)};
+/* pear_index lends these out. They stay frozen and keep their first reference. */
+static PearValue byte_nats[256] = {BYTES_128(BYTE_NAT, 0) BYTES_128(BYTE_NAT, 128)};
+static PearValue ascii_characters[128] = {BYTES_128(BYTE_CHARACTER, 0)};
+
+/* The caller must fill all size bytes before it shares the value. */
+static PearValue *text_new(PearTag tag, size_t size, size_t count) {
+    if (size >= SIZE_MAX - sizeof(Text)) return NULL;
+    PearValue *v = value_new(tag);
+    Text *storage = v ? malloc(sizeof(Text) + size + 1) : NULL;
+    if (!storage) { free(v); return NULL; }
+    atomic_init(&storage->references, 1); atomic_init(&storage->characters, NULL);
+    storage->bytes[size] = 0;
+    v->as.text.bytes = storage->bytes; v->as.text.storage = storage;
+    v->as.text.size = size; v->as.text.count = count;
     return v;
+}
+static PearValue *text_copy(PearTag tag, const char *data, size_t size, size_t count) {
+    PearValue *v = size > 1 ? text_new(tag, size, count) : value_new(tag);
+    if (!v) return NULL;
+    if (size > 1) { memcpy(v->as.text.bytes, data, size); return v; }
+    v->as.text.bytes = (char *)byte_text[size ? (unsigned char)*data : 0];
+    v->as.text.size = size; v->as.text.count = count;
+    return v;
+}
+static PearValue *text_share(PearTag tag, const PearValue *from, size_t count) {
+    Text *storage = from->as.text.storage;
+    if (!storage) return text_copy(tag, from->as.text.bytes, from->as.text.size, count);
+    PearValue *v = value_new(tag);
+    if (!v) return NULL;
+    atomic_fetch_add_explicit(&storage->references, 1, memory_order_relaxed);
+    v->as.text.bytes = storage->bytes; v->as.text.storage = storage;
+    v->as.text.size = from->as.text.size; v->as.text.count = count;
+    return v;
+}
+/* Both ends must be character boundaries. */
+static PearValue *text_slice(const PearValue *from, size_t begin, size_t size) {
+    if (size == from->as.text.size) return text_share(PEAR_STRING, from, from->as.text.count);
+    const char *data = from->as.text.bytes + begin;
+    return text_copy(PEAR_STRING, data, size, from->as.text.size == from->as.text.count ? size : utf8_scalars(data, size));
+}
+static void text_drop(Text *storage) {
+    if (!storage || !release(&storage->references)) return;
+    free(atomic_load_explicit(&storage->characters, memory_order_relaxed)); free(storage);
+}
+static const PearValue *text_character(PearContext *c, const PearValue *v, size_t i) {
+    if (v->tag == PEAR_BYTES) return &byte_nats[(unsigned char)v->as.text.bytes[i]];
+    if (v->as.text.size == v->as.text.count) return &ascii_characters[(unsigned char)v->as.text.bytes[i]];
+    Text *storage = v->as.text.storage;
+    if (!storage) return v;
+    PearValue *characters = atomic_load_explicit(&storage->characters, memory_order_acquire);
+    if (characters) return characters + i;
+    PearValue *fresh = allocate(c, v->as.text.count, sizeof(*fresh));
+    if (!fresh) return NULL;
+    const char *s = v->as.text.bytes, *end = s + v->as.text.size;
+    for (PearValue *next = fresh; s < end; ++next) {
+        size_t width = utf8_width((const unsigned char *)s, (size_t)(end - s));
+        atomic_init(&next->references, 1); next->tag = PEAR_STRING; next->frozen = 1;
+        memcpy(next->as.text.scalar, s, width); s += width;
+        next->as.text.bytes = next->as.text.scalar; next->as.text.size = width; next->as.text.count = 1;
+    }
+    if (atomic_compare_exchange_strong(&storage->characters, &characters, fresh)) return fresh + i;
+    free(fresh); return characters + i;
+}
+PearValue *pear_bytes(const uint8_t *data, size_t length) {
+    return !data && length ? NULL : text_copy(PEAR_BYTES, (const char *)data, length, length);
 }
 PearValue *pear_string(const char *data, size_t length) {
     size_t count;
-    if (!utf8_count(data, length, &count)) return NULL;
-    PearValue *v = pear_bytes((const uint8_t *)data, length);
-    if (v) { v->tag = PEAR_STRING; v->as.text.count = count; }
-    return v;
+    return utf8_count(data, length, &count) ? text_copy(PEAR_STRING, data, length, count) : NULL;
 }
 PearTag pear_tag(const PearValue *v) { return v ? v->tag : PEAR_UNIT; }
 int pear_as_bool(PearContext *c, const PearValue *v) { return require(c, v, PEAR_BOOL) ? v->as.boolean : 0; }
@@ -403,20 +532,22 @@ void pear_context_free(PearContext *c) {
     free(c);
 }
 PearFrame *pear_frame_new(PearContext *c) {
-    PearFrame *f = allocate(c, 1, sizeof(*f));
-    if (f) f->context = c;
+    PearFrame *f = malloc(sizeof(*f));
+    if (!f) { pear_fail(c, "out of memory"); return NULL; }
+    f->context = c; f->values = f->local; f->count = 0; f->capacity = sizeof(f->local) / sizeof(*f->local);
     return f;
 }
 PearValue *pear_frame_track(PearFrame *f, PearValue *owned) {
     if (!f || !owned) { if (f) pear_fail(f->context, "missing owned value"); return owned; }
     for (size_t i = 0; i < f->count; ++i) if (f->values[i] == owned) return owned;
     if (f->count == f->capacity) {
-        size_t capacity = f->capacity ? f->capacity * 2 : 8;
+        size_t capacity = f->capacity * 2;
         if (capacity < f->capacity || capacity > SIZE_MAX / sizeof(*f->values)) {
             pear_fail(f->context, "frame size overflow"); pear_drop(f->context, owned); return NULL;
         }
-        PearValue **values = realloc(f->values, capacity * sizeof(*values));
+        PearValue **values = realloc(f->values == f->local ? NULL : f->values, capacity * sizeof(*values));
         if (!values) { pear_fail(f->context, "out of memory"); pear_drop(f->context, owned); return NULL; }
+        if (f->values == f->local) memcpy(values, f->local, sizeof(f->local));
         f->values = values; f->capacity = capacity;
     }
     f->values[f->count++] = owned;
@@ -434,22 +565,28 @@ PearValue *pear_frame_take(PearFrame *f, PearValue *owned) {
 void pear_frame_free(PearFrame *f) {
     if (!f) return;
     while (f->count) pear_drop(f->context, f->values[--f->count]);
-    free(f->values); free(f);
+    if (f->values != f->local) free(f->values);
+    free(f);
+}
+static void shape_drop(Shape *shape) { if (shape && release(&shape->references)) free(shape); }
+static Shape *shape_of(const PearValue *v) {
+    char **names = v->as.object.names;
+    return names ? (Shape *)((char *)names - offsetof(Shape, names)) : NULL;
 }
 void pear_drop(PearContext *c, PearValue *v) {
-    if (!v || atomic_fetch_sub(&v->references, 1) != 1) return;
+    if (!v || !release(&v->references)) return;
     switch (v->tag) {
         case PEAR_STRING: case PEAR_BYTES:
-            if (v->as.text.indices) for (size_t i = 0; i < v->as.text.count; ++i) pear_drop(c, v->as.text.indices[i]);
-            free(v->as.text.indices); free(v->as.text.bytes); break;
+            text_drop(v->as.text.storage); break;
         case PEAR_TUPLE: case PEAR_LIST: case PEAR_SET: case PEAR_MAP:
             for (size_t i = 0; i < v->as.sequence.count; ++i) {
                 pear_drop(c, v->as.sequence.items[i]);
                 if (v->as.sequence.keys) pear_drop(c, v->as.sequence.keys[i]);
             }
-            free(v->as.sequence.items); free(v->as.sequence.keys); break;
+            free(v->as.sequence.items); free(v->as.sequence.keys); free(v->as.sequence.index); break;
         case PEAR_OBJECT:
             if (v->as.object.destructor) {
+                atomic_store(&v->references, 0);
                 PearContext fallback = {0};
                 PearContext *cleanup = c;
                 if (!cleanup && v->as.object.owner_shared) { fallback.shared = v->as.object.owner_shared; cleanup = &fallback; }
@@ -462,10 +599,8 @@ void pear_drop(PearContext *c, PearValue *v) {
                     if (saved[0]) { memcpy(cleanup->error, saved, sizeof(saved)); cleanup->cancellation_fault = saved_cancellation; }
                 }
             }
-            for (size_t i = 0; i < v->as.object.count; ++i) {
-                free(v->as.object.names[i]); pear_drop(c, v->as.object.fields[i]);
-            }
-            free(v->as.object.name); free(v->as.object.names); free(v->as.object.fields); break;
+            for (size_t i = 0; i < v->as.object.count; ++i) pear_drop(c, v->as.object.fields[i]);
+            shape_drop(shape_of(v)); free(v->as.object.fields); break;
         case PEAR_RESULT: pear_drop(c, v->as.result.value); break;
         case PEAR_FUNCTION:
             for (size_t i = 0; i < v->as.function.count; ++i)
@@ -477,100 +612,254 @@ void pear_drop(PearContext *c, PearValue *v) {
     }
     free(v);
 }
-PearValue *pear_sequence(PearContext *c, PearTag tag, size_t count, PearValue *const *items) {
-    if (!is_sequence(tag) || (count && !items)) { pear_fail(c, "invalid sequence"); return NULL; }
-    PearValue *v = value_new(tag);
-    if (!v) { pear_fail(c, "out of memory"); return NULL; }
-    v->as.sequence.items = allocate(c, count, sizeof(PearValue *));
-    if (!v->as.sequence.items) { free(v); return NULL; }
-    for (size_t i = 0; i < count; ++i) {
-        int duplicate = 0;
-        if (tag == PEAR_SET) for (size_t j = 0; j < v->as.sequence.count; ++j)
-            if (pear_equal(items[i], v->as.sequence.items[j])) duplicate = 1;
-        if (!duplicate) {
-            PearValue *item = pear_clone(c, items[i]);
-            if (!item) { pear_drop(c, v); return NULL; }
-            v->as.sequence.items[v->as.sequence.count++] = item;
+/* Map keys can come from untrusted input, so the index uses SipHash-1-3 with a
+   key chosen for this process. Without entropy, maps keep scanning. */
+static uint64_t hash_key[2];
+static int hash_ready;
+static void hash_seed(void) { hash_ready = !getentropy(hash_key, sizeof(hash_key)); }
+static int hash_available(void) {
+#if defined(__wasm__)
+    static int seeded;
+    if (!seeded) { seeded = 1; hash_seed(); }
+#else
+    static pthread_once_t seeded = PTHREAD_ONCE_INIT;
+    pthread_once(&seeded, hash_seed);
+#endif
+    return hash_ready;
+}
+static uint64_t rotate(uint64_t n, unsigned by) { return n << by | n >> (64 - by); }
+static void hash_round(uint64_t s[4]) {
+    s[0] += s[1]; s[1] = rotate(s[1], 13) ^ s[0]; s[0] = rotate(s[0], 32);
+    s[2] += s[3]; s[3] = rotate(s[3], 16) ^ s[2];
+    s[0] += s[3]; s[3] = rotate(s[3], 21) ^ s[0];
+    s[2] += s[1]; s[1] = rotate(s[1], 17) ^ s[2]; s[2] = rotate(s[2], 32);
+}
+static void hash_word(uint64_t s[4], uint64_t word) { s[3] ^= word; hash_round(s); s[0] ^= word; }
+static void hash_text(uint64_t s[4], const char *bytes, size_t n) {
+    uint64_t word;
+    hash_word(s, n);
+    for (; n >= sizeof(word); bytes += sizeof(word), n -= sizeof(word)) { memcpy(&word, bytes, sizeof(word)); hash_word(s, word); }
+    if (n) { word = 0; memcpy(&word, bytes, n); hash_word(s, word); }
+}
+/* Values that pear_equal treats as equal must feed the same words. */
+static void hash_value(uint64_t s[4], const PearValue *v) {
+    if (!v) { hash_word(s, UINT64_MAX); return; }
+    if (v->tag == PEAR_INT || v->tag == PEAR_NAT || v->tag == PEAR_FLOAT) {
+        enum { WHOLE, NEGATIVE, FRACTION } kind = WHOLE;
+        uint64_t word;
+        if (v->tag == PEAR_NAT) word = v->as.natural;
+        else if (v->tag == PEAR_INT) { word = (uint64_t)v->as.integer; if (v->as.integer < 0) kind = NEGATIVE; }
+        else {
+            double n = v->as.floating;
+            if (n >= 0 && n < 0x1p64 && n == floor(n)) word = (uint64_t)n;
+            else if (n < 0 && n >= -0x1p63 && n == floor(n)) { word = (uint64_t)(int64_t)n; kind = NEGATIVE; }
+            else { memcpy(&word, &n, sizeof(word)); kind = FRACTION; }
+        }
+        hash_word(s, PEAR_INT); hash_word(s, kind); hash_word(s, word); return;
+    }
+    hash_word(s, v->tag);
+    switch (v->tag) {
+        case PEAR_BOOL: hash_word(s, (uint64_t)v->as.boolean); break;
+        case PEAR_STRING: case PEAR_BYTES: hash_text(s, v->as.text.bytes, v->as.text.size); break;
+        case PEAR_LIST: case PEAR_TUPLE:
+            hash_word(s, v->as.sequence.count);
+            for (size_t i = 0; i < v->as.sequence.count; ++i) hash_value(s, v->as.sequence.items[i]);
+            break;
+        /* Equality ignores the order of these. */
+        case PEAR_SET: case PEAR_MAP: hash_word(s, v->as.sequence.count); break;
+        case PEAR_OBJECT:
+            hash_text(s, v->as.object.name, strlen(v->as.object.name));
+            for (size_t i = 0; i < v->as.object.count; ++i) hash_value(s, v->as.object.fields[i]);
+            break;
+        case PEAR_RESULT: hash_word(s, (uint64_t)v->as.result.ok); hash_value(s, v->as.result.value); break;
+        default: break;
+    }
+}
+static uint32_t value_hash(const PearValue *v) {
+    uint64_t s[4] = {hash_key[0] ^ UINT64_C(0x736f6d6570736575), hash_key[1] ^ UINT64_C(0x646f72616e646f6d),
+                     hash_key[0] ^ UINT64_C(0x6c7967656e657261), hash_key[1] ^ UINT64_C(0x7465646279746573)};
+    hash_value(s, v);
+    s[2] ^= 0xff; hash_round(s); hash_round(s); hash_round(s);
+    uint64_t hash = s[0] ^ s[1] ^ s[2] ^ s[3];
+    return (uint32_t)(hash ^ hash >> 32);
+}
+enum { SCAN_LIMIT = 8 };
+static size_t index_size(size_t mask) { return sizeof(Index) + (mask + 1) * sizeof(Slot); }
+static Index *index_new(size_t capacity) {
+    size_t slots = SCAN_LIMIT * 2;
+    while (slots - slots / 4 < capacity) {
+        if (slots > SIZE_MAX / 4 / sizeof(Slot)) return NULL;
+        slots *= 2;
+    }
+    Index *index = calloc(1, index_size(slots - 1));
+    if (index) index->mask = slots - 1;
+    return index;
+}
+static void index_add(Index *index, uint32_t hash, size_t position) {
+    size_t i = hash & index->mask;
+    while (index->slots[i].position) i = (i + 1) & index->mask;
+    index->slots[i].hash = hash; index->slots[i].position = (uint32_t)position + 1;
+}
+/* Sets hash only when there is an index. */
+static size_t find(const Index *index, PearValue *const *items, size_t count, const PearValue *key, uint32_t *hash) {
+    if (!index) {
+        for (size_t i = 0; i < count; ++i) if (pear_equal(items[i], key)) return i;
+        return SIZE_MAX;
+    }
+    *hash = value_hash(key);
+    for (size_t i = *hash & index->mask; index->slots[i].position; i = (i + 1) & index->mask)
+        if (index->slots[i].hash == *hash && pear_equal(items[index->slots[i].position - 1], key)) return index->slots[i].position - 1;
+    return SIZE_MAX;
+}
+static size_t map_locate(const PearValue *v, const PearValue *key, uint32_t *hash) {
+    return find(v->as.sequence.index, v->as.sequence.keys, v->as.sequence.count, key, hash);
+}
+static size_t map_find(const PearValue *v, const PearValue *key) { uint32_t hash = 0; return map_locate(v, key, &hash); }
+/* A map has an index exactly when its capacity is above SCAN_LIMIT and hashing
+   is available. Lookups never build one, so threads can share a map to read. */
+static int reserve(PearContext *c, PearValue *v, size_t capacity) {
+    if (capacity <= v->as.sequence.capacity) return 1;
+    if (capacity > SIZE_MAX / sizeof(PearValue *)) { pear_fail(c, "container too large"); return 0; }
+    PearValue **items = realloc(v->as.sequence.items, capacity * sizeof(*items));
+    if (!items) { pear_fail(c, "out of memory"); return 0; }
+    v->as.sequence.items = items;
+    if (v->tag == PEAR_MAP) {
+        PearValue **keys = realloc(v->as.sequence.keys, capacity * sizeof(*keys));
+        if (!keys) { pear_fail(c, "out of memory"); return 0; }
+        v->as.sequence.keys = keys;
+        if (capacity > SCAN_LIMIT && hash_available()) {
+            Index *old = v->as.sequence.index, *index = capacity < UINT32_MAX ? index_new(capacity) : NULL;
+            if (!index) { pear_fail(c, "out of memory"); return 0; }
+            if (old) {
+                for (size_t i = 0; i <= old->mask; ++i)
+                    if (old->slots[i].position) index_add(index, old->slots[i].hash, old->slots[i].position - 1);
+            } else for (size_t i = 0; i < v->as.sequence.count; ++i) index_add(index, value_hash(keys[i]), i);
+            free(old); v->as.sequence.index = index;
         }
     }
-    return v;
+    v->as.sequence.capacity = capacity; return 1;
 }
-static size_t map_find(const PearValue *v, const PearValue *key) {
-    for (size_t i = 0; i < v->as.sequence.count; ++i) if (pear_equal(v->as.sequence.keys[i], key)) return i;
-    return SIZE_MAX;
+static int reserve_one(PearContext *c, PearValue *v) {
+    size_t capacity = v->as.sequence.capacity;
+    return v->as.sequence.count < capacity || reserve(c, v, !capacity ? 4 : capacity > SIZE_MAX / 2 ? SIZE_MAX : capacity * 2);
+}
+/* Takes key and item. The key must be absent, with the hash map_locate gave for it. */
+static int map_append_owned(PearContext *c, PearValue *v, PearValue *key, PearValue *item, uint32_t hash) {
+    int hashed = v->as.sequence.index != NULL;
+    if (!key || !item || !reserve_one(c, v)) { pear_drop(c, key); pear_drop(c, item); return 0; }
+    size_t count = v->as.sequence.count;
+    if (v->as.sequence.index) index_add(v->as.sequence.index, hashed ? hash : value_hash(key), count);
+    v->as.sequence.keys[count] = key; v->as.sequence.items[count] = item; ++v->as.sequence.count; return 1;
+}
+/* Set members can change in place, so their index lasts for one construction only. */
+static Index *set_index(PearTag tag, size_t count) {
+    return tag == PEAR_SET && count > SCAN_LIMIT && count < UINT32_MAX && hash_available() ? index_new(count) : NULL;
+}
+static int set_repeats(Index *seen, const PearValue *v, const PearValue *item) {
+    uint32_t hash = 0;
+    if (find(seen, v->as.sequence.items, v->as.sequence.count, item, &hash) != SIZE_MAX) return 1;
+    if (seen) index_add(seen, hash, v->as.sequence.count);
+    return 0;
+}
+static PearValue *clone_value(PearContext *c, const PearValue *v, unsigned frozen);
+static PearValue *clone_sequence(PearContext *c, PearTag tag, size_t count, PearValue *const *items, unsigned frozen) {
+    PearValue *v = value_new(tag);
+    if (!v) { pear_fail(c, "out of memory"); return NULL; }
+    if (!reserve(c, v, count)) { pear_drop(c, v); return NULL; }
+    Index *seen = set_index(tag, count);
+    for (size_t i = 0; i < count; ++i) {
+        if (tag == PEAR_SET && set_repeats(seen, v, items[i])) continue;
+        PearValue *item = clone_value(c, items[i], frozen);
+        if (!item) { free(seen); pear_drop(c, v); return NULL; }
+        v->as.sequence.items[v->as.sequence.count++] = item;
+    }
+    free(seen); return v;
+}
+PearValue *pear_sequence(PearContext *c, PearTag tag, size_t count, PearValue *const *items) {
+    if (!is_sequence(tag) || (count && !items)) { pear_fail(c, "invalid sequence"); return NULL; }
+    return clone_sequence(c, tag, count, items, 0);
 }
 PearValue *pear_map(PearContext *c, size_t count, PearValue *const *keys, PearValue *const *values) {
     if (count && (!keys || !values)) { pear_fail(c, "invalid map"); return NULL; }
     PearValue *v = value_new(PEAR_MAP);
     if (!v) { pear_fail(c, "out of memory"); return NULL; }
-    v->as.sequence.items = allocate(c, count, sizeof(PearValue *));
-    v->as.sequence.keys = allocate(c, count, sizeof(PearValue *));
-    if (!v->as.sequence.items || !v->as.sequence.keys) { pear_drop(c, v); return NULL; }
+    if (!reserve(c, v, count)) { pear_drop(c, v); return NULL; }
     for (size_t i = 0; i < count; ++i) {
-        size_t index = map_find(v, keys[i]);
+        uint32_t hash = 0;
+        size_t index = map_locate(v, keys[i], &hash);
         PearValue *item = pear_clone(c, values[i]);
         if (!item) { pear_drop(c, v); return NULL; }
         if (index != SIZE_MAX) { pear_drop(c, v->as.sequence.items[index]); v->as.sequence.items[index] = item; }
-        else {
-            PearValue *key = pear_clone(c, keys[i]);
-            if (!key) { pear_drop(c, item); pear_drop(c, v); return NULL; }
-            index = v->as.sequence.count++;
-            v->as.sequence.keys[index] = key; v->as.sequence.items[index] = item;
-        }
+        else if (!map_append_owned(c, v, pear_clone(c, keys[i]), item, hash)) { pear_drop(c, v); return NULL; }
     }
+    return v;
+}
+static Shape *shape_new(const char *name, size_t count, const char *const *names) {
+    size_t size;
+    if (__builtin_mul_overflow(count, sizeof(char *), &size) || __builtin_add_overflow(size, sizeof(Shape) + strlen(name) + 1, &size)) return NULL;
+    for (size_t i = 0; i < count; ++i) if (__builtin_add_overflow(size, strlen(names[i]) + 1, &size)) return NULL;
+    Shape *shape = malloc(size);
+    if (!shape) return NULL;
+    atomic_init(&shape->references, 1);
+    char *text = (char *)(shape->names + count);
+    size_t n = strlen(name) + 1;
+    shape->name = memcpy(text, name, n); text += n;
+    for (size_t i = 0; i < count; ++i) { n = strlen(names[i]) + 1; shape->names[i] = memcpy(text, names[i], n); text += n; }
+    return shape;
+}
+/* Takes shape. The caller fills the fields and counts each one it stores. */
+static PearValue *object_new(PearContext *c, Shape *shape, size_t count) {
+    PearValue *v = shape ? value_new(PEAR_OBJECT) : NULL;
+    if (!v) { shape_drop(shape); pear_fail(c, "out of memory"); return NULL; }
+    v->as.object.name = shape->name; v->as.object.names = shape->names;
+    v->as.object.fields = malloc((count ? count : 1) * sizeof(PearValue *));
+    if (!v->as.object.fields) { pear_drop(c, v); pear_fail(c, "out of memory"); return NULL; }
+    return v;
+}
+static PearValue *clone_fields(PearContext *c, PearValue *v, size_t count, PearValue *const *values,
+                               PearDestructor destructor, unsigned frozen) {
+    if (!v) return NULL;
+    for (size_t i = 0; i < count; ++i) {
+        PearValue *field = clone_value(c, values[i], frozen);
+        if (!field) { pear_drop(c, v); return NULL; }
+        v->as.object.fields[v->as.object.count++] = field;
+    }
+    /* Last, so that a partial copy never runs the destructor. */
+    v->as.object.destructor = destructor; v->as.object.owner_shared = c ? c->shared : NULL;
     return v;
 }
 PearValue *pear_object(PearContext *c, const char *name, size_t count, const char *const *names,
                        PearValue *const *values, PearDestructor destructor) {
     if (!name || (count && (!names || !values))) { pear_fail(c, "invalid object"); return NULL; }
-    PearValue *v = value_new(PEAR_OBJECT);
-    if (!v) { pear_fail(c, "out of memory"); return NULL; }
-    v->as.object.name = copy_string(name, strlen(name));
-    v->as.object.names = allocate(c, count, sizeof(char *));
-    v->as.object.fields = allocate(c, count, sizeof(PearValue *));
-    if (!v->as.object.name || !v->as.object.names || !v->as.object.fields) { pear_drop(c, v); return NULL; }
-    for (size_t i = 0; i < count; ++i) {
-        v->as.object.count++;
-        v->as.object.names[i] = copy_string(names[i], strlen(names[i]));
-        v->as.object.fields[i] = pear_clone(c, values[i]);
-        if (!v->as.object.names[i] || !v->as.object.fields[i]) { pear_drop(c, v); return NULL; }
-    }
-    v->as.object.destructor = destructor;
-    v->as.object.owner_shared = c ? c->shared : NULL;
-    return v;
+    return clone_fields(c, object_new(c, shape_new(name, count, names), count), count, values, destructor, 0);
 }
 PearValue *pear_sequence_owned(PearContext *c, PearTag tag, size_t count, PearValue *const *items) {
     PearValue *v = NULL;
     if (is_sequence(tag) && (!count || items)) v = value_new(tag);
     else pear_fail(c, "invalid sequence");
-    if (v) v->as.sequence.items = allocate(c, count, sizeof(PearValue *));
-    if (!v || !v->as.sequence.items) {
+    if (!v || !reserve(c, v, count)) {
         if (items) for (size_t i = 0; i < count; ++i) pear_drop(c, items[i]);
         pear_drop(c, v); pear_fail(c, "cannot allocate owned sequence"); return NULL;
     }
+    Index *seen = set_index(tag, count);
     for (size_t i = 0; i < count; ++i) {
-        int duplicate = 0;
-        if (tag == PEAR_SET) for (size_t j = 0; j < v->as.sequence.count; ++j)
-            if (pear_equal(items[i], v->as.sequence.items[j])) duplicate = 1;
-        if (duplicate) pear_drop(c, items[i]);
+        if (tag == PEAR_SET && set_repeats(seen, v, items[i])) pear_drop(c, items[i]);
         else v->as.sequence.items[v->as.sequence.count++] = items[i];
     }
-    return v;
+    free(seen); return v;
 }
 PearValue *pear_map_owned(PearContext *c, size_t count, PearValue *const *keys, PearValue *const *values) {
     PearValue *v = (!count || (keys && values)) ? value_new(PEAR_MAP) : NULL;
-    if (v) {
-        v->as.sequence.items = allocate(c, count, sizeof(PearValue *));
-        v->as.sequence.keys = allocate(c, count, sizeof(PearValue *));
-    }
-    if (!v || !v->as.sequence.items || !v->as.sequence.keys) {
+    if (!v || !reserve(c, v, count)) {
         for (size_t i = 0; i < count; ++i) { if (keys) pear_drop(c, keys[i]); if (values) pear_drop(c, values[i]); }
         pear_drop(c, v); pear_fail(c, "cannot allocate owned map"); return NULL;
     }
     for (size_t i = 0; i < count; ++i) {
-        size_t index = map_find(v, keys[i]);
+        uint32_t hash = 0;
+        size_t index = map_locate(v, keys[i], &hash);
         if (index == SIZE_MAX) {
             index = v->as.sequence.count++;
+            if (v->as.sequence.index) index_add(v->as.sequence.index, hash, index);
             v->as.sequence.keys[index] = keys[i]; v->as.sequence.items[index] = values[i];
         } else {
             pear_drop(c, keys[i]); pear_drop(c, v->as.sequence.items[index]); v->as.sequence.items[index] = values[i];
@@ -580,24 +869,13 @@ PearValue *pear_map_owned(PearContext *c, size_t count, PearValue *const *keys, 
 }
 PearValue *pear_object_owned(PearContext *c, const char *name, size_t count, const char *const *names,
                              PearValue *const *values, PearDestructor destructor) {
-    PearValue *v = name && (!count || (names && values)) ? value_new(PEAR_OBJECT) : NULL;
-    if (v) {
-        v->as.object.name = copy_string(name, strlen(name));
-        v->as.object.names = allocate(c, count, sizeof(char *));
-        v->as.object.fields = allocate(c, count, sizeof(PearValue *));
-    }
-    if (!v || !v->as.object.name || !v->as.object.names || !v->as.object.fields) {
+    PearValue *v = name && (!count || (names && values)) ? object_new(c, shape_new(name, count, names), count) : NULL;
+    if (!v) {
         if (values) for (size_t i = 0; i < count; ++i) pear_drop(c, values[i]);
-        pear_drop(c, v); pear_fail(c, "cannot allocate owned object"); return NULL;
+        pear_fail(c, "cannot allocate owned object"); return NULL;
     }
-    for (size_t i = 0; i < count; ++i) {
-        v->as.object.names[i] = copy_string(names[i], strlen(names[i]));
-        v->as.object.fields[i] = values[i]; ++v->as.object.count;
-        if (!v->as.object.names[i]) {
-            for (size_t j = i + 1; j < count; ++j) pear_drop(c, values[j]);
-            pear_drop(c, v); pear_fail(c, "cannot allocate object field name"); return NULL;
-        }
-    }
+    if (count) memcpy(v->as.object.fields, values, count * sizeof(*values));
+    v->as.object.count = count;
     v->as.object.destructor = destructor; v->as.object.owner_shared = c ? c->shared : NULL; return v;
 }
 PearValue *pear_result(int ok, PearValue *payload) {
@@ -614,18 +892,23 @@ static PearValue *retain_value(PearValue *v) {
     if (v) atomic_fetch_add(&v->references, 1);
     return v;
 }
+/* Whether the value itself, rather than something inside it, has one owner. */
+static int linear(const PearValue *v) {
+    if (v->tag == PEAR_OBJECT) return v->as.object.destructor != NULL;
+    return v->tag == PEAR_RESOURCE && v->as.resource->kind != RESOURCE_REPLAY && v->as.resource->kind != RESOURCE_LOCK &&
+        v->as.resource->kind != RESOURCE_SECRET;
+}
 static int noncopyable(const PearValue *v) {
     if (!v) return 0;
-    if (v->tag == PEAR_OBJECT) {
-        if (v->as.object.destructor) return 1;
-        for (size_t i = 0; i < v->as.object.count; ++i) if (noncopyable(v->as.object.fields[i])) return 1;
-    }
+    if (linear(v)) return 1;
+    if (v->tag == PEAR_OBJECT) for (size_t i = 0; i < v->as.object.count; ++i)
+        if (noncopyable(v->as.object.fields[i])) return 1;
     if (is_sequence(v->tag) || v->tag == PEAR_MAP) for (size_t i = 0; i < v->as.sequence.count; ++i)
         if (noncopyable(v->as.sequence.items[i]) || (v->as.sequence.keys && noncopyable(v->as.sequence.keys[i]))) return 1;
     if (v->tag == PEAR_RESULT) return noncopyable(v->as.result.value);
     if (v->tag == PEAR_FUNCTION) for (size_t i = 0; i < v->as.function.count; ++i)
         if (noncopyable(v->as.function.captures[i])) return 1;
-    return v->tag == PEAR_RESOURCE && v->as.resource->kind != RESOURCE_REPLAY && v->as.resource->kind != RESOURCE_LOCK;
+    return 0;
 }
 int pear_is_copyable(const PearValue *value) { return !noncopyable(value); }
 PearValue *pear_result_take(PearContext *c, PearValue *result) {
@@ -635,25 +918,57 @@ PearValue *pear_result_take(PearContext *c, PearValue *result) {
     result->as.result.value = NULL;
     return value;
 }
-PearValue *pear_clone(PearContext *c, const PearValue *v) {
+static PearValue *clone_map(PearContext *c, const PearValue *v, unsigned frozen) {
+    PearValue *copy = value_new(PEAR_MAP);
+    if (!copy) { pear_fail(c, "out of memory"); return NULL; }
+    /* Keys never change in place, so they are still distinct and their hashes still hold. */
+    const Index *index = v->as.sequence.index;
+    if (index) {
+        size_t size = index_size(index->mask), capacity = v->as.sequence.capacity;
+        copy->as.sequence.index = malloc(size);
+        copy->as.sequence.items = malloc(capacity * sizeof(PearValue *));
+        copy->as.sequence.keys = malloc(capacity * sizeof(PearValue *));
+        if (!copy->as.sequence.index || !copy->as.sequence.items || !copy->as.sequence.keys) {
+            pear_drop(c, copy); pear_fail(c, "out of memory"); return NULL;
+        }
+        memcpy(copy->as.sequence.index, index, size); copy->as.sequence.capacity = capacity;
+    } else if (!reserve(c, copy, v->as.sequence.count)) { pear_drop(c, copy); return NULL; }
+    for (size_t i = 0; i < v->as.sequence.count; ++i) {
+        PearValue *key = clone_value(c, v->as.sequence.keys[i], frozen);
+        PearValue *item = key ? clone_value(c, v->as.sequence.items[i], frozen) : NULL;
+        if (!item) { pear_drop(c, key); pear_drop(c, copy); return NULL; }
+        copy->as.sequence.keys[i] = key; copy->as.sequence.items[i] = item; ++copy->as.sequence.count;
+    }
+    return copy;
+}
+/* Checks ownership and copies in one pass. Reaching a linear value drops the
+   partial copy, so no linear value is ever duplicated. */
+static PearValue *clone_value(PearContext *c, const PearValue *v, unsigned frozen) {
     if (!v) { pear_fail(c, "cannot clone missing value"); return NULL; }
-    if ((!c || !c->explicit_copy) && noncopyable(v)) { pear_fail(c, "linear value requires ownership transfer"); return NULL; }
+    if ((!c || !c->explicit_copy) && linear(v)) {
+        pear_fail(c, "linear value requires ownership transfer"); return NULL;
+    }
     PearValue *copy = NULL;
+    frozen |= v->frozen;
     switch (v->tag) {
-        case PEAR_UNIT: copy = pear_unit(); break;
-        case PEAR_BOOL: copy = pear_bool(v->as.boolean); break;
-        case PEAR_INT: copy = pear_int(v->as.integer); break;
-        case PEAR_NAT: copy = pear_nat(v->as.natural); break;
-        case PEAR_FLOAT: copy = pear_float(v->as.floating); break;
-        case PEAR_STRING: copy = pear_string(v->as.text.bytes, v->as.text.size); break;
-        case PEAR_BYTES: copy = pear_bytes((const uint8_t *)v->as.text.bytes, v->as.text.size); break;
+        case PEAR_UNIT: case PEAR_BOOL: case PEAR_INT: case PEAR_NAT: case PEAR_FLOAT:
+            copy = value_new(v->tag);
+            if (copy) copy->as = v->as;
+            break;
+        case PEAR_STRING: case PEAR_BYTES: copy = text_share(v->tag, v, v->as.text.count); break;
         case PEAR_TUPLE: case PEAR_LIST: case PEAR_SET:
-            copy = pear_sequence(c, v->tag, v->as.sequence.count, v->as.sequence.items); break;
-        case PEAR_MAP: copy = pear_map(c, v->as.sequence.count, v->as.sequence.keys, v->as.sequence.items); break;
-        case PEAR_OBJECT:
-            copy = pear_object(c, v->as.object.name, v->as.object.count, (const char *const *)v->as.object.names,
-                               v->as.object.fields, v->as.object.destructor); break;
-        case PEAR_RESULT: copy = pear_result(v->as.result.ok, pear_clone(c, v->as.result.value)); break;
+            copy = clone_sequence(c, v->tag, v->as.sequence.count, v->as.sequence.items, frozen); break;
+        case PEAR_MAP: copy = clone_map(c, v, frozen); break;
+        case PEAR_OBJECT: {
+            Shape *shape = shape_of(v);
+            atomic_fetch_add_explicit(&shape->references, 1, memory_order_relaxed);
+            copy = clone_fields(c, object_new(c, shape, v->as.object.count), v->as.object.count, v->as.object.fields,
+                                v->as.object.destructor, frozen); break;
+        }
+        case PEAR_RESULT: {
+            PearValue *payload = clone_value(c, v->as.result.value, frozen);
+            copy = payload ? pear_result(v->as.result.ok, payload) : NULL; break;
+        }
         case PEAR_RESOURCE:
             copy = value_new(PEAR_RESOURCE);
             if (copy) { copy->as.resource = v->as.resource; atomic_fetch_add(&copy->as.resource->references, 1); }
@@ -666,7 +981,7 @@ PearValue *pear_clone(PearContext *c, const PearValue *v) {
             PearValue **captures = allocate(c, v->as.function.count, sizeof(PearValue *));
             if (!captures) return NULL;
             for (size_t i = 0; i < v->as.function.count; ++i) {
-                captures[i] = pear_clone(c, v->as.function.captures[i]);
+                captures[i] = clone_value(c, v->as.function.captures[i], frozen);
                 if (!captures[i]) {
                     for (size_t j = 0; j < i; ++j) pear_drop(c, captures[j]);
                     free(captures); return NULL;
@@ -677,12 +992,14 @@ PearValue *pear_clone(PearContext *c, const PearValue *v) {
         }
     }
     if (!copy) pear_fail(c, "out of memory");
-    else if (v->frozen) pear_freeze(copy);
+    else copy->frozen = frozen;
     return copy;
 }
+PearValue *pear_clone(PearContext *c, const PearValue *v) { return clone_value(c, v, 0); }
 void pear_freeze(PearValue *v) {
     if (!v) return;
-    v->frozen = 1;
+    /* Lent characters are already frozen, and other threads may be reading them. */
+    if (!v->frozen) v->frozen = 1;
     if (is_sequence(v->tag) || v->tag == PEAR_MAP) for (size_t i = 0; i < v->as.sequence.count; ++i) {
         pear_freeze(v->as.sequence.items[i]);
         if (v->as.sequence.keys) pear_freeze(v->as.sequence.keys[i]);
@@ -738,7 +1055,8 @@ void pear_set_field_owned(PearContext *c, PearValue *v, const char *name, PearVa
 }
 static int independent_fields(const PearValue *v) {
     if (!v) return 1;
-    if (v->tag == PEAR_RESOURCE || v->tag == PEAR_TASK) return 0;
+    if (v->tag == PEAR_RESOURCE) return v->as.resource->kind == RESOURCE_SECRET;
+    if (v->tag == PEAR_TASK) return 0;
     if (v->tag == PEAR_OBJECT) for (size_t i = 0; i < v->as.object.count; ++i)
         if (!independent_fields(v->as.object.fields[i])) return 0;
     if (is_sequence(v->tag) || v->tag == PEAR_MAP) for (size_t i = 0; i < v->as.sequence.count; ++i)
@@ -797,21 +1115,7 @@ const PearValue *pear_index(PearContext *c, const PearValue *v, const PearValue 
     if (is_sequence(v->tag)) return numeric_index(c, index, v->as.sequence.count, &i) ? v->as.sequence.items[i] : NULL;
     if (v->tag == PEAR_STRING || v->tag == PEAR_BYTES) {
         if (!numeric_index(c, index, v->as.text.count, &i)) return NULL;
-        PearValue *owned = (PearValue *)v;
-        if (c) mutex_lock(&c->shared->mutex);
-        if (!owned->as.text.indices) {
-            owned->as.text.indices = allocate(c, v->as.text.count, sizeof(PearValue *));
-            if (!owned->as.text.indices) { if (c) mutex_unlock(&c->shared->mutex); return NULL; }
-            size_t offset = 0;
-            for (size_t j = 0; j < v->as.text.count; ++j) {
-                size_t n = v->tag == PEAR_BYTES ? 1 : utf8_width((const unsigned char *)v->as.text.bytes + offset, v->as.text.size - offset);
-                owned->as.text.indices[j] = v->tag == PEAR_BYTES ? pear_nat((unsigned char)v->as.text.bytes[j]) : pear_string(v->as.text.bytes + offset, n);
-                pear_freeze(owned->as.text.indices[j]); offset += n;
-            }
-        }
-        const PearValue *item = v->as.text.indices[i];
-        if (c) mutex_unlock(&c->shared->mutex);
-        return item;
+        return text_character(c, v, i);
     }
     pear_fail(c, "value is not indexable"); return NULL;
 }
@@ -819,24 +1123,13 @@ void pear_set_index(PearContext *c, PearValue *v, const PearValue *index, const 
     if (!mutable(c, v)) return;
     if (v->tag != PEAR_MAP && !is_sequence(v->tag)) { pear_fail(c, "value is not a mutable container"); return; }
     size_t i;
-    if (v->tag == PEAR_MAP) i = map_find(v, index);
+    uint32_t hash = 0;
+    if (v->tag == PEAR_MAP) i = map_locate(v, index, &hash);
     else if (!numeric_index(c, index, v->as.sequence.count, &i)) return;
     PearValue *copy = pear_clone(c, replacement);
     if (!copy) return;
-    if (i == SIZE_MAX) {
-        size_t count = v->as.sequence.count;
-        if (count >= SIZE_MAX / sizeof(PearValue *) - 1) { pear_drop(c, copy); pear_fail(c, "map size overflow"); return; }
-        PearValue *key = pear_clone(c, index);
-        PearValue **items = allocate(c, count + 1, sizeof(PearValue *));
-        PearValue **keys = allocate(c, count + 1, sizeof(PearValue *));
-        if (!key || !items || !keys) { pear_drop(c, key); pear_drop(c, copy); free(items); free(keys); return; }
-        memcpy(items, v->as.sequence.items, count * sizeof(PearValue *));
-        memcpy(keys, v->as.sequence.keys, count * sizeof(PearValue *));
-        free(v->as.sequence.items); free(v->as.sequence.keys);
-        v->as.sequence.items = items; v->as.sequence.keys = keys;
-        v->as.sequence.keys[count] = key; v->as.sequence.items[count] = copy;
-        v->as.sequence.count++;
-    } else {
+    if (i == SIZE_MAX) map_append_owned(c, v, pear_clone(c, index), copy, hash);
+    else {
         if (v->tag == PEAR_SET) for (size_t j = 0; j < v->as.sequence.count; ++j)
             if (j != i && pear_equal(copy, v->as.sequence.items[j])) {
                 pear_drop(c, copy); pear_fail(c, "set replacement duplicates a member"); return;
@@ -847,23 +1140,12 @@ void pear_set_index(PearContext *c, PearValue *v, const PearValue *index, const 
 void pear_set_index_owned(PearContext *c, PearValue *v, const PearValue *index, PearValue *owned) {
     if (!mutable(c, v)) { pear_drop(c, owned); return; }
     size_t i = SIZE_MAX;
-    if (v->tag == PEAR_MAP) i = map_find(v, index);
+    uint32_t hash = 0;
+    if (v->tag == PEAR_MAP) i = map_locate(v, index, &hash);
     else if (is_sequence(v->tag)) {
         if (!numeric_index(c, index, v->as.sequence.count, &i)) { pear_drop(c, owned); return; }
     } else { pear_fail(c, "value is not a mutable container"); pear_drop(c, owned); return; }
-    if (i == SIZE_MAX) {
-        PearValue *key = pear_clone(c, index);
-        size_t count = v->as.sequence.count;
-        if (count >= SIZE_MAX / sizeof(PearValue *) - 1) { pear_drop(c, key); pear_drop(c, owned); pear_fail(c, "map size overflow"); return; }
-        PearValue **keys = allocate(c, count + 1, sizeof(PearValue *));
-        PearValue **values = allocate(c, count + 1, sizeof(PearValue *));
-        if (!key || !keys || !values) { pear_drop(c, key); pear_drop(c, owned); free(keys); free(values); return; }
-        memcpy(keys, v->as.sequence.keys, count * sizeof(PearValue *));
-        memcpy(values, v->as.sequence.items, count * sizeof(PearValue *));
-        free(v->as.sequence.keys); free(v->as.sequence.items);
-        keys[count] = key; values[count] = owned; v->as.sequence.count++;
-        v->as.sequence.keys = keys; v->as.sequence.items = values; return;
-    }
+    if (i == SIZE_MAX) { map_append_owned(c, v, pear_clone(c, index), owned, hash); return; }
     if (v->tag == PEAR_SET) for (size_t j = 0; j < v->as.sequence.count; ++j)
         if (j != i && pear_equal(owned, v->as.sequence.items[j])) {
             pear_drop(c, owned); pear_fail(c, "set replacement duplicates a member"); return;
@@ -940,7 +1222,8 @@ int pear_equal(const PearValue *a, const PearValue *b) {
         case PEAR_UNIT: return 1;
         case PEAR_BOOL: return a->as.boolean == b->as.boolean;
         case PEAR_STRING: case PEAR_BYTES:
-            return a->as.text.size == b->as.text.size && !memcmp(a->as.text.bytes, b->as.text.bytes, a->as.text.size);
+            return a->as.text.size == b->as.text.size && (a->as.text.bytes == b->as.text.bytes ||
+                !memcmp(a->as.text.bytes, b->as.text.bytes, a->as.text.size));
         case PEAR_MAP:
             if (a->as.sequence.count != b->as.sequence.count) return 0;
             for (size_t i = 0; i < a->as.sequence.count; ++i) {
@@ -966,112 +1249,238 @@ int pear_equal(const PearValue *a, const PearValue *b) {
                 if (strcmp(a->as.object.names[i], b->as.object.names[i]) || !pear_equal(a->as.object.fields[i], b->as.object.fields[i])) return 0;
             return 1;
         case PEAR_RESULT: return a->as.result.ok == b->as.result.ok && pear_equal(a->as.result.value, b->as.result.value);
-        case PEAR_RESOURCE: return a->as.resource == b->as.resource;
+        case PEAR_RESOURCE:
+            if (a->as.resource->kind == RESOURCE_SECRET && b->as.resource->kind == RESOURCE_SECRET)
+                return secret_equal(a->as.resource, b->as.resource);
+            return a->as.resource == b->as.resource;
         case PEAR_TASK: return a->as.task == b->as.task;
         case PEAR_FUNCTION: return a == b;
         default: return 0;
     }
 }
 static PearValue *arithmetic_error(PearContext *c) { pear_fail(c, "arithmetic overflow, zero divisor, or invalid numeric operation"); return NULL; }
+static int is_scalar(int tag) { return tag >= PEAR_UNIT && tag <= PEAR_FLOAT; }
+PearScalar pear_unbox(PearContext *c, const PearValue *v) {
+    PearScalar r = pear_no_scalar();
+    if (!v || !is_scalar((int)v->tag)) { pear_fail(c, "runtime type mismatch"); return r; }
+    r.tag = (int32_t)v->tag; r.frozen = v->frozen;
+    if (v->tag == PEAR_BOOL) r.as.natural = v->as.boolean != 0;
+    else if (v->tag != PEAR_UNIT) r.as.natural = v->as.natural;
+    return r;
+}
+PearScalar pear_unbox_owned(PearContext *c, PearValue *owned) {
+    PearScalar r = pear_unbox(c, owned);
+    pear_drop(c, owned);
+    return r;
+}
+static void scalar_fill(PearValue *v, PearScalar n) {
+    v->tag = (PearTag)n.tag; v->frozen = n.frozen;
+    if (n.tag == PEAR_BOOL) v->as.boolean = n.as.natural != 0;
+    else if (n.tag != PEAR_UNIT) v->as.natural = n.as.natural;
+}
+PearValue *pear_box(PearScalar n) {
+    if (!is_scalar(n.tag)) return NULL;
+    PearValue *v = value_new((PearTag)n.tag);
+    if (v) scalar_fill(v, n);
+    return v;
+}
+int pear_is_text(const PearValue *v, const char *data, size_t length) {
+    return v && v->tag == PEAR_STRING && v->as.text.size == length && !memcmp(v->as.text.bytes, data, length);
+}
+int pear_is_scalar(const PearValue *v, PearScalar n) {
+    if (!v || !is_scalar(n.tag)) return 0;
+    PearValue other = {0};
+    scalar_fill(&other, n);
+    return pear_equal(v, &other);
+}
+static PearScalar arithmetic_failure(PearContext *c) { arithmetic_error(c); return pear_no_scalar(); }
+PearScalar pear_negate(PearContext *c, PearScalar n) {
+    if (n.tag == PEAR_FLOAT) return pear_scalar_float(-n.as.floating);
+    if (n.tag == PEAR_NAT) {
+        if (n.as.natural > (uint64_t)INT64_MAX + 1) return arithmetic_failure(c);
+        return pear_scalar_int(n.as.natural == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)n.as.natural);
+    }
+    if (n.tag != PEAR_INT || n.as.integer == INT64_MIN) return arithmetic_failure(c);
+    return pear_scalar_int(-n.as.integer);
+}
 PearValue *pear_unary(PearContext *c, const char *op, const PearValue *v) {
     if (!strcmp(op, "not") || !strcmp(op, "!")) return pear_bool(!pear_as_bool(c, v));
     if (!strcmp(op, "+") && is_number(v)) return pear_clone(c, v);
-    if (!strcmp(op, "-") && is_number(v)) {
-        if (v->tag == PEAR_FLOAT) return pear_float(-v->as.floating);
-        if (v->tag == PEAR_NAT) {
-            if (v->as.natural > (uint64_t)INT64_MAX + 1) return arithmetic_error(c);
-            return pear_int(v->as.natural == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)v->as.natural);
-        }
-        if (v->as.integer == INT64_MIN) return arithmetic_error(c);
-        return pear_int(-v->as.integer);
-    }
+    if (!strcmp(op, "-") && is_number(v)) return pear_box(pear_negate(c, pear_unbox(c, v)));
     return arithmetic_error(c);
 }
-PearValue *pear_binary(PearContext *c, const char *op, const PearValue *a, const PearValue *b) {
-    if (!strcmp(op, "==")) return pear_bool(pear_equal(a, b));
-    if (!strcmp(op, "!=")) return pear_bool(!pear_equal(a, b));
-    if (!strcmp(op, "and") || !strcmp(op, "or") || !strcmp(op, "implies")) {
-        int x = pear_as_bool(c, a), y = pear_as_bool(c, b);
-        return pear_bool(!strcmp(op, "and") ? x && y : !strcmp(op, "or") ? x || y : !x || y);
-    }
-    if (!strcmp(op, "in")) {
+/* The text a value adds to a string. A Secret adds only its redacted label. */
+static int serialize(const PearValue *v, const char **text, size_t *size, size_t *count) {
+    if (v->tag == PEAR_STRING) { *text = v->as.text.bytes; *size = v->as.text.size; *count = v->as.text.count; return 1; }
+    if (v->tag != PEAR_RESOURCE || v->as.resource->kind != RESOURCE_SECRET) return 0;
+    *text = secret_label(v->as.resource, size);
+    *count = utf8_scalars(*text, *size);
+    return 1;
+}
+PearScalar pear_test(PearContext *c, PearOperator op, const PearValue *a, const PearValue *b) {
+    if (op == PEAR_EQUAL) return pear_scalar_bool(pear_equal(a, b));
+    if (op == PEAR_NOT_EQUAL) return pear_scalar_bool(!pear_equal(a, b));
+    if (op == PEAR_IN) {
         if (b && b->tag == PEAR_STRING) {
-            if (!require(c, a, PEAR_STRING)) return NULL;
-            size_t needle = a->as.text.size, size = b->as.text.size;
-            int found = 0;
-            if (needle <= size) for (size_t i = 0; i <= size - needle; ++i)
-                if (!memcmp(b->as.text.bytes + i, a->as.text.bytes, needle)) { found = 1; break; }
-            PearValue *result = pear_bool(found);
-            if (!result) pear_fail(c, "out of memory");
-            return result;
+            if (!require(c, a, PEAR_STRING)) return pear_no_scalar();
+            return pear_scalar_bool(memmem(b->as.text.bytes, b->as.text.size, a->as.text.bytes, a->as.text.size) != NULL);
         }
-        if (b && b->tag == PEAR_MAP) return pear_bool(map_find(b, a) != SIZE_MAX);
+        if (b && b->tag == PEAR_MAP) return pear_scalar_bool(map_find(b, a) != SIZE_MAX);
         if (b && is_sequence(b->tag)) {
-            for (size_t i = 0; i < b->as.sequence.count; ++i) if (pear_equal(a, b->as.sequence.items[i])) return pear_bool(1);
-            return pear_bool(0);
+            for (size_t i = 0; i < b->as.sequence.count; ++i) if (pear_equal(a, b->as.sequence.items[i])) return pear_scalar_bool(1);
+            return pear_scalar_bool(0);
         }
-        pear_fail(c, "membership requires a container"); return NULL;
+        pear_fail(c, "membership requires a container"); return pear_no_scalar();
     }
-    if (!strcmp(op, "<") || !strcmp(op, "<=") || !strcmp(op, ">") || !strcmp(op, ">=")) {
-        int valid; int cmp = compare(a, b, &valid);
-        if (!valid) { pear_fail(c, "values are not ordered"); return NULL; }
-        return pear_bool(!strcmp(op, "<") ? cmp < 0 : !strcmp(op, "<=") ? cmp <= 0 : !strcmp(op, ">") ? cmp > 0 : cmp >= 0);
+    int valid; int cmp = compare(a, b, &valid);
+    if (!valid) { pear_fail(c, "values are not ordered"); return pear_no_scalar(); }
+    return pear_scalar_bool(op == PEAR_LESS ? cmp < 0 : op == PEAR_LESS_EQUAL ? cmp <= 0 : op == PEAR_GREATER ? cmp > 0 : cmp >= 0);
+}
+static double scalar_float(PearScalar n) {
+    return n.tag == PEAR_FLOAT ? n.as.floating : n.tag == PEAR_INT ? (double)n.as.integer : (double)n.as.natural;
+}
+PearScalar pear_operate_scalar(PearContext *c, PearOperator op, PearScalar a, PearScalar b) {
+    if (!is_scalar(a.tag) || !is_scalar(b.tag)) { pear_fail(c, "runtime type mismatch"); return pear_no_scalar(); }
+    if (op >= PEAR_EQUAL && op <= PEAR_IN) {
+        PearValue left = {0}, right = {0};
+        scalar_fill(&left, a); scalar_fill(&right, b);
+        return pear_test(c, op, &left, &right);
     }
-    if (!strcmp(op, "+") && a && b && a->tag == PEAR_STRING && b->tag == PEAR_STRING) {
-        if (a->as.text.size > SIZE_MAX - b->as.text.size - 1) return arithmetic_error(c);
-        size_t n = a->as.text.size + b->as.text.size;
-        char *text = allocate(c, n + 1, 1);
-        if (!text) return NULL;
-        memcpy(text, a->as.text.bytes, a->as.text.size); memcpy(text + a->as.text.size, b->as.text.bytes, b->as.text.size);
-        PearValue *v = pear_string(text, n); free(text); return v;
+    if (op > PEAR_POWER || a.tag < PEAR_INT || b.tag < PEAR_INT) return arithmetic_failure(c);
+    if (a.tag == PEAR_FLOAT || b.tag == PEAR_FLOAT) {
+        double x = scalar_float(a), y = scalar_float(b), r;
+        if (op == PEAR_ADD) r = x + y;
+        else if (op == PEAR_SUBTRACT) r = x - y;
+        else if (op == PEAR_MULTIPLY) r = x * y;
+        else if (op == PEAR_DIVIDE && y != 0) r = x / y;
+        else if (op == PEAR_REMAINDER && y != 0) r = fmod(x, y);
+        else if (op == PEAR_POWER) r = pow(x, y);
+        else return arithmetic_failure(c);
+        return isfinite(r) ? pear_scalar_float(r) : arithmetic_failure(c);
     }
-    if (!is_number(a) || !is_number(b)) return arithmetic_error(c);
-    if (a->tag == PEAR_FLOAT || b->tag == PEAR_FLOAT) {
-        double x = pear_as_float(c, a), y = pear_as_float(c, b), r;
-        if (!strcmp(op, "+")) r = x + y;
-        else if (!strcmp(op, "-")) r = x - y;
-        else if (!strcmp(op, "*")) r = x * y;
-        else if (!strcmp(op, "/") && y != 0) r = x / y;
-        else if (!strcmp(op, "%") && y != 0) r = fmod(x, y);
-        else if (!strcmp(op, "**")) r = pow(x, y);
-        else return arithmetic_error(c);
-        return isfinite(r) ? pear_float(r) : arithmetic_error(c);
-    }
-    if (a->tag == PEAR_NAT && b->tag == PEAR_NAT) {
-        uint64_t x = a->as.natural, y = b->as.natural, r = 0;
+    if (a.tag == PEAR_NAT && b.tag == PEAR_NAT) {
+        uint64_t x = a.as.natural, y = b.as.natural, r = 0;
         int overflow = 0;
-        if (!strcmp(op, "+")) overflow = __builtin_add_overflow(x, y, &r);
-        else if (!strcmp(op, "-")) overflow = __builtin_sub_overflow(x, y, &r);
-        else if (!strcmp(op, "*")) overflow = __builtin_mul_overflow(x, y, &r);
-        else if (!strcmp(op, "/") && y) r = x / y;
-        else if (!strcmp(op, "%") && y) r = x % y;
-        else if (!strcmp(op, "**")) {
+        if (op == PEAR_ADD) overflow = __builtin_add_overflow(x, y, &r);
+        else if (op == PEAR_SUBTRACT) overflow = __builtin_sub_overflow(x, y, &r);
+        else if (op == PEAR_MULTIPLY) overflow = __builtin_mul_overflow(x, y, &r);
+        else if (op == PEAR_DIVIDE && y) r = x / y;
+        else if (op == PEAR_REMAINDER && y) r = x % y;
+        else if (op == PEAR_POWER) {
             r = 1;
             while (y && !overflow) {
                 if (y & 1) overflow = __builtin_mul_overflow(r, x, &r);
                 y >>= 1;
                 if (y && !overflow) overflow = __builtin_mul_overflow(x, x, &x);
             }
-        } else return arithmetic_error(c);
-        return overflow ? arithmetic_error(c) : pear_nat(r);
+        } else return arithmetic_failure(c);
+        return overflow ? arithmetic_failure(c) : pear_scalar_nat(r);
     }
-    int64_t x = pear_as_int(c, a), y = pear_as_int(c, b), r = 0;
-    if (pear_context_failed(c)) return NULL;
+    if (!pear_signed_pair(a, b)) { pear_fail(c, "runtime type mismatch"); return pear_no_scalar(); }
+    int64_t x = a.as.integer, y = b.as.integer, r = 0;
     int overflow = 0;
-    if (!strcmp(op, "+")) overflow = __builtin_add_overflow(x, y, &r);
-    else if (!strcmp(op, "-")) overflow = __builtin_sub_overflow(x, y, &r);
-    else if (!strcmp(op, "*")) overflow = __builtin_mul_overflow(x, y, &r);
-    else if ((!strcmp(op, "/") || !strcmp(op, "%")) && y && !(x == INT64_MIN && y == -1))
-        r = !strcmp(op, "/") ? x / y : x % y;
-    else if (!strcmp(op, "**") && y >= 0) {
+    if (op == PEAR_ADD) overflow = __builtin_add_overflow(x, y, &r);
+    else if (op == PEAR_SUBTRACT) overflow = __builtin_sub_overflow(x, y, &r);
+    else if (op == PEAR_MULTIPLY) overflow = __builtin_mul_overflow(x, y, &r);
+    else if ((op == PEAR_DIVIDE || op == PEAR_REMAINDER) && y && !(x == INT64_MIN && y == -1))
+        r = op == PEAR_DIVIDE ? x / y : x % y;
+    else if (op == PEAR_POWER && y >= 0) {
         r = 1;
         while (y && !overflow) {
             if (y & 1) overflow = __builtin_mul_overflow(r, x, &r);
             y >>= 1;
             if (y && !overflow) overflow = __builtin_mul_overflow(x, x, &x);
         }
-    } else return arithmetic_error(c);
-    return overflow ? arithmetic_error(c) : pear_int(r);
+    } else return arithmetic_failure(c);
+    return overflow ? arithmetic_failure(c) : pear_scalar_int(r);
+}
+static PearOperator operator_named(const char *name) {
+    static const char *const names[] = {"+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">=", "in", "and", "or", "implies"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) if (!strcmp(name, names[i])) return (PearOperator)i;
+    return PEAR_NO_OPERATOR;
+}
+PearValue *pear_operate(PearContext *c, PearOperator op, const PearValue *a, const PearValue *b) {
+    if (op >= PEAR_EQUAL && op <= PEAR_IN) {
+        PearScalar result = pear_test(c, op, a, b);
+        PearValue *v = pear_box(result);
+        if (!v) pear_fail(c, "out of memory");
+        return v;
+    }
+    if (op >= PEAR_AND && op <= PEAR_IMPLIES) {
+        int x = pear_as_bool(c, a), y = pear_as_bool(c, b);
+        return pear_bool(op == PEAR_AND ? x && y : op == PEAR_OR ? x || y : !x || y);
+    }
+    const char *left, *right;
+    size_t left_size, right_size, left_count, right_count;
+    if (op == PEAR_ADD && a && b && (a->tag == PEAR_STRING || b->tag == PEAR_STRING) &&
+        serialize(a, &left, &left_size, &left_count) && serialize(b, &right, &right_size, &right_count)) {
+        if (left_size > SIZE_MAX - right_size - 1) return arithmetic_error(c);
+        PearValue *v = text_new(PEAR_STRING, left_size + right_size, left_count + right_count);
+        if (!v) { pear_fail(c, "out of memory"); return NULL; }
+        memcpy(v->as.text.bytes, left, left_size); memcpy(v->as.text.bytes + left_size, right, right_size); return v;
+    }
+    if (!is_number(a) || !is_number(b)) return arithmetic_error(c);
+    return pear_box(pear_operate_scalar(c, op, pear_unbox(c, a), pear_unbox(c, b)));
+}
+PearValue *pear_binary(PearContext *c, const char *op, const PearValue *a, const PearValue *b) {
+    return pear_operate(c, operator_named(op), a, b);
+}
+const PearValue *pear_index_at(PearContext *c, const PearValue *v, PearScalar index) {
+    PearValue key = {0};
+    if (is_scalar(index.tag)) scalar_fill(&key, index);
+    return pear_index(c, v, is_scalar(index.tag) ? &key : NULL);
+}
+void pear_set_index_at(PearContext *c, PearValue *v, PearScalar index, PearValue *owned) {
+    PearValue key = {0};
+    if (is_scalar(index.tag)) scalar_fill(&key, index);
+    pear_set_index_owned(c, v, is_scalar(index.tag) ? &key : NULL, owned);
+}
+PearValue *pear_index_take_at(PearContext *c, PearValue *v, PearScalar index) {
+    PearValue key = {0};
+    if (is_scalar(index.tag)) scalar_fill(&key, index);
+    return pear_index_take(c, v, is_scalar(index.tag) ? &key : NULL);
+}
+PearScalar pear_byte_at(PearContext *c, const PearValue *v, PearScalar index) {
+    if (v && v->tag == PEAR_BYTES && (index.tag == PEAR_NAT || (index.tag == PEAR_INT && index.as.integer >= 0)) &&
+        index.as.natural < v->as.text.size) return pear_byte(c, v, (size_t)index.as.natural);
+    return pear_unbox(c, pear_index_at(c, v, index));
+}
+const PearValue *pear_field_at(PearContext *c, const PearValue *v, size_t position, const char *name) {
+    if (v && v->tag == PEAR_OBJECT && position < v->as.object.count && !strcmp(v->as.object.names[position], name))
+        return v->as.object.fields[position];
+    return pear_field(c, v, name);
+}
+const PearValue *pear_item(PearContext *c, const PearValue *v, size_t position) {
+    if (v && (is_sequence(v->tag) || v->tag == PEAR_MAP) && position < v->as.sequence.count) return v->as.sequence.items[position];
+    pear_fail(c, "index out of bounds"); return NULL;
+}
+const PearValue *pear_item_key(PearContext *c, const PearValue *v, size_t position) {
+    if (v && v->tag == PEAR_MAP && position < v->as.sequence.count) return v->as.sequence.keys[position];
+    pear_fail(c, "index out of bounds"); return NULL;
+}
+PearScalar pear_byte(PearContext *c, const PearValue *v, size_t position) {
+    if (v && v->tag == PEAR_BYTES && position < v->as.text.size) {
+        PearScalar r = pear_scalar_nat((unsigned char)v->as.text.bytes[position]);
+        r.frozen = 1; return r;
+    }
+    pear_fail(c, "index out of bounds"); return pear_no_scalar();
+}
+size_t pear_text_size(PearContext *c, const PearValue *v) { return require(c, v, PEAR_STRING) ? v->as.text.size : 0; }
+PearValue *pear_character(PearContext *c, const PearValue *v, size_t *offset) {
+    if (!v || v->tag != PEAR_STRING || *offset >= v->as.text.size) { pear_fail(c, "index out of bounds"); return NULL; }
+    const char *text = v->as.text.bytes + *offset;
+    size_t width = utf8_width((const unsigned char *)text, v->as.text.size - *offset);
+    PearValue *character = pear_string(text, width);
+    if (!character) { pear_fail(c, "out of memory"); return NULL; }
+    pear_freeze(character); *offset += width; return character;
+}
+PearValue *pear_share(PearContext *c, const PearValue *v) {
+    if (!v) { pear_fail(c, "cannot clone missing value"); return NULL; }
+    return retain_value((PearValue *)v);
+}
+int pear_ready(PearContext *c) {
+    if (pear_cancelled(c)) pear_fail(c, "task cancelled");
+    return !c->error[0];
 }
 
 void pear_global_set(PearContext *c, const char *name, PearValue *owned) {
@@ -1131,8 +1540,13 @@ static PearValue *global_get(PearContext *c, const char *name, int take) {
 }
 PearValue *pear_global(PearContext *c, const char *name) { return global_get(c, name, 0); }
 PearValue *pear_global_take(PearContext *c, const char *name) { return global_get(c, name, 1); }
+static size_t entry_bucket(const char *name) {
+    uint32_t hash = 2166136261u;
+    for (; *name; ++name) hash = (hash ^ (unsigned char)*name) * 16777619u;
+    return hash % ENTRY_BUCKETS;
+}
 static Entry *entry_find(Shared *s, const char *name) {
-    for (Entry *e = s->entries; e; e = e->next) if (!strcmp(e->name, name)) return e;
+    for (Entry *e = s->entry_buckets[entry_bucket(name)]; e; e = e->chain) if (!strcmp(e->name, name)) return e;
     return NULL;
 }
 void pear_set_resolver(PearContext *c, PearResolver resolver, void *data) {
@@ -1206,14 +1620,18 @@ void pear_register(PearContext *c, const char *name, PearFunction function, cons
         if (e) {
             e->name = copy_string(name, strlen(name));
             if (!e->name) { free(e); e = NULL; }
-            else { e->next = s->entries; s->entries = e; }
+            else {
+                Entry **bucket = &s->entry_buckets[entry_bucket(name)];
+                e->next = s->entries; s->entries = e; e->chain = *bucket; *bucket = e;
+            }
         }
     }
     if (e) { free(e->modes); e->modes = copy; if (function) e->function = function; }
     else { free(copy); pear_fail(c, "out of memory"); }
     mutex_unlock(&s->mutex);
 }
-static PearFunction resolve(PearContext *c, const char *name, char **modes) {
+/* modes receives a copy because another task may register the name again. */
+static PearFunction resolve_counted(PearContext *c, const char *name, char **modes, size_t *count) {
     Shared *s = c->shared;
     mutex_lock(&s->mutex);
     Entry *e = entry_find(s, name);
@@ -1240,24 +1658,45 @@ static PearFunction resolve(PearContext *c, const char *name, char **modes) {
     }
     PearFunction function = e->function;
     if (modes) *modes = copy_string(e->modes, strlen(e->modes));
+    if (count) *count = strlen(e->modes);
     mutex_unlock(&s->mutex);
     return function;
 }
+static PearFunction resolve(PearContext *c, const char *name, char **modes) { return resolve_counted(c, name, modes, NULL); }
+void *pear_resolve_direct(PearContext *c, const char *name) {
+    static const char prefix[] = "$direct:";
+    Shared *s = c->shared;
+    mutex_lock(&s->mutex);
+    PearResolver resolver = s->resolver; void *data = s->resolver_data;
+    mutex_unlock(&s->mutex);
+    size_t n = strlen(name);
+    char *entry = resolver ? allocate(c, n + sizeof(prefix), 1) : NULL;
+    PearFunction function = NULL;
+    if (entry) {
+        memcpy(entry, prefix, sizeof(prefix) - 1); memcpy(entry + sizeof(prefix) - 1, name, n);
+        function = resolver(c, entry, data);
+        free(entry);
+    }
+    if (!function) pear_fail(c, "compiled function is not available");
+    void *address = NULL;
+    memcpy(&address, &function, sizeof(address));
+    return address;
+}
 PearValue *pear_call(PearContext *c, const char *name, size_t argc, PearValue *const *argv) {
-    char *modes = NULL;
-    PearFunction function = resolve(c, name, &modes);
-    if (pear_cancelled(c)) pear_fail(c, "task cancelled");
-    if (function && !pear_context_failed(c)) {
-        size_t expected = modes ? strlen(modes) : 0;
-        if (expected != argc) pear_fail(c, "function argument count mismatch");
-        else { free(modes); return function(c, argc, argv); }
+    size_t expected = 0;
+    PearFunction function = resolve_counted(c, name, NULL, &expected);
+    if (pear_ready(c)) {
+        if (!function) return pear_builtin(c, name, argc, argv);
+        if (expected == argc) return function(c, argc, argv);
+        pear_fail(c, "function argument count mismatch");
     }
-    if (function || pear_context_failed(c)) {
-        for (size_t i = 0; modes && i < argc && modes[i]; ++i) if (modes[i] == 't') pear_drop(c, argv[i]);
-        free(modes); return NULL;
-    }
-    free(modes);
-    return pear_builtin(c, name, argc, argv);
+    Shared *s = c->shared;
+    mutex_lock(&s->mutex);
+    Entry *e = entry_find(s, name);
+    char *modes = e ? copy_string(e->modes, strlen(e->modes)) : NULL;
+    mutex_unlock(&s->mutex);
+    for (size_t i = 0; modes && i < argc && modes[i]; ++i) if (modes[i] == 't') pear_drop(c, argv[i]);
+    free(modes); return NULL;
 }
 PearValue *pear_function(PearContext *c, const char *name, size_t count, PearValue *const *captures) {
     PearValue *v = value_new(PEAR_FUNCTION);
@@ -1328,6 +1767,7 @@ static void resource_drop(PearContext *c, Resource *r) {
         }
     }
 #endif
+    std_resource_drop(r);
     pear_drop(c, r->value); free(r->used); free(r->regex); mutex_free(&r->mutex); free(r);
 }
 static Resource *get_resource(PearContext *c, const PearValue *v, enum ResourceKind kind) {
@@ -1383,9 +1823,33 @@ static unsigned json_hex(Json *j) {
     }
     return n;
 }
+static size_t utf8_encode(char *text, unsigned code) {
+    if (code < 0x80) { text[0] = (char)code; return 1; }
+    size_t size = code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    for (size_t i = size; --i; code >>= 6) text[i] = (char)(0x80 | (code & 63));
+    text[0] = (char)((0xf00 >> size) | code);
+    return size;
+}
+/* Running out of memory is a failure, not invalid JSON. */
+static PearValue *json_made(Json *j, PearValue *v) {
+    if (!v) pear_fail(j->context, "out of memory");
+    return v;
+}
 static PearValue *json_string(Json *j) {
     if (j->p == j->end || *j->p++ != '"') { j->invalid = 1; return NULL; }
-    char *text = allocate(j->context, (size_t)(j->end - j->p) + 1, 1);
+    /* Text without escapes is copied in one step. */
+    const char *close = j->p;
+    while (close < j->end && *close != '"' && *close != '\\' && (unsigned char)*close >= 0x20) ++close;
+    if (close < j->end && *close == '"') {
+        size_t n = (size_t)(close - j->p), scalars;
+        const char *text = j->p;
+        j->p = close + 1;
+        if (utf8_count(text, n, &scalars)) return json_made(j, text_copy(PEAR_STRING, text, n, scalars));
+        j->invalid = 1; return NULL;
+    }
+    /* Escapes never decode to more bytes than they use. */
+    while (close < j->end && *close != '"') close += *close == '\\' && j->end - close > 1 ? 2 : 1;
+    char *text = allocate(j->context, (size_t)(close - j->p) + 1, 1);
     if (!text) { j->invalid = 1; return NULL; }
     size_t n = 0;
     int closed = 0;
@@ -1411,29 +1875,24 @@ static PearValue *json_string(Json *j) {
                     if (low < 0xdc00 || low > 0xdfff) { j->invalid = 1; break; }
                     code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
                 } else if (code >= 0xdc00 && code <= 0xdfff) { j->invalid = 1; break; }
-                if (code < 0x80) text[n++] = (char)code;
-                else if (code < 0x800) { text[n++] = (char)(0xc0 | (code >> 6)); text[n++] = (char)(0x80 | (code & 63)); }
-                else if (code < 0x10000) {
-                    text[n++] = (char)(0xe0 | (code >> 12)); text[n++] = (char)(0x80 | ((code >> 6) & 63)); text[n++] = (char)(0x80 | (code & 63));
-                } else {
-                    text[n++] = (char)(0xf0 | (code >> 18)); text[n++] = (char)(0x80 | ((code >> 12) & 63));
-                    text[n++] = (char)(0x80 | ((code >> 6) & 63)); text[n++] = (char)(0x80 | (code & 63));
-                }
+                n += utf8_encode(text + n, code);
                 break;
             }
             default: j->invalid = 1; break;
         }
     }
+    size_t scalars;
     PearValue *v = closed && !j->invalid ? pear_string(text, n) : NULL;
-    if (!v) j->invalid = 1;
+    if (!v) {
+        if (closed && !j->invalid && utf8_count(text, n, &scalars)) pear_fail(j->context, "out of memory");
+        j->invalid = 1;
+    }
     free(text); return v;
 }
 static int append_owned(PearContext *c, PearValue *list, PearValue *item) {
-    size_t count = list->as.sequence.count;
-    if (count >= SIZE_MAX / sizeof(PearValue *) - 1) { pear_drop(c, item); pear_fail(c, "container too large"); return 0; }
-    PearValue **items = realloc(list->as.sequence.items, (count + 1) * sizeof(PearValue *));
-    if (!items) { pear_drop(c, item); pear_fail(c, "out of memory"); return 0; }
-    list->as.sequence.items = items; items[count] = item; list->as.sequence.count++; return 1;
+    if (!item) { pear_fail(c, "out of memory"); return 0; }
+    if (!reserve_one(c, list)) { pear_drop(c, item); return 0; }
+    list->as.sequence.items[list->as.sequence.count++] = item; return 1;
 }
 static PearValue *json_value(Json *j) {
     json_space(j);
@@ -1442,7 +1901,7 @@ static PearValue *json_value(Json *j) {
     if (*j->p == '"') v = json_string(j);
     else if (*j->p == '[' || *j->p == '{') {
         int map = *j->p++ == '{'; char end = map ? '}' : ']';
-        v = map ? pear_map(j->context, 0, NULL, NULL) : pear_sequence(j->context, PEAR_LIST, 0, NULL);
+        v = json_made(j, map ? pear_map(j->context, 0, NULL, NULL) : pear_sequence(j->context, PEAR_LIST, 0, NULL));
         json_space(j);
         if (j->p < j->end && *j->p == end) ++j->p;
         else while (v && !j->invalid) {
@@ -1454,9 +1913,9 @@ static PearValue *json_value(Json *j) {
             PearValue *item = j->invalid ? NULL : json_value(j);
             if (!item) j->invalid = 1;
             else if (map) {
-                if (map_find(v, key) != SIZE_MAX) j->invalid = 1;
-                else pear_set_index(j->context, v, key, item);
-                pear_drop(j->context, item);
+                uint32_t hash = 0;
+                if (map_locate(v, key, &hash) != SIZE_MAX) { pear_drop(j->context, item); j->invalid = 1; }
+                else { if (!map_append_owned(j->context, v, key, item, hash)) j->invalid = 1; key = NULL; }
             } else if (!append_owned(j->context, v, item)) j->invalid = 1;
             pear_drop(j->context, key);
             json_space(j);
@@ -1464,9 +1923,9 @@ static PearValue *json_value(Json *j) {
             if (*j->p == end) { ++j->p; break; }
             if (*j->p++ != ',') j->invalid = 1;
         }
-    } else if (j->end - j->p >= 4 && !memcmp(j->p, "true", 4)) { j->p += 4; v = pear_bool(1); }
-    else if (j->end - j->p >= 5 && !memcmp(j->p, "false", 5)) { j->p += 5; v = pear_bool(0); }
-    else if (j->end - j->p >= 4 && !memcmp(j->p, "null", 4)) { j->p += 4; v = pear_unit(); }
+    } else if (j->end - j->p >= 4 && !memcmp(j->p, "true", 4)) { j->p += 4; v = json_made(j, pear_bool(1)); }
+    else if (j->end - j->p >= 5 && !memcmp(j->p, "false", 5)) { j->p += 5; v = json_made(j, pear_bool(0)); }
+    else if (j->end - j->p >= 4 && !memcmp(j->p, "null", 4)) { j->p += 4; v = json_made(j, pear_unit()); }
     else {
         const char *start = j->p;
         if (j->p < j->end && *j->p == '-') ++j->p;
@@ -1487,12 +1946,12 @@ static PearValue *json_value(Json *j) {
         }
         if (!j->invalid) {
             char *number = copy_string(start, (size_t)(j->p - start));
-            if (!number) j->invalid = 1;
+            if (!number) { pear_fail(j->context, "out of memory"); j->invalid = 1; }
             else {
                 errno = 0;
-                if (floating) { double n = strtod(number, NULL); if (isfinite(n) && errno != ERANGE) v = pear_float(n); }
-                else if (*number == '-') { int64_t n = strtoll(number, NULL, 10); if (errno != ERANGE) v = pear_int(n); }
-                else { uint64_t n = strtoull(number, NULL, 10); if (errno != ERANGE) v = n <= INT64_MAX ? pear_int((int64_t)n) : pear_nat(n); }
+                if (floating) { double n = strtod(number, NULL); if (isfinite(n)) v = json_made(j, pear_float(n)); }
+                else if (*number == '-') { int64_t n = strtoll(number, NULL, 10); if (errno != ERANGE) v = json_made(j, pear_int(n)); }
+                else { uint64_t n = strtoull(number, NULL, 10); if (errno != ERANGE) v = json_made(j, n <= INT64_MAX ? pear_int((int64_t)n) : pear_nat(n)); }
                 free(number);
             }
         }
@@ -1528,7 +1987,7 @@ static int typed_accepts(PearContext *c, const PearValue *v, const PearType *t, 
     if (t->kind == PEAR_TYPE_UNION) {
         size_t matches = 0;
         for (size_t i = 0; i < t->count; ++i) matches += typed_accepts(c, v, t->children[i], replay, depth + 1);
-        return replay ? matches == 1 : matches != 0;
+        return replay && !t->name ? matches == 1 : matches != 0;
     }
     if (t->kind == PEAR_TYPE_REFINEMENT) {
         if (t->count != 1 || !t->refinement_check || !typed_accepts(c, v, t->children[0], replay, depth + 1)) return 0;
@@ -1605,6 +2064,10 @@ static int typed_accepts(PearContext *c, const PearValue *v, const PearType *t, 
             case RESOURCE_SOCKET: return !strcmp(t->name, "std.net.Socket");
             case RESOURCE_WINDOW: return !strcmp(t->name, "std.desktop.Window");
             case RESOURCE_REGEX: return !strcmp(t->name, "std.regex.Regex");
+            case RESOURCE_SECRET: return !strcmp(t->name, "std.secret.Secret");
+            case RESOURCE_BUILDER: return !strcmp(t->name, "std.builder.Builder");
+            case RESOURCE_READER: return !strcmp(t->name, "std.stream.Reader");
+            case RESOURCE_WRITER: return !strcmp(t->name, "std.stream.Writer");
         }
     }
     return t->kind == PEAR_TYPE_FUNCTION || t->kind == PEAR_TYPE_TASK;
@@ -1860,7 +2323,7 @@ static PearValue *effect_dispatch(PearContext *c, const char *effect, const char
         }
         pear_fail(c, "provider does not implement this effect"); return NULL;
     }
-    if (!strcmp(effect, "std.files.Files")) return files_call(c, operation, count, args);
+    if (USES(FILES) && !strcmp(effect, "std.files.Files")) return files_call(c, operation, count, args);
     pear_fail(c, "effect has no provider"); return NULL;
 }
 static void json_write_text(FILE *file, const char *text, size_t count) {
@@ -1879,7 +2342,14 @@ static void json_write(FILE *file, const PearValue *v) {
         case PEAR_BOOL: fputs(v->as.boolean ? "true" : "false", file); break;
         case PEAR_INT: fprintf(file, "%" PRId64, v->as.integer); break;
         case PEAR_NAT: fprintf(file, "%" PRIu64, v->as.natural); break;
-        case PEAR_FLOAT: fprintf(file, "%.17g", v->as.floating); break;
+        case PEAR_FLOAT: {
+            char text[40];
+            snprintf(text, sizeof(text), "%.17g", v->as.floating);
+            fputs(text, file);
+            /* Keep the fraction so a replayed JSON value stays a float. */
+            if (!strpbrk(text, ".en")) fputs(".0", file);
+            break;
+        }
         case PEAR_STRING: json_write_text(file, v->as.text.bytes, v->as.text.size); break;
         case PEAR_LIST: case PEAR_TUPLE: case PEAR_MAP:
             fputc(v->tag == PEAR_MAP ? '{' : '[', file);
@@ -2075,9 +2545,16 @@ PearValue *pear_spawn(PearContext *c, PearTaskGroup *g, const char *name, size_t
     char *modes = NULL;
     resolve(c, name, &modes);
     size_t mode_count = modes ? strlen(modes) : 0;
-    if (!g || g->owner != c || g != c->groups || mode_count != argc || atomic_load(&g->cancelled)) {
+    if (!g || g->owner != c || g != c->groups || mode_count != argc) {
         for (size_t i = 0; modes && i < argc && i < mode_count; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
         free(modes); pear_fail(c, "spawn requires an active scope and registered parameter modes"); return NULL;
+    }
+    if (atomic_load(&g->cancelled)) {
+        for (size_t i = 0; i < argc; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
+        free(modes);
+        /* An earlier task already failed. Leaving the scope reports that failure. */
+        if (!pear_context_failed(c)) { pear_fail(c, "task cancelled"); c->cancellation_fault = 1; }
+        return NULL;
     }
 #if defined(__wasm__)
     for (size_t i = 0; i < argc; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
@@ -2264,7 +2741,13 @@ static void print_value(FILE *stream, const PearValue *v) {
             fputc('}', stream); break;
         case PEAR_RESULT: fputs(v->as.result.ok ? "Ok(" : "Err(", stream); print_value(stream, v->as.result.value); fputc(')', stream); break;
         case PEAR_FUNCTION: fprintf(stream, "<function %s>", v->as.function.name); break;
-        case PEAR_RESOURCE: fputs("<resource>", stream); break;
+        case PEAR_RESOURCE:
+            if (v->as.resource->kind == RESOURCE_SECRET) {
+                size_t size;
+                const char *label = secret_label(v->as.resource, &size);
+                fwrite(label, 1, size, stream);
+            } else fputs("<resource>", stream);
+            break;
         case PEAR_TASK: fputs("<task>", stream); break;
     }
 }
@@ -2279,17 +2762,17 @@ static PearValue *replace_first(PearContext *c, size_t count, PearValue *const *
     for (size_t i = 0; i < 3; ++i) if (!require(c, args[i], PEAR_STRING)) return NULL;
     const char *source = args[0]->as.text.bytes, *search = args[1]->as.text.bytes;
     size_t n = args[0]->as.text.size, search_n = args[1]->as.text.size, replace_n = args[2]->as.text.size;
-    size_t found = SIZE_MAX;
-    if (search_n <= n) for (size_t i = 0; i <= n - search_n; ++i)
-        if (!memcmp(source + i, search, search_n)) { found = i; break; }
-    if (found == SIZE_MAX) return pear_clone(c, args[0]);
+    const char *match = memmem(source, n, search, search_n);
+    if (!match) return pear_clone(c, args[0]);
+    size_t found = (size_t)(match - source);
     if (replace_n > SIZE_MAX - (n - search_n) - 1) return arithmetic_error(c);
     size_t total = n - search_n + replace_n;
-    char *text = allocate(c, total + 1, 1);
-    if (!text) return NULL;
+    PearValue *v = text_new(PEAR_STRING, total, args[0]->as.text.count - args[1]->as.text.count + args[2]->as.text.count);
+    if (!v) { pear_fail(c, "out of memory"); return NULL; }
+    char *text = v->as.text.bytes;
     memcpy(text, source, found); memcpy(text + found, args[2]->as.text.bytes, replace_n);
     memcpy(text + found + replace_n, source + found + search_n, n - found - search_n);
-    PearValue *v = pear_string(text, total); free(text); return v;
+    return v;
 }
 static PearValue *primitive_value(PearContext *c, PearValue *value) {
     if (!value) pear_fail(c, "out of memory");
@@ -2351,14 +2834,15 @@ static PearValue *primitive_split(PearContext *c, const PearValue *text, const P
     if (!width) return primitive_data_error(c, "split separator must not be empty");
     PearValue *list = primitive_value(c, pear_sequence(c, PEAR_LIST, 0, NULL));
     if (!list) return NULL;
-    for (size_t i = 0; width <= n && i <= n - width;) {
-        if (memcmp(text->as.text.bytes + i, separator->as.text.bytes, width)) { ++i; continue; }
-        PearValue *part = primitive_value(c, pear_string(text->as.text.bytes + begin, i - begin));
+    const char *source = text->as.text.bytes;
+    for (;;) {
+        const char *match = memmem(source + begin, n - begin, separator->as.text.bytes, width);
+        size_t end = match ? (size_t)(match - source) : n;
+        PearValue *part = primitive_value(c, text_slice(text, begin, end - begin));
         if (!part || !append_owned(c, list, part)) { pear_drop(c, list); return NULL; }
-        begin = i += width;
+        if (!match) break;
+        begin = end + width;
     }
-    PearValue *part = primitive_value(c, pear_string(text->as.text.bytes + begin, n - begin));
-    if (!part || !append_owned(c, list, part)) { pear_drop(c, list); return NULL; }
     return primitive_result(c, 1, list);
 }
 static PearValue *primitive_string(PearContext *c, const char *op, size_t count, PearValue *const *args) {
@@ -2380,32 +2864,33 @@ static PearValue *primitive_string(PearContext *c, const char *op, size_t count,
         if (!n || !repetitions) return primitive_result(c, 1, pear_string("", 0));
         if (repetitions > (SIZE_MAX - 1) / n) return primitive_data_error(c, "repeated text is too large");
         size_t total = n * (size_t)repetitions;
-        char *buffer = allocate(c, total + 1, 1);
-        if (!buffer) return NULL;
+        PearValue *value = primitive_value(c, text_new(PEAR_STRING, total, args[0]->as.text.count * (size_t)repetitions));
+        if (!value) return NULL;
+        char *buffer = value->as.text.bytes;
         memcpy(buffer, text, n);
         for (size_t written = n; written < total;) {
             size_t chunk = written < total - written ? written : total - written;
             memcpy(buffer + written, buffer, chunk); written += chunk;
         }
-        PearValue *value = primitive_value(c, pear_string(buffer, total)); free(buffer);
-        return value ? primitive_result(c, 1, value) : NULL;
+        return primitive_result(c, 1, value);
     }
     if (!strcmp(op, "trim")) {
         size_t begin = 0, end = n;
         while (begin < end && ascii_space((unsigned char)text[begin])) ++begin;
         while (end > begin && ascii_space((unsigned char)text[end - 1])) --end;
-        return primitive_value(c, pear_string(text + begin, end - begin));
+        return primitive_value(c, text_slice(args[0], begin, end - begin));
     }
     int lower = !strcmp(op, "ascii_lowercase"), upper = !strcmp(op, "ascii_uppercase");
     if (!lower && !upper) { pear_fail(c, "unknown String primitive"); return NULL; }
-    char *buffer = allocate(c, n + 1, 1);
-    if (!buffer) return NULL;
+    PearValue *value = primitive_value(c, text_new(PEAR_STRING, n, args[0]->as.text.count));
+    if (!value) return NULL;
+    char *buffer = value->as.text.bytes;
     for (size_t i = 0; i < n; ++i) {
         unsigned char byte = (unsigned char)text[i];
         buffer[i] = (char)(lower && byte >= 'A' && byte <= 'Z' ? byte + ('a' - 'A') :
             upper && byte >= 'a' && byte <= 'z' ? byte - ('a' - 'A') : byte);
     }
-    PearValue *value = primitive_value(c, pear_string(buffer, n)); free(buffer); return value;
+    return value;
 }
 static PearValue *maths_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     int pair = !strcmp(op, "min") || !strcmp(op, "max") || !strcmp(op, "pow");
@@ -2435,20 +2920,53 @@ static PearValue *maths_call(PearContext *c, const char *op, size_t count, PearV
     return isfinite(result) && errno != EDOM && errno != ERANGE ? pear_result(1, pear_float(result)) :
         error_result(c, "std.maths.MathError", "numeric domain or range error");
 }
+/* Stable merge sort. A pass only reads from, so when a comparison fails every
+   item is still there exactly once and the caller can drop the list. */
+static int sort_items(PearContext *c, PearValue **items, size_t count) {
+    if (count < 2) return 1;
+    PearValue **spare = allocate(c, count, sizeof(*spare));
+    if (!spare) return 0;
+    PearValue **from = items, **to = spare;
+    int valid = 1;
+    for (size_t width = 1; valid && width < count; width = width > count / 2 ? count : width * 2) {
+        for (size_t begin = 0; valid && begin < count;) {
+            size_t middle = width < count - begin ? begin + width : count;
+            size_t end = width < count - middle ? middle + width : count;
+            size_t left = begin, right = middle, out = begin;
+            if (middle < end && compare(from[middle - 1], from[middle], &valid) > 0)
+                while (valid && left < middle && right < end)
+                    to[out++] = compare(from[left], from[right], &valid) <= 0 ? from[left++] : from[right++];
+            memcpy(to + out, from + left, (middle - left) * sizeof(*to)); out += middle - left;
+            memcpy(to + out, from + right, (end - right) * sizeof(*to));
+            begin = end;
+        }
+        if (valid) { PearValue **sorted = to; to = from; from = sorted; }
+    }
+    if (from != items) memcpy(items, from, count * sizeof(*items));
+    free(spare);
+    if (!valid) pear_fail(c, "sort requires ordered elements");
+    return valid;
+}
 static PearValue *data_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     if (!strcmp(op, "list") || !strcmp(op, "map") || !strcmp(op, "set")) {
         if (!arity(c, count, 0)) return NULL;
         return !strcmp(op, "map") ? pear_map(c, 0, NULL, NULL) : pear_sequence(c, !strcmp(op, "list") ? PEAR_LIST : PEAR_SET, 0, NULL);
     }
-    size_t expected = !strcmp(op, "range") || !strcmp(op, "get") || !strcmp(op, "contains") ? 2 : !strcmp(op, "put") ? 3 : 1;
+    size_t expected = !strcmp(op, "range") || !strcmp(op, "get") || !strcmp(op, "append") || !strcmp(op, "contains") ? 2 : !strcmp(op, "put") ? 3 : 1;
     if (!arity(c, count, expected)) return NULL;
     if (!strcmp(op, "bytes")) {
         if (!require(c, args[0], PEAR_STRING)) return NULL;
-        return pear_bytes((const uint8_t *)args[0]->as.text.bytes, args[0]->as.text.size);
+        return text_share(PEAR_BYTES, args[0], args[0]->as.text.size);
+    }
+    if (!strcmp(op, "append")) {
+        if (!arity(c, count, 2) || !mutable(c, args[0]) || !require(c, args[0], PEAR_LIST)) return NULL;
+        PearValue *item = pear_clone(c, args[1]);
+        return item && append_owned(c, args[0], item) ? pear_unit() : NULL;
     }
     if (!strcmp(op, "text")) {
         if (!require(c, args[0], PEAR_BYTES)) return NULL;
-        PearValue *text = pear_string(args[0]->as.text.bytes, args[0]->as.text.size);
+        size_t scalars;
+        PearValue *text = utf8_count(args[0]->as.text.bytes, args[0]->as.text.size, &scalars) ? text_share(PEAR_STRING, args[0], scalars) : NULL;
         return text ? pear_result(1, text) : error_result(c, "std.data.DataError", "bytes are not valid UTF-8");
     }
     if (!strcmp(op, "range")) {
@@ -2476,16 +2994,7 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
         if (!require(c, args[0], PEAR_LIST)) return NULL;
         PearValue *list = pear_clone(c, args[0]); thaw(list);
         if (!list) return NULL;
-        for (size_t i = 1; i < list->as.sequence.count; ++i) {
-            PearValue *item = list->as.sequence.items[i]; size_t j = i;
-            while (j) {
-                int valid; int order = compare(list->as.sequence.items[j - 1], item, &valid);
-                if (!valid) { list->as.sequence.items[j] = item; pear_drop(c, list); pear_fail(c, "sort requires ordered elements"); return NULL; }
-                if (order <= 0) break;
-                list->as.sequence.items[j] = list->as.sequence.items[j - 1]; --j;
-            }
-            list->as.sequence.items[j] = item;
-        }
+        if (!sort_items(c, list->as.sequence.items, list->as.sequence.count)) { pear_drop(c, list); return NULL; }
         return list;
     }
     if (!strcmp(op, "iterator")) {
@@ -2511,6 +3020,7 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
 #include "pear_captures.c"
 #include "pear_process.c"
 #include "pear_cli.c"
+#include "pear_std.c"
 
 static PearValue *terminal_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     const char *type = "std.terminal.TerminalError";
@@ -2970,6 +3480,9 @@ static PearValue *concurrency_call(PearContext *c, const char *op, size_t count,
 }
 PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValue *const *args) {
     if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return NULL; }
+    /* Hot collection and text primitives go first; no other name has these prefixes. */
+    if (USES(DATA) && !strncmp(name, "std.data.", 9)) return data_call(c, name + 9, count, args);
+    if (USES(STRING) && !strncmp(name, "pear.runtime.string.", 20)) return primitive_string(c, name + 20, count, args);
     if (!strcmp(name, "print") || !strcmp(name, "log")) {
         if (!arity(c, count, 1)) return NULL;
         mutex_lock(&c->shared->mutex);
@@ -2983,10 +3496,11 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (!strcmp(name, "Replay")) return arity(c, count, 1) ? replay_open(c, args[0]) : NULL;
     if (!strcmp(name, "pear.runtime.cli.args"))
         return arity(c, count, 0) ? pear_sequence(c, PEAR_LIST, c->shared->argument_count, c->shared->arguments) : NULL;
-    if (!strncmp(name, "std.cli.", 8)) return cli_call(c, name + 8, count, args);
-    if (!strcmp(name, "std.native.call")) return native_call(c, count, args);
-    if (!strcmp(name, "std.process.run")) return process_run(c, count, args);
-    if (!strncmp(name, "std.terminal.", 13)) return terminal_call(c, name + 13, count, args);
+    if (USES(CLI) && (!strcmp(name, "std.cli.write_stdout") || !strcmp(name, "std.cli.write_stderr"))) return cli_write(c, name + 8, count, args);
+    if (USES(CLI) && !strncmp(name, "std.cli.", 8)) return cli_call(c, name + 8, count, args);
+    if (USES(NATIVE) && !strcmp(name, "std.native.call")) return native_call(c, count, args);
+    if (USES(PROCESS) && !strcmp(name, "std.process.run")) return process_run(c, count, args);
+    if (USES(TERMINAL) && !strncmp(name, "std.terminal.", 13)) return terminal_call(c, name + 13, count, args);
     if (!strncmp(name, "std.desktop.", 12)) {
 #ifdef PEAR_DESKTOP
         return desktop_call(c, name + 12, count, args);
@@ -2995,19 +3509,24 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
 #endif
     }
     if (!strcmp(name, "String.replace") || !strcmp(name, "string_replace_first")) return replace_first(c, count, args);
-    if (!strcmp(name, "String.bytes")) return data_call(c, "bytes", count, args);
-    if (!strncmp(name, "pear.runtime.string.", 20)) return primitive_string(c, name + 20, count, args);
-    if (!strncmp(name, "pear.runtime.convert.", 21)) return primitive_convert(c, name + 21, count, args);
+    if (USES(UNICODE) && (!strncmp(name, "String.from_codepoint", 21) || !strncmp(name, "String.codepoint", 16) || !strcmp(name, "Bytes.from_list")))
+        return unicode_call(c, name, count, args);
+    if (USES(SECRET) && !strncmp(name, "std.secret.", 11)) return secret_call(c, name + 11, count, args);
+    if (USES(ENV) && !strncmp(name, "std.env.", 8)) return env_call(c, name + 8, count, args);
+    if (USES(BUILDER) && !strncmp(name, "std.builder.", 12)) return builder_call(c, name + 12, count, args);
+    if (USES(JSON) && !strncmp(name, "std.json.", 9)) return json_call(c, name + 9, count, args);
+    if (USES(STREAM) && !strncmp(name, "std.stream.", 11)) return stream_call(c, name + 11, count, args);
+    if (USES(DATA) && !strcmp(name, "String.bytes")) return data_call(c, "bytes", count, args);
+    if (USES(CONVERT) && !strncmp(name, "pear.runtime.convert.", 21)) return primitive_convert(c, name + 21, count, args);
     if (!strncmp(name, "std.files.Files.", 16)) return pear_effect_call(c, "std.files.Files", name + 16, count, args);
     if (!strncmp(name, "std.files.", 10)) return pear_effect_call(c, "std.files.Files", name + 10, count, args);
-    if (!strncmp(name, "std.maths.", 10)) return maths_call(c, name + 10, count, args);
-    if (!strncmp(name, "std.data.", 9)) return data_call(c, name + 9, count, args);
-    if (!strcmp(name, "std.regex.compile")) return regex_compile(c, count, args);
-    if (!strcmp(name, "std.regex.is_match")) return regex_is_match(c, count, args);
-    if (!strcmp(name, "std.regex.captures")) return regex_captures(c, count, args);
-    if (!strncmp(name, "std.temporal.", 13)) return temporal_call(c, name + 13, count, args);
-    if (!strncmp(name, "std.net.", 8)) return net_call(c, name + 8, count, args);
-    if (!strncmp(name, "std.crypto.", 11)) return crypto_call(c, name + 11, count, args);
-    if (!strncmp(name, "std.concurrency.", 16)) return concurrency_call(c, name + 16, count, args);
+    if (USES(MATHS) && !strncmp(name, "std.maths.", 10)) return maths_call(c, name + 10, count, args);
+    if (USES(REGEX) && !strcmp(name, "std.regex.compile")) return regex_compile(c, count, args);
+    if (USES(REGEX) && !strcmp(name, "std.regex.is_match")) return regex_is_match(c, count, args);
+    if (USES(REGEX) && !strcmp(name, "std.regex.captures")) return regex_captures(c, count, args);
+    if (USES(TEMPORAL) && !strncmp(name, "std.temporal.", 13)) return temporal_call(c, name + 13, count, args);
+    if (USES(NET) && !strncmp(name, "std.net.", 8)) return net_call(c, name + 8, count, args);
+    if (USES(CRYPTO) && !strncmp(name, "std.crypto.", 11)) return crypto_call(c, name + 11, count, args);
+    if (USES(CONCURRENCY) && !strncmp(name, "std.concurrency.", 16)) return concurrency_call(c, name + 16, count, args);
     pear_fail(c, "unknown native function or builtin"); return NULL;
 }

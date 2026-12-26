@@ -15,7 +15,7 @@ Pear infers the type from the initial value. Add `: Type` to specify it.
 
 | Type | Example | Use |
 | --- | --- | --- |
-| `Nat` | `42`, `42n`, `1_000` | Counts and indices, from 0 to 2⁶⁴ − 1. |
+| `Nat` | `42`, `42n`, `1_000`, `0xFF` | Counts and indices, from 0 to 2⁶⁴ − 1. |
 | `Int` | `-3`, `let year: Int = 2026` | Signed integers, from −2⁶³ to 2⁶³ − 1. |
 | `Float` | `1.25`, `2.5e-3` | Approximate numbers with 64-bit floating point. |
 | `Bool` | `true`, `false` | Conditions. |
@@ -23,7 +23,8 @@ Pear infers the type from the initial value. Add `: Type` to specify it.
 | `Bytes` | `"pear".bytes()` | Binary data, such as a file payload. |
 | `Unit` | `()` | No useful result, for example after `log`. |
 
-Use decimal digits. Put `_` only between digits.
+Use decimal digits, or `0x` and hexadecimal digits for a whole number.
+For example, `0x1F350` equals `127824`. Put `_` only between digits.
 Pear normally infers `Nat` for a nonnegative integer literal.
 Use an `Int` annotation before you subtract if the result can be negative.
 Use a [refinement](language.md#07-refinement-types-and-results) for a smaller range.
@@ -143,7 +144,7 @@ match (true, false) {
 ## Repeat work
 
 - Use `repeat n` for a known count. `repeat 0` skips the block.
-- Use `for item in items` to visit each item.
+- Use `for item in items` to visit each item of a list, set, map, string or `Bytes`.
 - Use `while condition` if the next step depends on the last result.
   Pear tests the condition before each iteration.
 - Use `continue` to skip the rest of one iteration. Use `break` to leave the loop.
@@ -160,8 +161,19 @@ for n in data.range(1, 10) {
 log(total)  // 4, from 1 + 3
 ```
 
-`range(1, 10)` builds a list of integers from 1 through 9.
-Use `repeat` instead if you need only the count.
+`range(1, 10)` gives the integers from 1 through 9. A `for` loop directly over
+`range` counts without building a list, so a large range uses no extra memory.
+Elsewhere, `range` builds a list. Use `repeat` if you need only the count.
+
+A map gives each key with its value. `Bytes` gives each byte as a `Nat`.
+
+```pear
+for (name, count) in {"pear": 3, "plum": 4} {
+  log(name + ": " + count.to_string())
+}
+for byte in "Hi".bytes() { log(byte) }  // 72, then 105
+```
+
 Use an iterator to read a list in separate steps. It holds an independent
 copy. `next` changes the iterator, so it needs `mut`.
 
@@ -207,8 +219,7 @@ match data.get(stock, "fig") {
 
 `put` replaces an existing value for the same key.
 `keys` gives the keys in insertion order.
-Iterate over `data.keys(stock)`. Direct iteration over a map with string
-keys can pass `check` but fail at run time.
+Use `for (key, value) in stock` to visit both without a second lookup.
 Use `data.get` if the key can be absent. `stock["fig"]` stops this script.
 
 ```pear
