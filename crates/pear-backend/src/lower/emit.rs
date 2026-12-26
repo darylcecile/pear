@@ -12,6 +12,8 @@ enum Owner {
     Fresh,
     /// A local that holds a `PearScalar` instead of a boxed value.
     Scalar,
+    /// A nonescaping scalar Result; code is its payload and tag is its Ok flag.
+    Compact(String),
 }
 
 #[derive(Clone)]
@@ -80,6 +82,7 @@ struct Emitter<'a, 'b> {
     boundaries: boundary::Descriptors,
     abi: Abi,
     boxed: BTreeSet<String>,
+    compact_names: BTreeSet<String>,
     lazy: bool,
     direct: BTreeSet<String>,
 }
@@ -114,6 +117,46 @@ fn operator(name: &str) -> Result<(&'static str, Option<&'static str>)> {
 
 fn compares(operator: &str) -> bool {
     ["==", "!=", "<", "<=", ">", ">=", "in"].contains(&operator)
+}
+
+fn compact_patterns(arms: &[MatchArm]) -> bool {
+    arms.iter().all(|arm| match &arm.pattern.kind {
+        PatternKind::Wildcard => true,
+        PatternKind::Variant { name, arguments } => {
+            matches!(name.as_str(), "Ok" | "Err")
+                && arguments.len() == 1
+                && matches!(
+                    arguments[0].kind,
+                    PatternKind::Name(_) | PatternKind::Wildcard
+                )
+        }
+        _ => false,
+    })
+}
+
+fn compact_result_names(body: &Block) -> BTreeSet<String> {
+    use super::analysis::{Node, walk_block};
+    let mut uses = BTreeMap::<String, usize>::new();
+    let mut matches = BTreeSet::new();
+    let mut captures = BTreeSet::new();
+    walk_block(body, false, &mut |node, _| {
+        if let Node::Expression(expression) = node {
+            match &expression.kind {
+                ExprKind::Name(name) => *uses.entry(name.clone()).or_default() += 1,
+                ExprKind::Match { value, arms } if compact_patterns(arms) => {
+                    if let ExprKind::Name(name) = &value.kind {
+                        matches.insert(name.clone());
+                    }
+                }
+                ExprKind::Lambda { .. } => {
+                    free_expr(expression, &BTreeSet::new(), &mut captures);
+                }
+                _ => {}
+            }
+        }
+    });
+    matches.retain(|name| uses.get(name) == Some(&1) && !captures.contains(name));
+    matches
 }
 
 fn identifier(code: &str) -> bool {
@@ -351,6 +394,12 @@ pub(super) fn emit(
         }) => catalog.boxed_names(body),
         _ => BTreeSet::new(),
     };
+    let compact_names = match &definition.body {
+        Body::Function(FunctionDecl {
+            body: Some(body), ..
+        }) => compact_result_names(body),
+        _ => BTreeSet::new(),
+    };
     let mut emitter = Emitter {
         catalog,
         definition,
@@ -365,6 +414,7 @@ pub(super) fn emit(
         boundaries: boundary::Descriptors::new(&definition.name),
         abi,
         boxed,
+        compact_names,
         lazy,
         direct: BTreeSet::new(),
     };
@@ -729,6 +779,7 @@ impl Emitter<'_, '_> {
             Owner::Borrow => format!("pear_clone(ctx,{})", value.code),
             Owner::Fresh => value.code.clone(),
             Owner::Scalar => format!("pear_box({})", value.code),
+            Owner::Compact(_) => unreachable!("compact Result cannot escape its match"),
         }
     }
 
@@ -2163,8 +2214,22 @@ impl Emitter<'_, '_> {
                     self.discard(value);
                 }
             }
-            StmtKind::Binding { pattern, value, .. } => {
+            StmtKind::Binding {
+                pattern,
+                value,
+                mutable,
+                ..
+            } => {
                 let source = value;
+                if let PatternKind::Name(name) = &pattern.kind
+                    && !global
+                    && !mutable
+                    && self.compact_names.contains(name)
+                    && let Some(value) = self.compact_if(source)?
+                {
+                    self.bind_name(name, value);
+                    return Ok(());
+                }
                 if let PatternKind::Name(name) = &pattern.kind
                     && !global
                     && self.catalog.scalar_expression(source)
@@ -2687,7 +2752,99 @@ impl Emitter<'_, '_> {
         })
     }
 
+    fn compact_constructor<'e>(&self, expression: &'e Expr) -> Option<(bool, &'e Expr)> {
+        let ExprKind::Call {
+            callee, arguments, ..
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let name = self.call_name(callee)?;
+        let [argument] = arguments.as_slice() else {
+            return None;
+        };
+        if !matches!(name.as_str(), "Ok" | "Err")
+            || argument.mode != Ownership::Ref
+            || !self.catalog.scalar_expression(&argument.value)
+        {
+            return None;
+        }
+        Some((name == "Ok", &argument.value))
+    }
+
+    fn compact_pure_scalar(&self, expression: &Expr) -> bool {
+        if !self.catalog.scalar_expression(expression) {
+            return false;
+        }
+        match &expression.kind {
+            ExprKind::Literal(_) | ExprKind::Name(_) => true,
+            ExprKind::Unary { operator, operand } => {
+                ["-", "not", "!"].contains(&operator.as_str()) && self.compact_pure_scalar(operand)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.compact_pure_scalar(left) && self.compact_pure_scalar(right)
+            }
+            _ => false,
+        }
+    }
+
+    fn compact_if(&mut self, expression: &Expr) -> Result<Option<Value>> {
+        let ExprKind::If {
+            condition,
+            then_block,
+            else_block: Some(other),
+        } = &expression.kind
+        else {
+            return Ok(None);
+        };
+        let [
+            Stmt {
+                kind: StmtKind::Expression(yes),
+                ..
+            },
+        ] = then_block.statements.as_slice()
+        else {
+            return Ok(None);
+        };
+        let [
+            Stmt {
+                kind: StmtKind::Expression(no),
+                ..
+            },
+        ] = other.statements.as_slice()
+        else {
+            return Ok(None);
+        };
+        let Some((yes_tag, yes)) = self.compact_constructor(yes) else {
+            return Ok(None);
+        };
+        let Some((no_tag, no)) = self.compact_constructor(no) else {
+            return Ok(None);
+        };
+        if yes_tag == no_tag || !self.compact_pure_scalar(yes) || !self.compact_pure_scalar(no) {
+            return Ok(None);
+        }
+        let tag = self.fresh("result_ok");
+        writeln!(self.declarations, "int {tag}=0;").unwrap();
+        let payload = self.scalar_variable();
+        let condition = self.condition(condition)?;
+        self.line(format!("if({condition}){{"));
+        let value = self.scalar(yes)?;
+        self.store_scalar(&payload, &value);
+        self.line(format!("{tag}={};", i32::from(yes_tag)));
+        self.line("}else{");
+        let value = self.scalar(no)?;
+        self.store_scalar(&payload, &value);
+        self.line(format!("{tag}={};", i32::from(no_tag)));
+        self.line("}");
+        Ok(Some(Value {
+            code: payload,
+            owner: Owner::Compact(tag),
+        }))
+    }
+
     fn match_arms(&mut self, expression: &Expr, arms: &[MatchArm], tail: &Tail) -> Result<()> {
+        let compact = self.compact_result(expression, arms)?;
         let unboxed = self.catalog.scalar_expression(expression)
             && arms.iter().all(|arm| {
                 matches!(
@@ -2703,7 +2860,12 @@ impl Emitter<'_, '_> {
                         )
                 )
             });
-        let value = if unboxed {
+        let value = if let Some((tag, payload, _)) = &compact {
+            Value {
+                code: payload.clone(),
+                owner: Owner::Compact(tag.clone()),
+            }
+        } else if unboxed {
             let value = self.scalar(expression)?;
             let code = if value.ready {
                 value.code
@@ -2719,8 +2881,22 @@ impl Emitter<'_, '_> {
         };
         let done = self.fresh("match_done");
         for arm in arms {
+            if let Some((_, _, Some(ok))) = &compact
+                && let PatternKind::Variant { name, .. } = &arm.pattern.kind
+                && (name == "Ok") != *ok
+            {
+                continue;
+            }
             let locals = self.locals.clone();
             let condition = match &arm.pattern.kind {
+                PatternKind::Variant { name, .. } if compact.is_some() => {
+                    format!(
+                        "({})=={}",
+                        compact.as_ref().unwrap().0,
+                        i32::from(name == "Ok")
+                    )
+                }
+                _ if compact.is_some() => "1".into(),
                 PatternKind::Literal(literal) if unboxed => format!(
                     "pear_scalar_equal(ctx,{},{}).as.natural",
                     value.code,
@@ -2740,11 +2916,23 @@ impl Emitter<'_, '_> {
                     },
                 );
             }
+            if compact.is_some()
+                && let PatternKind::Variant { arguments, .. } = &arm.pattern.kind
+                && let PatternKind::Name(binding) = &arguments[0].kind
+            {
+                self.bind_scalar(
+                    binding,
+                    &Scalar {
+                        code: value.code.clone(),
+                        ready: true,
+                    },
+                );
+            }
             if let Some(guard) = &arm.guard {
                 let guard = self.condition(guard)?;
                 self.line(format!("if({guard}){{"));
             }
-            if !unboxed {
+            if !unboxed && compact.is_none() {
                 self.match_bind(&arm.pattern, value.clone())?;
             }
             if let Tail::Value { result, frame } = tail {
@@ -2769,6 +2957,37 @@ impl Emitter<'_, '_> {
         self.line("pear_fail(ctx,\"checked match did not select an arm\");goto pear_exit;");
         self.line(format!("{done}:;"));
         Ok(())
+    }
+
+    /// Scalar constructors and proven nonescaping locals need no Result box.
+    fn compact_result(
+        &mut self,
+        expression: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<Option<(String, String, Option<bool>)>> {
+        if !compact_patterns(arms) {
+            return Ok(None);
+        }
+        let local = if let ExprKind::Name(name) = &expression.kind {
+            self.locals
+                .get(name)
+                .and_then(|local| match &local.value.owner {
+                    Owner::Compact(tag) => Some((tag.clone(), local.value.code.clone())),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        Ok(if let Some((tag, stored)) = local {
+            Some((tag, stored, None))
+        } else if let Some((ok, argument)) = self.compact_constructor(expression) {
+            let payload = self.scalar(argument)?;
+            let stored = self.scalar_variable();
+            self.store_scalar(&stored, &payload);
+            Some((i32::from(ok).to_string(), stored, Some(ok)))
+        } else {
+            None
+        })
     }
 
     fn match_bind(&mut self, pattern: &Pattern, value: Value) -> Result<()> {

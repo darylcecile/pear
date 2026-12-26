@@ -14,6 +14,43 @@ export class RefinementError {
 }
 
 export type Iterator[T] = runtime.Iterator[T]
+export type PackedInts = runtime.PackedInts
+export type PackedNats = runtime.PackedNats
+
+export fn packed_ints() -> PackedInts { runtime.packed_ints() }
+export fn packed_nats() -> PackedNats { runtime.packed_nats() }
+
+export fn push_int(mut items: PackedInts, value: Int) {
+  runtime.packed_ints_push(mut items, value)
+}
+
+export fn push_nat(mut items: PackedNats, value: Nat) {
+  runtime.packed_nats_push(mut items, value)
+}
+
+export fn set_int(mut items: PackedInts, index: Nat, value: Int) fails DataError {
+  try runtime.packed_ints_set(mut items, index, value)
+}
+
+export fn set_nat(mut items: PackedNats, index: Nat, value: Nat) fails DataError {
+  try runtime.packed_nats_set(mut items, index, value)
+}
+
+export prototype PackedInts {
+  fn size() -> Nat { runtime.packed_ints_size(self) }
+  fn get(index: Nat) -> Int fails DataError { try runtime.packed_ints_get(self, index) }
+  fn slice(begin: Nat, length: Nat) -> PackedInts fails DataError {
+    try runtime.packed_ints_slice(self, begin, length)
+  }
+}
+
+export prototype PackedNats {
+  fn size() -> Nat { runtime.packed_nats_size(self) }
+  fn get(index: Nat) -> Nat fails DataError { try runtime.packed_nats_get(self, index) }
+  fn slice(begin: Nat, length: Nat) -> PackedNats fails DataError {
+    try runtime.packed_nats_slice(self, begin, length)
+  }
+}
 
 export fn sort[T](items: List[T]) -> List[T] {
   runtime.sort(items)
@@ -69,6 +106,10 @@ export fn next[T](mut iterator: Iterator[T]) -> T fails EndOfIteration {
 
 export fn bytes(text: String) -> Bytes {
   text.bytes()
+}
+
+export fn slice_bytes(bytes: Bytes, begin: Nat, length: Nat) -> Bytes fails DataError {
+  try runtime.slice_bytes(bytes, begin, length)
 }
 
 export fn text(bytes: Bytes) -> String fails DataError {

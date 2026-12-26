@@ -10,7 +10,7 @@ fn unit(path: &str, text: &str) -> ModuleUnit {
     ModuleUnit { source, program }
 }
 
-fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &str) {
+fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &str) -> String {
     let program = pear_checker::check(entry, modules);
     assert!(program.is_ok(), "{:#?}", program.diagnostics);
     let result = CheckResult {
@@ -47,6 +47,7 @@ fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &
         },
     )
     .unwrap();
+    let generated = fs::read_to_string(artifact.generated_c.unwrap()).unwrap();
     let output = Command::new(artifact.path).output().unwrap();
     assert!(
         output.status.success(),
@@ -54,6 +55,200 @@ fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    fs::remove_dir_all(root).unwrap();
+    generated
+}
+
+#[test]
+fn immediately_matched_scalar_results_do_not_allocate_wrappers() {
+    let generated = execute(
+        unit(
+            "compact-result.pr",
+            r#"
+fn payload(n: Int) -> Int { log("payload"); n + 1 }
+fn choose(n: Int) -> Int {
+  match Ok(payload(n)) {
+    Ok(x) if x > 10 => x
+    Ok(x) => x * 2
+    Err(_) => n
+  }
+}
+fn failure() -> Nat {
+  match Err(7) {
+    Ok(_) => 0
+    Err(n) => n
+  }
+}
+fn branch(flag: Bool, n: Int, m: Int) -> Int {
+  let result = if flag { Ok(n) } else { Err(-m) }
+  match result {
+    Ok(value) if value > 0 => value
+    Err(value) => value
+    _ => n
+  }
+}
+log(choose(2))
+log(choose(11))
+log(failure())
+log(branch(true, 19, 23))
+log(branch(false, 19, 23))
+log(branch(true, -1, 23))
+"#,
+        ),
+        BTreeMap::new(),
+        "payload\n6\npayload\n12\n7\n19\n-23\n-1\n",
+    );
+    assert!(!generated.contains("pear_result("), "{generated}");
+}
+
+#[test]
+fn named_and_linear_results_keep_the_boxed_path() {
+    let generated = execute(
+        unit(
+            "boxed-result.pr",
+            r#"
+class Label {
+  construct(name: String) {}
+  destruct() { log(name) }
+}
+fn consume(take item: Label) {}
+fn boxed(flag: Bool, n: Int, m: Int) -> Int {
+  let result = if flag { Ok(n) } else { Err(m) }
+  match result { Ok(v) => log(v); Err(v) => log(v) }
+  match result { Ok(v) => v; Err(v) => v }
+}
+fn captured(flag: Bool, n: Int, m: Int) -> Int {
+  let result = if flag { Ok(n) } else { Err(m) }
+  let read = fn() -> Int { match result { Ok(v) => v; Err(v) => v } }
+  read()
+}
+fn observe(n: Int) -> Int { log("called"); n }
+fn side_effects(flag: Bool, n: Int) -> Int {
+  let result = if flag { Ok(observe(n)) } else { Err(n) }
+  match result { Ok(v) => v; Err(v) => -v }
+}
+fn local_owner(flag: Bool, n: Int) -> Int {
+  let outcome = if flag { let item = Label("local"); Ok(n) } else { Err(n) }
+  match outcome { Ok(v) => v; Err(v) => -v }
+}
+let number = Ok(7)
+match number { Ok(value) => log(value); Err(_) => log("unexpected") }
+match Ok(Label("released")) {
+  Ok(item) => consume(take item)
+  Err(_) => log("unexpected")
+}
+log(boxed(false, 8, 9))
+log(captured(true, 13, 14))
+log(side_effects(false, 3))
+log(side_effects(true, 4))
+log(local_owner(true, 5))
+"#,
+        ),
+        BTreeMap::new(),
+        "7\nreleased\n9\n9\n13\n-3\ncalled\n4\nlocal\n5\n",
+    );
+    assert!(generated.contains("pear_result("));
+}
+
+#[test]
+fn scalar_result_payload_overflow_still_fails() {
+    let entry = unit(
+        "compact-result-overflow.pr",
+        r#"
+fn add(left: Int, right: Int) -> Int {
+  let result = if left > 0 { Ok(left + right) } else { Err(left) }
+  match result { Ok(n) => n; Err(n) => n }
+}
+log(add(9223372036854775807, 1))
+"#,
+    );
+    let program = pear_checker::check(entry, BTreeMap::new());
+    assert!(program.is_ok(), "{:#?}", program.diagnostics);
+    let result = CheckResult {
+        program,
+        proofs: vec![],
+        diagnostics: vec![],
+        reused: vec![],
+        repeated: vec![],
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/backend-features")
+        .join(format!("{}-compact-overflow", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let options = BuildOptions {
+        target: Target::Jit,
+        cache_dir: root.join("cache"),
+        output: Some(root.join("program")),
+        ..Default::default()
+    };
+    let jit = pear_backend::run(&result, &[], &options).unwrap();
+    assert_ne!(jit.exit_code, 0);
+    assert!(
+        jit.stderr.to_lowercase().contains("overflow"),
+        "{}",
+        jit.stderr
+    );
+    let artifact = pear_backend::compile(
+        &result,
+        &BuildOptions {
+            target: Target::Native,
+            ..options
+        },
+    )
+    .unwrap();
+    let output = Command::new(artifact.path).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .to_lowercase()
+            .contains("overflow")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn compact_scalar_results_run_on_wasm() {
+    let entry = unit(
+        "compact-result-wasm.pr",
+        r#"
+fn choose(flag: Bool, yes: Int, no: Int) -> Int {
+  let result = if flag { Ok(yes) } else { Err(no) }
+  match result { Ok(value) => value; Err(value) => value }
+}
+log(choose(true, 12, 34))
+log(choose(false, 12, 34))
+"#,
+    );
+    let program = pear_checker::check(entry, BTreeMap::new());
+    assert!(program.is_ok(), "{:#?}", program.diagnostics);
+    let result = CheckResult {
+        program,
+        proofs: vec![],
+        diagnostics: vec![],
+        reused: vec![],
+        repeated: vec![],
+    };
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/backend-features")
+        .join(format!("{}-compact-wasm", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let options = BuildOptions {
+        target: Target::Wasm,
+        cache_dir: root.join("cache"),
+        output: Some(root.join("program.wasm")),
+        ..Default::default()
+    };
+    let artifact = pear_backend::compile(&result, &options).unwrap();
+    let generated = fs::read_to_string(artifact.generated_c.unwrap()).unwrap();
+    assert!(!generated.contains("pear_result("));
+    let host = std::env::var("PEAR_WASM_HOST").unwrap_or_else(|_| "wasmtime".into());
+    let output = Command::new(host).arg(artifact.path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "12\n34\n");
     fs::remove_dir_all(root).unwrap();
 }
 

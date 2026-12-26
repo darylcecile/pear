@@ -121,8 +121,19 @@ impl Descriptors {
                 ]);
                 "PEAR_TYPE_UNION"
             }
+            Type::Named(class, _) if class == "std.json.Cursor" => "PEAR_TYPE_JSON_CURSOR",
             Type::Named(class, _)
-                if ["std.secret.Secret", "std.regex.Regex"].contains(&class.as_str()) =>
+                if [
+                    "std.secret.Secret",
+                    "std.regex.Regex",
+                    "std.data.PackedInts",
+                    "std.data.PackedNats",
+                    "std.stream.StdoutWriter",
+                    "std.json.Document",
+                    "std.json.Parser",
+                    "std.concurrency.Pool",
+                ]
+                .contains(&class.as_str()) =>
             {
                 nominal = quoted(class);
                 "PEAR_TYPE_RESOURCE"

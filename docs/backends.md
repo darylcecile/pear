@@ -119,6 +119,8 @@ only when ownership transfers. Loop bodies release their temporary values on
 each iteration. Return, error, break and continue paths release active frames.
 Task groups join before their borrowed values are released. Provider scopes
 restore the previous provider after their owned values are released.
+Each execution context can reuse one empty frame. Reuse happens only after
+all drops finish. The context does not retain large spill arrays.
 
 Integer arithmetic is always checked. `runtime/pear_scalar.h` handles the common
 cases inline with overflow-checking builtins. All other cases go to the runtime,
@@ -127,6 +129,14 @@ which reports overflow and zero divisors. Generated code keeps `Bool`, `Int`,
 still check for cancellation and earlier failures. Tuple assignment evaluates
 all right-hand values before it changes a target. Methods use checker-selected
 symbols. Closures call compiled functions with captured values.
+
+An immediately matched `Ok` or `Err` with a scalar payload can stay unboxed
+when its arms use simple variant bindings or wildcards. An immutable local
+used only by one such match can also stay unboxed when initialized by an `if`
+whose two branches construct scalar `Ok` and `Err` values from simple scalar
+expressions. Payloads are evaluated once with normal checked arithmetic.
+Escaping results, calls returning results and other patterns keep the boxed
+runtime ABI.
 
 An implicit copy cannot duplicate an object with an observable destructor.
 Result extraction, owned constructor fields and task outcomes move the original

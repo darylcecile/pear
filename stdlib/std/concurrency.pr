@@ -6,7 +6,21 @@ export class ConcurrencyError {
 }
 
 export type Lock = runtime.Lock
+export type Pool = runtime.Pool
 export type Callback[T] = runtime.Callback[T]
+
+// Reuse a pool for synchronous, bounded batches.
+export fn pool(workers: Nat) -> Pool fails ConcurrencyError {
+  try runtime.pool(workers)
+}
+
+export fn batch(mut pool: Pool, input: List[Bytes], callback: fn(Bytes, Nat) -> Nat) -> List[Nat] fails ConcurrencyError {
+  try runtime.batch(mut pool, input, callback)
+}
+
+export fn batch_bytes(mut pool: Pool, input: List[Bytes], callback: fn(Bytes, Nat) -> Bytes) -> List[Bytes] fails ConcurrencyError {
+  try runtime.batch_bytes(mut pool, input, callback)
+}
 
 // Transparent forwarding preserves the caller's task group and capture loans.
 export fn thread[T](function: Callback[T]) -> Task[T] fails ConcurrencyError {

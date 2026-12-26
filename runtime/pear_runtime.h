@@ -19,7 +19,8 @@ typedef struct PearProviderScope PearProviderScope;
 typedef enum PearTag {
     PEAR_UNIT, PEAR_BOOL, PEAR_INT, PEAR_NAT, PEAR_FLOAT, PEAR_STRING,
     PEAR_BYTES, PEAR_TUPLE, PEAR_LIST, PEAR_MAP, PEAR_SET, PEAR_OBJECT,
-    PEAR_RESULT, PEAR_TASK, PEAR_RESOURCE, PEAR_FUNCTION
+    PEAR_RESULT, PEAR_TASK, PEAR_RESOURCE, PEAR_FUNCTION,
+    PEAR_JSON_CURSOR = 18 /* 16 and 17 are schema-only kinds. */
 } PearTag;
 
 /* Arguments are borrowed unless the registered signature marks one as take.
@@ -48,7 +49,8 @@ typedef enum PearTypeKind {
     PEAR_TYPE_RESOURCE = PEAR_RESOURCE,
     PEAR_TYPE_FUNCTION = PEAR_FUNCTION,
     PEAR_TYPE_UNION = 16,
-    PEAR_TYPE_REFINEMENT = 17
+    PEAR_TYPE_REFINEMENT = 17,
+    PEAR_TYPE_JSON_CURSOR = PEAR_JSON_CURSOR
 } PearTypeKind;
 
 /* Immutable checked call-site schema, alive through the complete call.

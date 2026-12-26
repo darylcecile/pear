@@ -1,9 +1,11 @@
 module std.stream
 #runtime.bindings.stream
 import std.files.{Files, FileError}
+import std.cli.{CliError}
 
 export type Reader = runtime.Reader
 export type Writer = runtime.Writer
+export type StdoutWriter = runtime.StdoutWriter
 
 export fn reader(path: String) -> Reader uses Files fails FileError {
   try runtime.reader(path)
@@ -34,4 +36,21 @@ export fn write(mut writer: Writer, data: Bytes) fails FileError {
 // Close reports write errors that buffering delayed.
 export fn close(mut writer: Writer) fails FileError {
   try runtime.close(mut writer)
+}
+
+// Buffers at most limit bytes. finish flushes the buffer but does not close stdout.
+export fn stdout_writer(limit: Nat = 65536) -> StdoutWriter fails CliError {
+  try runtime.stdout_writer(limit)
+}
+
+export fn write_all(mut writer: StdoutWriter, data: Bytes) fails CliError {
+  try runtime.write_all(mut writer, data)
+}
+
+export fn flush(mut writer: StdoutWriter) fails CliError {
+  try runtime.flush(mut writer)
+}
+
+export fn finish(mut writer: StdoutWriter) fails CliError {
+  try runtime.finish(mut writer)
 }

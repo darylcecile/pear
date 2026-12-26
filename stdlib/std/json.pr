@@ -6,6 +6,9 @@ export class JsonError {
 }
 
 export type Value = runtime.Value
+export type Document = runtime.Document
+export type Cursor = runtime.Cursor
+export type Parser = runtime.Parser
 
 export prototype Value {
   // One of null, bool, int, float, string, list or map.
@@ -38,3 +41,54 @@ export fn from_map(fields: Map[String, Value]) -> Value { runtime.from_map(field
 export fn from_float(value: Float) -> Value fails JsonError {
   try runtime.from_float(value)
 }
+
+export fn document(text: String) -> Document fails JsonError { try runtime.doc_parse(text) }
+export fn document_with(text: String, depth: Nat = 128, duplicates: String = "reject") -> Document fails JsonError {
+  try runtime.doc_options(text, depth, duplicates)
+}
+export fn select_field(text: String, name: String, depth: Nat = 128, duplicates: String = "reject") -> String fails JsonError {
+  try runtime.doc_select(text, name, depth, duplicates)
+}
+export fn root(document: Document) -> Cursor { runtime.doc_root(document) }
+export fn field_at(document: Document, cursor: Cursor, name: String) -> Cursor fails JsonError {
+  try runtime.doc_field(document, cursor, name)
+}
+export fn item_at(document: Document, cursor: Cursor, index: Nat) -> Cursor fails JsonError {
+  try runtime.doc_item(document, cursor, index)
+}
+export fn next_at(document: Document, cursor: Cursor) -> Cursor fails JsonError {
+  try runtime.doc_next(document, cursor)
+}
+export fn kind_at(document: Document, cursor: Cursor) -> String fails JsonError {
+  try runtime.doc_kind(document, cursor)
+}
+export fn emit_at(document: Document, cursor: Cursor) -> String fails JsonError {
+  try runtime.doc_emit(document, cursor)
+}
+export fn number_text_at(document: Document, cursor: Cursor) -> String fails JsonError {
+  try runtime.doc_number(document, cursor)
+}
+export fn bool_at(document: Document, cursor: Cursor) -> Bool fails JsonError {
+  try runtime.doc_bool(document, cursor)
+}
+export fn int_at(document: Document, cursor: Cursor) -> Int fails JsonError {
+  try runtime.doc_int(document, cursor)
+}
+export fn float_at(document: Document, cursor: Cursor) -> Float fails JsonError {
+  try runtime.doc_float(document, cursor)
+}
+export fn string_at(document: Document, cursor: Cursor) -> String fails JsonError {
+  try runtime.doc_string(document, cursor)
+}
+export fn replace_at(mut document: Document, cursor: Cursor, text: String) fails JsonError {
+  try runtime.doc_replace(mut document, cursor, text)
+}
+export fn parser() -> Parser { runtime.parser_new() }
+export fn parser_with(depth: Nat = 128, duplicates: String = "reject") -> Parser fails JsonError {
+  try runtime.parser_options(depth, duplicates)
+}
+export fn feed(mut parser: Parser, bytes: Bytes, eof: Bool) -> Nat fails JsonError {
+  try runtime.parser_feed(mut parser, bytes, eof)
+}
+export fn parser_status(parser: Parser) -> String { runtime.parser_status(parser) }
+export fn finish(mut parser: Parser) -> Document fails JsonError { try runtime.parser_finish(mut parser) }

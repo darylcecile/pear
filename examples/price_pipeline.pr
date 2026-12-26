@@ -1,0 +1,47 @@
+import std.builder as builder
+import std.cli as cli
+import std.concurrency as tasks
+import std.data as data
+import std.json as json
+import std.stream as stream
+
+fn price(line: Bytes) -> String {
+  let doc = try json.document(try data.text(line))
+  let field = try json.field_at(doc, json.root(doc), "price")
+  try json.number_text_at(doc, field)
+}
+
+// No valid JSON number has an empty spelling.
+fn project(line: Bytes, index: Nat) -> Bytes {
+  match price(line) {
+    Ok(number) => number.bytes()
+    Err(error) => "".bytes()
+  }
+}
+
+var pool = try tasks.pool(2)
+var out = try stream.stdout_writer()
+var page = builder.create()
+var line_number: Nat = 0
+while true {
+  var records = data.list[Bytes]()
+  repeat 256 {
+    let line = try cli.read_line()
+    if line.is_empty() { break }
+    data.append(mut records, line.bytes())
+  }
+  if len(records) == 0 { break }
+  let prices = try tasks.batch_bytes(mut pool, records, project)
+  for value in prices {
+    line_number += 1
+    if len(value) == 0 {
+      try cli.write_stderr(("Expected a JSON object with a numeric price on line " + line_number.to_string() + "\n").bytes())
+      try cli.set_exit_code(1)
+    } else {
+      builder.append_bytes(mut page, value)
+      builder.append(mut page, "\n")
+    }
+  }
+  try stream.write_all(mut out, builder.drain_bytes(mut page))
+}
+try stream.finish(mut out)

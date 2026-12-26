@@ -18,6 +18,60 @@ mod datetime;
 #[path = "support/web.rs"]
 mod web;
 
+const BATCH_SOURCE: &str = r#"
+fn work(input: Bytes, index: Nat) -> Nat { len(input) + index }
+fn identity(input: Bytes, index: Nat) -> Nat { index }
+fn batch_label(input: Bytes, index: Nat) -> Bytes {
+  match data.text(input) {
+    Ok(value) => (value + "!").bytes()
+    Err(error) => "invalid".bytes()
+  }
+}
+var pool = try tasks.pool(2)
+let input = ["a".bytes(), "ab".bytes(), "abc".bytes()]
+log(try tasks.batch(mut pool, input, work))
+log(try tasks.batch(mut pool, input, work))
+log(try tasks.batch(mut pool, input, identity))
+let output = try tasks.batch_bytes(mut pool, input, batch_label)
+log(try data.text(output[0]))
+log(try data.text(output[1]))
+log(try data.text(output[2]))
+"#;
+const BATCH_OUTPUT: &str = "[1, 3, 5]\n[1, 3, 5]\n[0, 1, 2]\na!\nab!\nabc!\n";
+
+#[test]
+fn batch_pool_reports_wasm_capability_error() {
+    let program = checked(
+        r#"
+import std.concurrency as tasks
+match tasks.pool(2) {
+  Ok(pool) => log("unexpected pool")
+  Err(error) => log(error.message)
+}
+"#,
+    );
+    assert_eq!(
+        compiled(&program, &Directory::new(), Target::Wasm),
+        "capability unavailable: WebAssembly concurrency\n"
+    );
+}
+
+#[test]
+fn batch_bytes_rejects_returning_the_input_borrow() {
+    let source = SourceFile::new(
+        "batch-borrow.pr",
+        "fn borrowed(input: Bytes, index: Nat) -> Bytes { input }",
+    );
+    let program = pear_parser::parse(&source).unwrap();
+    let checked = pear_checker::check(ModuleUnit { source, program }, BTreeMap::new());
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "P203")
+    );
+}
+
 struct Directory(PathBuf);
 
 impl Directory {
@@ -127,6 +181,45 @@ fn evidence(name: &str, value: serde_json::Value) {
         )
         .unwrap();
     }
+}
+
+const PACKED_SOURCE: &str = r#"
+var source = data.packed_ints()
+for i in data.range(0, 520) { data.push_int(mut source, i) }
+var middle = try source.slice(255, 258)
+try data.set_int(mut source, 255, -4)
+try data.set_int(mut middle, 1, -9)
+data.push_int(mut middle, 41)
+log(try source.get(255))
+log(try source.get(256))
+log(try source.get(513))
+log(try middle.get(0))
+log(try middle.get(1))
+log(try middle.get(258))
+log(middle.size())
+var offsets = data.packed_nats()
+let max: Nat = 18446744073709551615
+data.push_nat(mut offsets, max)
+let snapshot = try offsets.slice(0, offsets.size())
+try data.set_nat(mut offsets, 0, 2)
+log(try snapshot.get(0))
+log(try offsets.get(0))
+match offsets.slice(1, max) { Ok(items) => log(items.size()); Err(error) => log(error.message) }
+match source.get(520) { Ok(n) => log(n); Err(error) => log(error.message) }
+let bytes = "ab🍐cd".bytes()
+let window = try data.slice_bytes(bytes, 1, 6)
+let fruit = try data.slice_bytes(window, 1, 4)
+log(try data.text(fruit))
+log(len(try data.slice_bytes(bytes, 8, 0)))
+match data.text(try data.slice_bytes(bytes, 2, 2)) { Ok(text) => log(text); Err(error) => log(error.message) }
+"#;
+const PACKED_OUTPUT: &str = "-4\n256\n513\n255\n-9\n41\n259\n18446744073709551615\n2\npacked slice out of bounds\npacked index out of bounds\n🍐\n0\nbytes are not valid UTF-8\n";
+
+#[test]
+fn packed_snapshots_are_independent_across_pages_on_wasm() {
+    let result = checked(&format!("import std.data as data\n{PACKED_SOURCE}"));
+    let directory = Directory::new();
+    assert_eq!(compiled(&result, &directory, Target::Wasm), PACKED_OUTPUT);
 }
 
 const BEGINNER_OUTPUT: &str =
@@ -522,7 +615,7 @@ log(actual.exit_code == expected.exit_code)
     );
     let source = format!("{source}\n{}", prototype_source());
     let source = format!("{source}\n{}", datetime::source());
-    let source = format!("{source}\n{REGEX_SOURCE}");
+    let source = format!("{source}\n{REGEX_SOURCE}\n{PACKED_SOURCE}\n{BATCH_SOURCE}");
     let result = checked(&source);
     let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
     assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
@@ -539,7 +632,7 @@ log(actual.exit_code == expected.exit_code)
     );
     let expected = format!("{expected}{BEGINNER_OUTPUT}{PROTOTYPE_OUTPUT}");
     let expected = format!("{expected}{}", datetime::OUTPUT);
-    let expected = format!("{expected}{REGEX_OUTPUT}");
+    let expected = format!("{expected}{REGEX_OUTPUT}{PACKED_OUTPUT}{BATCH_OUTPUT}");
     assert_eq!(jit.stdout, expected);
     let mut exported_bodies = BTreeSet::new();
     let mut bodyless_exports = BTreeSet::new();
@@ -837,6 +930,84 @@ match json.parse("[1,]") { Ok(item) => log(item.kind()); Err(error) => log(error
             "PEAR_TEST_MISSING is not set\ngreen\n[1, 2]\n",
             "{\"items\":[1,2.0,null],\"name\":\"é\"}\n1\ninvalid JSON near byte 4\n",
         )
+    );
+    assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
+    assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);
+}
+
+#[test]
+fn builder_drain_and_buffered_stdout_work_on_every_target() {
+    let result = checked(
+        r#"
+import std.builder as builder
+import std.stream as stream
+
+var page = builder.create()
+builder.append(mut page, "pea")
+let first = builder.drain_bytes(mut page)
+builder.append(mut page, "r")
+let second = builder.drain_bytes(mut page)
+
+var output = try stream.stdout_writer(2)
+try stream.write_all(mut output, first)
+try stream.write_all(mut output, second)
+try stream.finish(mut output)
+
+builder.append(mut page, "!")
+log(try builder.to_text(page))
+"#,
+    );
+    let directory = Directory::new();
+    let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
+    assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
+    assert_eq!(jit.stdout, "pear!\n");
+    assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
+    assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);
+}
+
+#[test]
+fn json_documents_keep_owned_cursors_and_number_text() {
+    let result = checked(
+        r#"
+import std.json as json
+effect Position {
+  fn locate(doc: json.Document) -> json.Cursor
+}
+class Start {
+  fn locate(doc: json.Document) -> json.Cursor { json.root(doc) }
+}
+var doc = try json.document("{\"a\":[123456789012345678901234567890]}")
+let root = json.root(doc)
+provide Position = Start() {
+  log(try json.kind_at(doc, Position.locate(doc)))
+}
+let list = try json.field_at(doc, root, "a")
+let item = try json.item_at(doc, list, 0)
+log(try json.number_text_at(doc, item))
+try json.replace_at(mut doc, item, "2.50")
+match json.emit_at(doc, item) { Ok(text) => log(text); Err(error) => log("stale") }
+log(try json.emit_at(doc, json.root(doc)))
+var parser = json.parser()
+log(try json.feed(mut parser, "[1".bytes(), false))
+log(json.parser_status(parser))
+log(try json.feed(mut parser, ",2]tail".bytes(), false))
+let decoded = try json.finish(mut parser)
+log(try json.emit_at(decoded, json.root(decoded)))
+log(try json.number_text_at(decoded, try json.next_at(decoded, try json.item_at(decoded, json.root(decoded), 0))))
+let duplicate = "{\"x\":-0,\"\\u0078\":2.50}"
+let first = try json.document_with(duplicate, 2, "first")
+log(try json.number_text_at(first, try json.field_at(first, json.root(first), "x")))
+log(try json.select_field(duplicate, "x", 2, "last"))
+var limited = try json.parser_with(1)
+match json.feed(mut limited, "[0]".bytes(), true) { Ok(n) => log(n); Err(error) => log("too deep") }
+"#,
+    );
+    let directory = Directory::new();
+    let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
+    assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
+    assert_eq!(
+        jit.stdout,
+        "map\n123456789012345678901234567890\nstale\n{\"a\":[2.50]}\n2\nneed_more\n3\n[1,2]\n2\n-0\n2.50\ntoo deep\n"
     );
     assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
     assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);

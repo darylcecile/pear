@@ -23,3 +23,8 @@ export fn to_text(builder: Builder) -> String fails DataError {
 export fn to_bytes(builder: Builder) -> Bytes {
   runtime.to_bytes(builder)
 }
+
+// Moves the accumulated bytes out and leaves the builder empty for reuse.
+export fn drain_bytes(mut builder: Builder) -> Bytes {
+  runtime.drain_bytes(mut builder)
+}

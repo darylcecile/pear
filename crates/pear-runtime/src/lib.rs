@@ -128,6 +128,18 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "net.close",
         "data.sort",
         "data.range",
+        "data.packed_ints",
+        "data.packed_ints_size",
+        "data.packed_ints_push",
+        "data.packed_ints_get",
+        "data.packed_ints_set",
+        "data.packed_ints_slice",
+        "data.packed_nats",
+        "data.packed_nats_size",
+        "data.packed_nats_push",
+        "data.packed_nats_get",
+        "data.packed_nats_set",
+        "data.packed_nats_slice",
         "data.list",
         "data.map",
         "data.set",
@@ -140,6 +152,7 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "data.next",
         "data.append",
         "data.text",
+        "data.slice_bytes",
         "regex.compile",
         "regex.is_match",
         "regex.captures",
@@ -152,6 +165,9 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "temporal.from_parts",
         "concurrency.thread",
         "concurrency.join",
+        "concurrency.pool",
+        "concurrency.batch",
+        "concurrency.batch_bytes",
         "concurrency.lock",
         "concurrency.acquire",
         "concurrency.release",
@@ -168,6 +184,7 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "builder.append_bytes",
         "builder.to_text",
         "builder.to_bytes",
+        "builder.drain_bytes",
         "json.parse",
         "json.stringify",
         "json.kind",
@@ -186,6 +203,26 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "json.as_string",
         "json.as_list",
         "json.as_map",
+        "json.doc_parse",
+        "json.doc_options",
+        "json.doc_select",
+        "json.doc_next",
+        "json.doc_root",
+        "json.doc_field",
+        "json.doc_item",
+        "json.doc_kind",
+        "json.doc_emit",
+        "json.doc_number",
+        "json.doc_bool",
+        "json.doc_int",
+        "json.doc_float",
+        "json.doc_string",
+        "json.doc_replace",
+        "json.parser_new",
+        "json.parser_options",
+        "json.parser_feed",
+        "json.parser_status",
+        "json.parser_finish",
         "stream.reader",
         "stream.writer",
         "stream.appender",
@@ -193,6 +230,10 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "stream.read_line",
         "stream.write",
         "stream.close",
+        "stream.stdout_writer",
+        "stream.write_all",
+        "stream.flush",
+        "stream.finish",
     )
 }
 
@@ -214,9 +255,16 @@ pub fn primitive_type(name: &str) -> Option<(usize, Type)> {
         "pear.runtime.secret.Secret" => (0, Type::named("std.secret.Secret")),
         "pear.runtime.builder.Builder" => (0, Type::named("std.builder.Builder")),
         "pear.runtime.json.Value" => (0, Type::named("std.json.Value")),
+        "pear.runtime.json.Document" => (0, Type::named("std.json.Document")),
+        "pear.runtime.json.Cursor" => (0, Type::named("std.json.Cursor")),
+        "pear.runtime.json.Parser" => (0, Type::named("std.json.Parser")),
         "pear.runtime.stream.Reader" => (0, Type::named("std.stream.Reader")),
         "pear.runtime.stream.Writer" => (0, Type::named("std.stream.Writer")),
+        "pear.runtime.stream.StdoutWriter" => (0, Type::named("std.stream.StdoutWriter")),
         "pear.runtime.concurrency.Lock" => (0, Type::named("std.concurrency.Lock")),
+        "pear.runtime.concurrency.Pool" => (0, Type::named("std.concurrency.Pool")),
+        "pear.runtime.data.PackedInts" => (0, Type::named("std.data.PackedInts")),
+        "pear.runtime.data.PackedNats" => (0, Type::named("std.data.PackedNats")),
         "pear.runtime.data.Iterator" => (
             1,
             Type::Named("std.data.Iterator".into(), vec![Type::Variable("T".into())]),
@@ -399,6 +447,12 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         Bytes,
         None,
     );
+    add(
+        "std.builder.drain_bytes",
+        vec![("builder", Type::named("std.builder.Builder"), Mut)],
+        Bytes,
+        None,
+    );
     let json = Type::named("std.json.Value");
     let json_error = Some("std.json.JsonError");
     let json_list = list(json.clone());
@@ -460,6 +514,113 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
             json_error,
         );
     }
+    let document = Type::named("std.json.Document");
+    let cursor = Type::named("std.json.Cursor");
+    let parser = Type::named("std.json.Parser");
+    add(
+        "std.json.doc_parse",
+        vec![("text", String, Ref)],
+        document.clone(),
+        json_error,
+    );
+    add(
+        "std.json.doc_options",
+        vec![
+            ("text", String, Ref),
+            ("depth", Nat, Ref),
+            ("duplicates", String, Ref),
+        ],
+        document.clone(),
+        json_error,
+    );
+    add(
+        "std.json.doc_select",
+        vec![
+            ("text", String, Ref),
+            ("name", String, Ref),
+            ("depth", Nat, Ref),
+            ("duplicates", String, Ref),
+        ],
+        String,
+        json_error,
+    );
+    add(
+        "std.json.parser_options",
+        vec![("depth", Nat, Ref), ("duplicates", String, Ref)],
+        parser.clone(),
+        json_error,
+    );
+    add(
+        "std.json.doc_root",
+        vec![("document", document.clone(), Ref)],
+        cursor.clone(),
+        None,
+    );
+    for (name, key) in [("doc_field", String), ("doc_item", Nat)] {
+        add(
+            &format!("std.json.{name}"),
+            vec![
+                ("document", document.clone(), Ref),
+                ("cursor", cursor.clone(), Ref),
+                ("key", key, Ref),
+            ],
+            cursor.clone(),
+            json_error,
+        );
+    }
+    for (name, result) in [
+        ("doc_kind", String),
+        ("doc_emit", String),
+        ("doc_number", String),
+        ("doc_next", cursor.clone()),
+        ("doc_bool", Bool),
+        ("doc_int", Int),
+        ("doc_float", Float),
+        ("doc_string", String),
+    ] {
+        add(
+            &format!("std.json.{name}"),
+            vec![
+                ("document", document.clone(), Ref),
+                ("cursor", cursor.clone(), Ref),
+            ],
+            result,
+            json_error,
+        );
+    }
+    add(
+        "std.json.doc_replace",
+        vec![
+            ("document", document.clone(), Mut),
+            ("cursor", cursor, Ref),
+            ("text", String, Ref),
+        ],
+        Unit,
+        json_error,
+    );
+    add("std.json.parser_new", vec![], parser.clone(), None);
+    add(
+        "std.json.parser_feed",
+        vec![
+            ("parser", parser.clone(), Mut),
+            ("bytes", Bytes, Ref),
+            ("eof", Bool, Ref),
+        ],
+        Nat,
+        json_error,
+    );
+    add(
+        "std.json.parser_status",
+        vec![("parser", parser.clone(), Ref)],
+        String,
+        None,
+    );
+    add(
+        "std.json.parser_finish",
+        vec![("parser", parser, Mut)],
+        document,
+        json_error,
+    );
     let reader = Type::named("std.stream.Reader");
     let writer = Type::named("std.stream.Writer");
     for (name, args, result) in [
@@ -484,6 +645,27 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
             args,
             result,
             Some("std.files.FileError"),
+        );
+    }
+    let stdout_writer = Type::named("std.stream.StdoutWriter");
+    add(
+        "std.stream.stdout_writer",
+        vec![("limit", Nat, Ref)],
+        stdout_writer.clone(),
+        Some("std.cli.CliError"),
+    );
+    add(
+        "std.stream.write_all",
+        vec![("writer", stdout_writer.clone(), Mut), ("data", Bytes, Ref)],
+        Unit,
+        Some("std.cli.CliError"),
+    );
+    for name in ["flush", "finish"] {
+        add(
+            &format!("std.stream.{name}"),
+            vec![("writer", stdout_writer.clone(), Mut)],
+            Unit,
+            Some("std.cli.CliError"),
         );
     }
     add(
@@ -775,6 +957,55 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         list(t.clone()),
         None,
     );
+    for (name, ty, scalar) in [
+        ("packed_ints", "std.data.PackedInts", Int),
+        ("packed_nats", "std.data.PackedNats", Nat),
+    ] {
+        let packed = Type::named(ty);
+        let error = Some("std.data.DataError");
+        add(&format!("std.data.{name}"), vec![], packed.clone(), None);
+        add(
+            &format!("std.data.{name}_size"),
+            vec![("items", packed.clone(), Ref)],
+            Nat,
+            None,
+        );
+        add(
+            &format!("std.data.{name}_push"),
+            vec![
+                ("items", packed.clone(), Mut),
+                ("value", scalar.clone(), Ref),
+            ],
+            Unit,
+            None,
+        );
+        add(
+            &format!("std.data.{name}_get"),
+            vec![("items", packed.clone(), Ref), ("index", Nat, Ref)],
+            scalar.clone(),
+            error,
+        );
+        add(
+            &format!("std.data.{name}_set"),
+            vec![
+                ("items", packed.clone(), Mut),
+                ("index", Nat, Ref),
+                ("value", scalar, Ref),
+            ],
+            Unit,
+            error,
+        );
+        add(
+            &format!("std.data.{name}_slice"),
+            vec![
+                ("items", packed.clone(), Ref),
+                ("begin", Nat, Ref),
+                ("length", Nat, Ref),
+            ],
+            packed,
+            error,
+        );
+    }
     add(
         "std.data.range",
         vec![("start", Int, Ref), ("end", Int, Ref)],
@@ -887,6 +1118,49 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         Some("std.temporal.TimeError"),
     );
     let lock = Named("std.concurrency.Lock".into(), vec![]);
+    let pool = Named("std.concurrency.Pool".into(), vec![]);
+    add(
+        "std.concurrency.pool",
+        vec![("workers", Nat, Ref)],
+        pool.clone(),
+        Some("std.concurrency.ConcurrencyError"),
+    );
+    add(
+        "std.concurrency.batch",
+        vec![
+            ("pool", pool, Mut),
+            ("input", list(Bytes), Ref),
+            (
+                "callback",
+                Function(Box::new(signature(
+                    &[("input", Bytes, Ref), ("index", Nat, Ref)],
+                    Nat,
+                    None,
+                ))),
+                Ref,
+            ),
+        ],
+        list(Nat),
+        Some("std.concurrency.ConcurrencyError"),
+    );
+    add(
+        "std.concurrency.batch_bytes",
+        vec![
+            ("pool", Named("std.concurrency.Pool".into(), vec![]), Mut),
+            ("input", list(Bytes), Ref),
+            (
+                "callback",
+                Function(Box::new(signature(
+                    &[("input", Bytes, Ref), ("index", Nat, Ref)],
+                    Bytes,
+                    None,
+                ))),
+                Ref,
+            ),
+        ],
+        list(Bytes),
+        Some("std.concurrency.ConcurrencyError"),
+    );
     let function = Function(Box::new(signature(&[], t.clone(), None)));
     add(
         "std.concurrency.thread",
@@ -940,6 +1214,16 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
     );
     // Byte conversion is explicit. Arbitrary bytes are not implicitly UTF-8.
     add("String.bytes", vec![("text", String, Ref)], Bytes, None);
+    add(
+        "std.data.slice_bytes",
+        vec![
+            ("bytes", Bytes, Ref),
+            ("begin", Nat, Ref),
+            ("length", Nat, Ref),
+        ],
+        Bytes,
+        Some("std.data.DataError"),
+    );
     add(
         "std.data.text",
         vec![("bytes", Bytes, Ref)],
