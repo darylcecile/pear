@@ -52,10 +52,13 @@ static void clear_error(void) { CHECK(pear_context_failed(c)); c->error[0] = 0; 
 static const PearValue *ok(PearValue *result) { CHECK(result && pear_result_is_ok(c, result)); return pear_result_value(c, result); }
 static void err(PearValue *result) { CHECK(result && !pear_result_is_ok(c, result)); CHECK(pear_tag(pear_result_value(c, result)) == PEAR_OBJECT); }
 static int64_t integer(const PearValue *v) { return pear_as_int(c, v); }
-static void text(const PearValue *v, const char *expected) {
+static void text_at(int line, const PearValue *v, const char *expected) {
     size_t n; const char *s = pear_as_string(c, v, &n);
-    CHECK(n == strlen(expected) && !memcmp(s, expected, n));
+    if (n == strlen(expected) && !memcmp(s, expected, n)) return;
+    fprintf(stderr, "%s:%d: expected '%s', got '%.*s' [%s]\n", __FILE__, line, expected, (int)n, s, pear_context_error(c));
+    abort();
 }
+#define text(value, expected) text_at(__LINE__, value, expected)
 static PearValue *compile_regex(const char *pattern) {
     PearValue *result = B("std.regex.compile", S(pattern));
     CHECK(pear_result_is_ok(c, result));
