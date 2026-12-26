@@ -42,6 +42,8 @@ Each smoke job runs on a new host of the same platform without a source
 checkout. This prevents a build-agent runtime path from hiding an incomplete
 archive. Both smoke jobs and the platform-independent VSIX packaging job must
 pass before the main-only publish job starts.
+The macOS sanitizer, WASI, benchmark and workspace tests run only on PRs.
+Pushes to `main` skip them, so a direct push publishes without those tests.
 PRs have read-only permissions. A local check does not prove Actions success.
 
 On Apple Silicon, install `llvm@20`, `openssl@3`, `lld@20` and `coreutils`.

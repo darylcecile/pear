@@ -187,8 +187,9 @@ Only the publication job receives `contents: write`.
 Build and test jobs use read-only repository permissions.
 All artifact transfers stay in GitHub Actions and GitHub Releases.
 
-Pull requests to `main` run the checks. Only pushes to `main`, including
-merged pull requests, can publish a release.
+Pull requests to `main` also run the full test suite and benchmarks on macOS.
+Pushes to `main`, including merged pull requests, do not repeat them. They build,
+package and smoke-test the archives, and only they can publish a release.
 
 For a local packaging check with the build toolchain installed:
 
