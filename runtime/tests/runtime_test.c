@@ -2408,11 +2408,20 @@ static void shared_text(void) {
     clear_error(); text(pear_index(c, fresh, I(1)), "é");
     finish();
 }
-static pthread_barrier_t gate;
+/* macOS has no pthread_barrier_t. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gate_open = PTHREAD_COND_INITIALIZER;
+static int gate_waiting;
+static void wait_for_all_workers(void) {
+    pthread_mutex_lock(&gate);
+    if (--gate_waiting) while (gate_waiting) pthread_cond_wait(&gate_open, &gate);
+    else pthread_cond_broadcast(&gate_open);
+    pthread_mutex_unlock(&gate);
+}
 static void *clone_worker(void *shared) {
     PearContext *context = pear_context_new();
     const PearValue *value = shared;
-    pthread_barrier_wait(&gate);
+    wait_for_all_workers();
     for (int i = 0; i < 200; ++i) {
         PearValue *copy = pear_clone(context, value), *index = pear_nat(1), *key = pear_int(i % 20);
         const PearValue *last = pear_index(context, copy, index);
@@ -2434,10 +2443,10 @@ static void shared_across_threads(void) {
     PearValue *object_value = O(pear_object(c, "Shared", 1, (const char *[]){"word"}, &word, NULL));
     PearValue *shared = O(pear_sequence(c, PEAR_LIST, 2, (PearValue *[]){object_value, map}));
     pthread_t threads[4];
-    CHECK(!pthread_barrier_init(&gate, NULL, 4));
+    gate_waiting = 4;
     for (int i = 0; i < 4; ++i) CHECK(!pthread_create(&threads[i], NULL, clone_worker, shared));
     for (int i = 0; i < 4; ++i) CHECK(!pthread_join(threads[i], NULL));
-    pthread_barrier_destroy(&gate); text(word, "aéz");
+    text(word, "aéz");
     finish();
 }
 static void sorting(void) {
