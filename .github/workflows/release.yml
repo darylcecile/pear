@@ -64,7 +64,7 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 build --locked --release -p pear-cli -p pear-lsp --bins
       - name: Exercise Apple Silicon, including JIT, processes, NEON and WASI
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
         env:
           RUSTUP_TOOLCHAIN: 1.100.1
           RUST_TEST_THREADS: 1
