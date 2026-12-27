@@ -233,6 +233,11 @@ impl Checker {
                 } else {
                     for name in &import.names {
                         let canonical = format!("{}.{name}", import.module);
+                        if import.module == "std.ui" && views::internal(name) && module != "std.ui"
+                        {
+                            self.error("P618", "This UI operation is private. Import a widget or use a view instead.", &statement.span);
+                            continue;
+                        }
                         let annotation = units.get(&import.module).is_some_and(|unit| {
                             unit.program
                                 .macros

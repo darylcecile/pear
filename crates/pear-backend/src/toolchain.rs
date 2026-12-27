@@ -225,6 +225,7 @@ pub(crate) fn link_ui(command: &mut Command, host: &Path) {
         command.args(["-lc++", "-lobjc", "-liconv"]);
         for framework in [
             "AppKit",
+            "Carbon",
             "Foundation",
             "CoreFoundation",
             "CoreGraphics",
@@ -242,7 +243,7 @@ pub(crate) fn link_ui(command: &mut Command, host: &Path) {
         }
     }
     #[cfg(target_os = "linux")]
-    command.args(["-lgcc_s", "-lutil", "-lrt"]);
+    command.args(["-lfontconfig", "-lgcc_s", "-lutil", "-lrt"]);
 }
 
 pub(crate) fn compile_wasm(tools: &Toolchain, objects: &[PathBuf], output: &Path) -> Result<()> {

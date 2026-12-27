@@ -26,9 +26,7 @@ pub(crate) fn format(source: &str, tokens: &[Token], layout: &Layout) -> String 
                 newline(&mut output);
             }
             append(&mut output, &token.text, depth, inline);
-            if token.text.starts_with("//") || token.text.contains('\n') {
-                newline(&mut output);
-            } else if pending_break {
+            if token.text.starts_with("//") || token.text.contains('\n') || pending_break {
                 newline(&mut output);
             }
             previous = Some(token);

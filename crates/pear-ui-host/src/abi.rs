@@ -149,12 +149,11 @@ fn check<T>(p: *const T) -> Result<()> {
     Ok(())
 }
 
-// The length limits also bound byte sizes below isize::MAX on both targets.
 unsafe fn slice<'a, T>(p: *const T, n: usize, limit: usize) -> Result<&'a [T]> {
     if n == 0 {
         return Ok(&[]);
     }
-    if n > limit {
+    if n > limit || n > isize::MAX as usize / std::mem::size_of::<T>().max(1) {
         return Err(format!("UI input length exceeds {limit}"));
     }
     check(p)?;
@@ -177,6 +176,7 @@ unsafe fn write<T>(p: *mut T, value: T) -> Result<()> {
 
 impl Text {
     unsafe fn copy<T: for<'a> From<&'a str>>(self) -> Result<T> {
+        // SAFETY: the C caller supplies this readable byte range; slice checks its length.
         let bytes = unsafe { slice(self.data, self.length, MAX_TEXT)? };
         std::str::from_utf8(bytes)
             .map(T::from)
@@ -188,6 +188,7 @@ impl Text {
         if self.length == 0 {
             return Ok(EMPTY.clone());
         }
+        // SAFETY: the input text follows the same readable-buffer contract as copy.
         unsafe { self.copy() }
     }
 }
@@ -382,6 +383,7 @@ impl CNode {
             static DEFAULT: LazyLock<Arc<Style>> = LazyLock::new(Arc::default);
             DEFAULT.clone()
         } else {
+            // SAFETY: the optional C style points to an initialized CStyle for this call.
             Arc::new(unsafe { read(self.style)? }.convert()?)
         };
         Ok(NodeSpec {
@@ -399,9 +401,13 @@ impl CNode {
                 password: flag(64),
                 decorative: flag(128),
             },
+            // SAFETY: all four caller-owned strings are readable for this call and copied.
             text: unsafe { self.text.shared()? },
+            // SAFETY: same caller-owned string contract as text.
             label: unsafe { self.label.shared()? },
+            // SAFETY: same caller-owned string contract as text.
             description: unsafe { self.description.shared()? },
+            // SAFETY: same caller-owned string contract as text.
             hint: unsafe { self.hint.shared()? },
             style,
             range,
@@ -425,6 +431,9 @@ impl CPaint {
             color: raw,
             text,
         } = self;
+        if kind > 3 {
+            return Err("invalid UI paint kind".into());
+        }
         let color = color(raw)?.ok_or("paint requires a UI color")?;
         if [x, y, w, h]
             .iter()
@@ -436,6 +445,7 @@ impl CPaint {
         {
             return Err("invalid UI paint dimensions".into());
         }
+        // SAFETY: the caller supplies the paint text buffer for this call.
         let text = unsafe { text.shared()? };
         Ok(match kind {
             0 if w >= 0. && h >= 0. => Paint::Rect {
@@ -493,6 +503,73 @@ thread_local! {
 }
 
 const BAD_HANDLE: &str = "null or stale UI handle, or window used from the wrong thread";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_main_thread() -> bool {
+    // SAFETY: these libc functions have no preconditions and do not access caller memory.
+    unsafe { libc::gettid() == libc::getpid() }
+}
+
+/// Process CPU consumed by all threads, for the release example and idle probe.
+#[cfg(unix)]
+pub fn process_cpu_time() -> Result<std::time::Duration> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the caller-owned rusage output on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: the successful getrusage call initialized all fields.
+    let usage = unsafe { usage.assume_init() };
+    let micros = (usage.ru_utime.tv_sec as u64 + usage.ru_stime.tv_sec as u64) * 1_000_000
+        + usage.ru_utime.tv_usec as u64
+        + usage.ru_stime.tv_usec as u64;
+    Ok(std::time::Duration::from_micros(micros))
+}
+
+#[cfg(not(unix))]
+pub fn process_cpu_time() -> Result<std::time::Duration> {
+    Err("this CPU measurement driver requires a Unix host".into())
+}
+
+#[cfg(all(feature = "native-check", target_os = "macos"))]
+pub(crate) fn native_accessibility_children(window: &winit::window::Window) -> Result<usize> {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("expected an AppKit window".into());
+    };
+    // SAFETY: winit owns a live NSView on this main thread. accesskit_winit installs
+    // its accessibilityChildren implementation before the window becomes visible.
+    let children: Option<Retained<AnyObject>> = unsafe {
+        msg_send![
+            handle.ns_view.as_ptr().cast::<AnyObject>(),
+            accessibilityChildren
+        ]
+    };
+    let Some(children) = children else {
+        return Ok(0);
+    };
+    // SAFETY: accessibilityChildren returns an NSArray; count returns NSUInteger.
+    Ok(unsafe { msg_send![&*children, count] })
+}
+
+#[cfg(all(feature = "native-check", target_os = "macos"))]
+pub(crate) fn native_request_close(window: &winit::window::Window) -> Result<()> {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("expected an AppKit window".into());
+    };
+    // SAFETY: this is our live winit NSView, queried on its owning main thread.
+    let native: Option<Retained<AnyObject>> =
+        unsafe { msg_send![handle.ns_view.as_ptr().cast::<AnyObject>(), window] };
+    let native = native.ok_or("probe view has no NSWindow")?;
+    // SAFETY: performClose: is the NSWindow close-button action; nil is a valid sender.
+    unsafe { msg_send![&*native, performClose: ptr::null::<AnyObject>()] }
+    Ok(())
+}
 
 fn guard<T: Copy>(ui: Handle, failure: T, f: impl FnOnce(&mut Registry) -> Result<T>) -> T {
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -554,6 +631,7 @@ unsafe extern "C" fn pear_ui_open(title: Text, width: f32, height: f32, flags: u
         if flags > 1 {
             return Err("invalid UI window flags".into());
         }
+        // SAFETY: the caller supplies readable title bytes; copy validates length and UTF-8.
         let title: String = unsafe { title.copy()? };
         if title.contains('\0') {
             return Err("window title cannot contain NUL".into());
@@ -651,7 +729,9 @@ extern "C" fn pear_ui_place(ui: Handle, slot: u64) -> i32 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pear_ui_node(ui: Handle, site: u64, node: *const CNode) -> u64 {
     call(ui, 0, |h| {
+        // SAFETY: the caller supplies one CNode; read rejects null and misaligned pointers.
         let raw = unsafe { read(node)? };
+        // SAFETY: nested strings and optional style have the C input-buffer lifetime.
         h.session.node(site, unsafe { raw.convert()? }, raw.content)
     })
 }
@@ -664,6 +744,7 @@ unsafe extern "C" fn pear_ui_paint(
     count: usize,
 ) -> i32 {
     command(ui, |s| {
+        // SAFETY: the caller supplies count initialized commands, bounded by slice.
         let items = unsafe { slice(items, count, MAX_PAINT)? };
         let mut total = 0;
         let mut paint = Vec::with_capacity(items.len());
@@ -672,6 +753,7 @@ unsafe extern "C" fn pear_ui_paint(
                 return Err("Canvas exceeds 1 MiB of text".into());
             }
             total += item.text.length;
+            // SAFETY: paint strings belong to the caller and remain readable for this call.
             paint.push(unsafe { item.convert()? });
         }
         s.paint(node, paint)
@@ -691,6 +773,7 @@ unsafe extern "C" fn pear_ui_window(
         check(first)?;
         check(end)?;
         let (a, b) = s.rows(site, count, height)?;
+        // SAFETY: the caller supplies two writable u64 outputs; alignment was checked.
         unsafe {
             write(first, a)?;
             write(end, b)
@@ -723,6 +806,7 @@ unsafe extern "C" fn pear_ui_event(ui: Handle, node: u64, event: *mut CEvent) ->
             }
         };
         let result = i32::from(out.kind != 0);
+        // SAFETY: event is a checked, caller-owned writable CEvent output.
         unsafe { write(event, out)? };
         Ok(result)
     })
@@ -775,6 +859,7 @@ unsafe extern "C" fn pear_ui_accessible(
         let out = &mut h.snapshots;
         out.accessible = h.session.window.tree.accessible();
         out.list = out.accessible.iter().map(CAccessible::from).collect();
+        // SAFETY: outputs were checked and are caller-writable; snapshots own all returned bytes.
         unsafe {
             write(items, out.list.as_ptr())?;
             write(count, out.list.len())?;
@@ -804,6 +889,7 @@ unsafe extern "C" fn pear_ui_audit(
                 name: i.name.as_str().into(),
             })
             .collect();
+        // SAFETY: outputs were checked and are caller-writable; snapshots own all returned bytes.
         unsafe {
             write(issues, out.audit.as_ptr())?;
             write(count, out.audit.len())?;
@@ -822,12 +908,22 @@ unsafe extern "C" fn pear_ui_send(
     y: f64,
 ) -> i32 {
     command(ui, |s| {
+        if kind > 4 {
+            return Err("invalid UI input kind".into());
+        }
+        // SAFETY: the caller supplies readable UTF-8 input for this call.
         let text: String = unsafe { text.copy()? };
         if !x.is_finite() || !y.is_finite() {
             return Err("UI input values must be finite".into());
         }
         if (node != 0 || matches!(kind, 0 | 1 | 3)) && !s.has_node(node) {
             return Err("unknown or stale UI input target".into());
+        }
+        if kind == 1 && !s.text_target(node) {
+            return Err("UI text input requires an enabled, focusable Input target".into());
+        }
+        if kind == 2 && node != 0 && !s.focus_target(node) {
+            return Err("UI key input requires an enabled, focusable target".into());
         }
         let input = match kind {
             0 => Input::Click(node),
@@ -851,6 +947,7 @@ unsafe extern "C" fn pear_ui_send(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pear_ui_screenshot(ui: Handle, path: Text) -> i32 {
     command(ui, |s| {
+        // SAFETY: the caller supplies readable path bytes; no pointer escapes this call.
         s.window.screenshot(&unsafe { path.copy::<String>()? })
     })
 }
@@ -864,6 +961,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn open() -> Handle {
+        // SAFETY: the title is a valid static string.
         let ui = unsafe { pear_ui_open("test".into(), 400., 300., 1) };
         assert!(!ui.is_null());
         ui
@@ -881,6 +979,8 @@ mod tests {
             data: invalid_utf8.as_ptr(),
             length: 1,
         };
+        // SAFETY: malformed pointers are null/misaligned/length cases rejected before dereference;
+        // all non-null buffers refer to live local values.
         unsafe {
             for text in [
                 invalid,
@@ -898,6 +998,7 @@ mod tests {
             let ui = open();
             assert_eq!(pear_ui_pass(ui), 2);
             assert_eq!(pear_ui_node(ui, 0, ptr::null()), 0);
+            assert_eq!(pear_ui_node(ui, 0, ptr::without_provenance(1)), 0);
             let style = CStyle {
                 background: (1 << 40) | 13,
                 ..Default::default()
@@ -960,12 +1061,23 @@ mod tests {
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), 1), -1);
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), usize::MAX), -1);
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), 0), 1);
+            let mut paint = CPaint {
+                color: (1 << 40) | 1,
+                ..Default::default()
+            };
+            paint.kind = 4;
+            assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
+            paint.kind = 0;
+            paint.x = f32::NAN;
+            assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
             assert_eq!(pear_ui_event(ui, id, ptr::null_mut()), -1);
             assert_eq!(pear_ui_window(ui, 2, 3, 0., &mut 0, &mut 0), -1);
             assert_eq!(pear_ui_window(ui, 2, 3, 1., ptr::null_mut(), &mut 0), -1);
             assert_eq!(pear_ui_pass(ui), 0);
             assert_eq!(pear_ui_send(ui, 9, 0, Text::default(), 0., 0.), -1);
             assert_eq!(pear_ui_send(ui, 0, 999999, Text::default(), 0., 0.), -1);
+            assert_eq!(pear_ui_send(ui, 1, id, "text".into(), 0., 0.), -1);
+            assert_eq!(pear_ui_send(ui, 2, id, "Space".into(), 0., 0.), -1);
             assert_eq!(pear_ui_send(ui, 4, 0, Text::default(), f64::MAX, 2.), -1);
             assert_eq!(pear_ui_send(ui, 4, 0, Text::default(), 400., 300.), 1);
             pear_ui_close(ui);
@@ -978,6 +1090,9 @@ mod tests {
         let handle = ui.addr();
         std::thread::spawn(move || {
             let ui = ptr::without_provenance_mut(handle);
+            // SAFETY: empty input is valid; native open must reject this non-main thread.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            assert!(unsafe { pear_ui_open(Text::default(), 400., 300., 0) }.is_null());
             assert_eq!(pear_ui_next(ui), -1);
             assert!(pear_ui_error(ui).length > 0);
             pear_ui_close(ui);
@@ -1006,6 +1121,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(pear_ui_pass(ui), 2);
+        // SAFETY: node is initialized and its empty strings have zero length.
         let id = unsafe { pear_ui_node(ui, 3, &node) };
         assert_ne!(id, 0);
         assert_eq!(pear_ui_pass(ui), 0);
@@ -1019,6 +1135,7 @@ mod tests {
         );
         assert_eq!(pear_ui_pass(ui), 1);
         let mut event = CEvent::default();
+        // SAFETY: node and outputs are live locals; event text is read before the next pass.
         unsafe {
             assert_eq!(pear_ui_node(ui, 3, &node), id);
             assert_eq!(pear_ui_event(ui, id, &mut event), 1);

@@ -1,5 +1,17 @@
-//! Accessibility: the platform tree, requests from assistive technology, and the audit.
+//! Accessibility: the platform tree, requests from assistive technology, the
+//! audit and a text form of the tree. All of them read the committed
+//! `Accessible` list the same way (see `view`).
 use crate::model::{Accessible, Id, Input};
+
+mod audit;
+mod platform;
+mod text;
+mod view;
+
+#[cfg(test)]
+mod tests;
+
+pub use text::role_name;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Issue {
@@ -10,16 +22,23 @@ pub struct Issue {
     pub name: String,
 }
 
-pub fn audit(_items: &[Accessible]) -> Vec<Issue> {
-    Vec::new()
+/// Problems in the committed tree, each with a message that states the fix.
+pub fn audit(items: &[Accessible]) -> Vec<Issue> {
+    audit::audit(items)
 }
 
-/// The platform tree for one committed frame.
-pub fn update(_items: &[Accessible], _title: &str, _scale: f32) -> Option<accesskit::TreeUpdate> {
-    None
+/// The complete platform tree for one committed frame. The window is node 0;
+/// `scale` maps logical bounds to physical pixels. Always `Some`.
+pub fn update(items: &[Accessible], title: &str, scale: f32) -> Option<accesskit::TreeUpdate> {
+    Some(platform::update(items, title, scale))
 }
 
-/// The tree input for a request, or `None` if it is not supported.
-pub fn request(_request: &accesskit::ActionRequest) -> Option<Input> {
-    None
+/// The tree input for a request, or `None` if the target does not support it.
+pub fn request(request: &accesskit::ActionRequest, items: &[Accessible]) -> Option<Input> {
+    platform::request(request, items)
+}
+
+/// The tree as assistive technology gets it, one node per line, for tests and tools.
+pub fn text(items: &[Accessible]) -> String {
+    text::text(items)
 }

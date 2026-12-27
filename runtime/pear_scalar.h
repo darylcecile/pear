@@ -66,7 +66,7 @@ PearValue *pear_data_op(PearContext *context, PearDataOp operation,
                         size_t count, PearValue *const *args);
 #define PEAR_UI_OPS(X) \
     X(open,4) X(close,1) X(next,1) X(pass,1) X(enter,3) X(leave,1) X(slot,2) X(end_slot,1) \
-    X(place,2) X(action,2) X(fired,2) X(fire,2) X(ran,1) X(restore,3) X(keep,3) X(key,1) \
+    X(place,2) X(action,2) X(fired,2) X(fire,2) X(ran,1) X(restore,3) X(keep,3) X(key,3) \
     X(rows,4) X(reuse,3) X(column,5) X(row,5) X(stack,4) X(scroll,5) X(lazy_column,6) \
     X(spacer,3) X(divider,3) X(text,4) X(heading,5) X(status,4) X(progress,5) X(button,6) \
     X(input,9) X(checkbox,5) X(switch_control,5) X(slider,8) X(canvas,7) X(end_canvas,2) \
@@ -75,7 +75,10 @@ PearValue *pear_data_op(PearContext *context, PearDataOp operation,
 #define PEAR_UI_ENUM(name,count) PEAR_UI_OP_##name,
 typedef enum { PEAR_UI_OPS(PEAR_UI_ENUM) PEAR_UI_OP_COUNT } PearUiOp;
 #undef PEAR_UI_ENUM
+/* Only keep consumes its third argument. The stack-scalar path cannot take ownership. */
 PearValue *pear_ui_op(PearContext *context, PearUiOp op, size_t count, PearValue *const *args);
+typedef struct { PearValue *value; PearScalar scalar; } PearUiArg;
+PearValue *pear_ui_args(PearContext *context, PearUiOp op, size_t count, const PearUiArg *args);
 /* Ask the JIT resolver for the direct entry of a compiled function. */
 void *pear_resolve_direct(PearContext *context, const char *name);
 

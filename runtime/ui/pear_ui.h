@@ -1,5 +1,6 @@
 /* The boundary between Pear programs and the native UI host (crates/pear-ui-host).
  * All functions run on the thread that opened the window. No function calls Pear.
+ * Input buffers must be readable and aligned for the call; output buffers writable and aligned.
  * The host copies every input before it returns. Strings are UTF-8 with a length.
  * Colors: 0 = unset, (1 << 40) | token = theme color, (2 << 40) | 0xRRGGBBAA = fixed color. */
 #ifndef PEAR_UI_H
@@ -125,13 +126,13 @@ uint32_t pear_ui_abi(void);
 /* NULL on failure. Then pear_ui_error(NULL) stays valid until the next call. */
 PearUi *pear_ui_open(PearUiText title, float width, float height, uint32_t flags);
 void pear_ui_close(PearUi *ui);
-PearUiText pear_ui_error(const PearUi *ui);
+PearUiText pear_ui_error(const PearUi *ui); /* valid until the next host call */
 
 /* Block until a frame is needed. 1 = draw, 0 = closed, -1 = failed. The first call returns 1.
  * A headless window never blocks and returns 1 until it is closed. */
 int pear_ui_next(PearUi *ui);
-/* Finish the previous pass and start the next one: UPDATE for each queued event, then one BUILD,
- * then DONE after the frame is committed and presented. */
+/* Finish the previous pass and start the next one: UPDATE then BUILD for each queued event,
+ * or just BUILD when there is no event. DONE ends the frame. */
 int pear_ui_pass(PearUi *ui);
 
 /* Identity. A scope is the exact, interned triple (parent scope, site, key), never only a hash: a

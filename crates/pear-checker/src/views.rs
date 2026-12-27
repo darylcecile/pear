@@ -121,12 +121,34 @@ enum Slot {
     Action,
 }
 
-fn slot(param: &Parameter) -> Option<Slot> {
-    match param.annotation.as_ref()?.name.rsplit('.').next()? {
+fn ui_type<'a>(param: &'a Parameter, ns: &'a Namespace) -> Option<&'a str> {
+    let name = param.annotation.as_ref()?.name.as_str();
+    if let Some((module, short)) = name.rsplit_once('.') {
+        if ns.aliases.get(module).map(String::as_str).unwrap_or(module) != "std.ui" {
+            return None;
+        }
+        Some(short)
+    } else if let Some(qualified) = ns.names.get(name) {
+        qualified.strip_prefix("std.ui.")
+    } else {
+        matches!(name, "View" | "Action").then_some(name)
+    }
+}
+
+fn slot(param: &Parameter, ns: &Namespace) -> Option<Slot> {
+    match ui_type(param, ns)? {
         "View" => Some(Slot::Content),
         "Action" => Some(Slot::Action),
         _ => None,
     }
+}
+
+pub fn is_widget_function(f: &FunctionDecl) -> bool {
+    f.exported
+        && !internal(&f.name)
+        && matches!(f.parameters.as_slice(), [ui, site, ..]
+            if ui.mode == Mut && ui.name == "ui" && ui.annotation.as_ref().is_some_and(|t| t.name == "Ui")
+            && site.name == "site" && site.annotation.as_ref().is_some_and(|t| t.name == "Nat"))
 }
 
 struct Widget {
@@ -138,26 +160,18 @@ fn widgets(entry: &ModuleUnit, modules: &Modules) -> BTreeMap<String, Widget> {
     let mut widgets = BTreeMap::new();
     for unit in std::iter::once(entry).chain(modules.values()) {
         let module = module_name(unit);
+        let ns = namespace(unit);
         for stmt in &unit.program.statements {
             let (f, builtin) = match &stmt.kind {
                 StmtKind::View(v) => (&v.function, false),
-                StmtKind::Function(f)
-                    if module == "std.ui"
-                        && f.exported
-                        && matches!(f.parameters.as_slice(), [ui, site, ..]
-                        if ui.mode == Mut && ui.annotation.as_ref().is_some_and(|t| t.name == "Ui")
-                        && site.name == "site" && site.annotation.as_ref().is_some_and(|t| t.name == "Nat"))
-                        && !internal(&f.name) =>
-                {
-                    (f, true)
-                }
+                StmtKind::Function(f) if module == "std.ui" && is_widget_function(f) => (f, true),
                 _ => continue,
             };
             let params = f
                 .parameters
                 .iter()
                 .skip(if builtin { 2 } else { 0 })
-                .map(|p| (p.name.clone(), slot(p)))
+                .map(|p| (p.name.clone(), slot(p, &ns)))
                 .collect();
             widgets.insert(format!("{module}.{}", f.name), Widget { params, builtin });
         }
@@ -217,19 +231,6 @@ fn namespace(unit: &ModuleUnit) -> Namespace {
     ns
 }
 
-fn has_syntax(unit: &ModuleUnit) -> bool {
-    unit.program
-        .statements
-        .iter()
-        .any(|s| matches!(s.kind, StmtKind::View(_)))
-        || (unit.source.text.contains("view")
-            && !unit
-                .program
-                .statements
-                .iter()
-                .any(|s| matches!(&s.kind, StmtKind::Import(i) if i.alias.as_deref() == Some(LIB))))
-}
-
 /// Run before cache preparation, and again (idempotently) for direct checker clients.
 pub fn lower_views(
     entry: &mut ModuleUnit,
@@ -237,7 +238,7 @@ pub fn lower_views(
 ) -> std::result::Result<(), Vec<Diagnostic>> {
     if !std::iter::once(&*entry)
         .chain(modules.values())
-        .any(has_syntax)
+        .any(|unit| unit.program.has_views)
     {
         return Ok(());
     }
@@ -260,7 +261,7 @@ pub fn lower_views(
     let mut site = 0;
     for unit in std::iter::once(entry)
         .chain(modules.values_mut())
-        .filter(|u| has_syntax(u))
+        .filter(|u| u.program.has_views)
     {
         let mut pass = Lower {
             ns: namespace(unit),
@@ -272,8 +273,9 @@ pub fn lower_views(
             exits: vec![],
             generic: false,
         };
-        pass.statements(&mut unit.program.statements, false)
+        pass.statements(&mut unit.program.statements, Level::Module)
             .map_err(|d| vec![d])?;
+        unit.program.has_views = false;
         if !pass.imports.is_empty() {
             pass.imports.insert("std.ui".into(), LIB.into());
             for (module, alias) in pass.imports {
@@ -295,6 +297,8 @@ pub fn lower_views(
 struct Scope {
     build: bool,
     action: bool,
+    pure_callback: bool,
+    root_input: bool,
     cached: bool,
     locals: BTreeSet<String>,
     temps: BTreeSet<String>,
@@ -311,13 +315,20 @@ enum Exit {
     Loop,
 }
 
+#[derive(PartialEq, Eq)]
+enum Level {
+    Module,
+    View,
+    Block,
+}
+
 struct Lower<'a> {
     ns: Namespace,
     widgets: &'a BTreeMap<String, Widget>,
     site: &'a mut u64,
     imports: BTreeMap<String, String>,
     scope: Scope,
-    state: Vec<(String, u64)>,
+    state: Vec<(String, u64, Span)>,
     exits: Vec<Exit>,
     generic: bool,
 }
@@ -371,7 +382,8 @@ impl Lower<'_> {
             }
         }
         if returning {
-            for (name, site) in &self.state {
+            for (name, site, span) in &self.state {
+                let at = At(span);
                 out.push(at.command(
                     "keep",
                     vec![arg(Ref, at.nat(*site)), arg(Take, at.name(name))],
@@ -397,21 +409,22 @@ impl Lower<'_> {
         let mut inputs = vec![];
         for p in &mut f.parameters {
             self.scope.locals.insert(p.name.clone());
-            if p.mode == Take || (slot(p).is_some() && p.mode != Ref) {
+            let slot = slot(p, &self.ns);
+            if p.mode == Take || (slot.is_some() && p.mode != Ref) {
                 return Err(error(
                     "P611",
                     &p.span,
                     "A view borrows its inputs. Remove `take` and pass slots without `mut`.",
                 ));
             }
-            if view.cached && (p.mode != Ref || slot(p).is_some()) {
+            if view.cached && (p.mode != Ref || slot.is_some()) {
                 return Err(error(
                     "P612",
                     &p.span,
                     "A cached view needs read-only data, not mut, Action or View inputs. Remove `cached`.",
                 ));
             }
-            if let Some(kind) = slot(p) {
+            if let Some(kind) = slot {
                 if p.default.is_some() {
                     return Err(error(
                         "P614",
@@ -429,7 +442,16 @@ impl Lower<'_> {
             if let Some(default) = &mut p.default {
                 self.expression(default)?;
             }
-            inputs.push(At(&p.span).name(&p.name));
+            if view.cached {
+                let pos = At(&p.span);
+                let value = pos.name(&p.name);
+                let input = if ui_type(p, &self.ns) == Some("Signal") {
+                    pos.ui("signal_version", vec![arg(Ref, value)])
+                } else {
+                    value
+                };
+                inputs.push(input);
+            }
         }
         let hidden = |name: &str, mode, ty: &str| Parameter {
             name: name.into(),
@@ -449,7 +471,7 @@ impl Lower<'_> {
             .body
             .as_mut()
             .ok_or_else(|| error("P611", &f.span, "Give this view a body."))?;
-        self.statements(&mut body.statements, true)?;
+        self.statements(&mut body.statements, Level::View)?;
         body.statements.extend(self.close(&at, true));
         if view.cached {
             let data = match inputs.len() {
@@ -474,7 +496,7 @@ impl Lower<'_> {
     }
 
     fn local(&mut self, name: &str, span: &Span) -> Result<()> {
-        if self.state.iter().any(|(n, _)| n == name) || self.scope.lists.contains(name) {
+        if self.state.iter().any(|(n, _, _)| n == name) || self.scope.lists.contains(name) {
             return Err(error(
                 "P613",
                 span,
@@ -500,7 +522,7 @@ impl Lower<'_> {
 
     fn block(&mut self, block: &mut Block) -> Result<()> {
         let outer = self.scope.clone();
-        self.statements(&mut block.statements, false)?;
+        self.statements(&mut block.statements, Level::Block)?;
         self.scope = outer;
         Ok(())
     }
@@ -523,14 +545,14 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn statements(&mut self, stmts: &mut Vec<Stmt>, top: bool) -> Result<()> {
+    fn statements(&mut self, stmts: &mut Vec<Stmt>, level: Level) -> Result<()> {
         for mut stmt in std::mem::take(stmts) {
             let at = At(&stmt.span);
             let build = self.scope.build;
             let in_view = build || self.scope.action;
             match &mut stmt.kind {
                 StmtKind::View(_) => {
-                    if in_view {
+                    if level != Level::Module {
                         return Err(error(
                             "P611",
                             &stmt.span,
@@ -598,7 +620,7 @@ impl Lower<'_> {
                     }
                     self.expression(value)?;
                     self.pattern(pattern)?;
-                    if top && *mutable {
+                    if level == Level::View && *mutable {
                         let PatternKind::Name(name) = &pattern.kind else {
                             return Err(error(
                                 "P613",
@@ -607,7 +629,7 @@ impl Lower<'_> {
                             ));
                         };
                         let site = self.fresh();
-                        self.state.push((name.clone(), site));
+                        self.state.push((name.clone(), site, pattern.span.clone()));
                         let restore = at.command(
                             "restore",
                             vec![arg(Ref, at.nat(site)), arg(Mut, at.name(name))],
@@ -616,7 +638,7 @@ impl Lower<'_> {
                         stmts.push(restore);
                         continue;
                     }
-                    if build && *mutable {
+                    if (build || self.scope.pure_callback) && *mutable {
                         pattern_names(pattern, &mut |n| {
                             self.scope.temps.insert(n.into());
                         });
@@ -628,6 +650,13 @@ impl Lower<'_> {
                     self.expression(value)?;
                 }
                 StmtKind::Return(e) => {
+                    if self.scope.root_input {
+                        return Err(error(
+                            "P617",
+                            &stmt.span,
+                            "Return from a named view, not from an argument to the root view.",
+                        ));
+                    }
                     if in_view {
                         if e.is_some() {
                             return Err(error(
@@ -676,6 +705,13 @@ impl Lower<'_> {
                     continue;
                 }
                 StmtKind::Break | StmtKind::Continue if in_view => {
+                    if self.scope.root_input && self.exits.is_empty() {
+                        return Err(error(
+                            "P617",
+                            &stmt.span,
+                            "Do not leave the draw loop from a root argument. Use a named view.",
+                        ));
+                    }
                     if self.scope.action
                         && matches!(
                             self.exits.iter().rev().find(|e| !matches!(e, Exit::Slot)),
@@ -689,7 +725,7 @@ impl Lower<'_> {
                 }
                 StmtKind::Scope(body) => self.block(body)?,
                 StmtKind::Provide { provider, body, .. } => {
-                    if build {
+                    if build || self.scope.pure_callback {
                         return Err(error(
                             "P610",
                             &stmt.span,
@@ -708,7 +744,7 @@ impl Lower<'_> {
     }
 
     fn write(&self, e: &Expr) -> Result<()> {
-        if self.scope.build
+        if (self.scope.build || self.scope.pure_callback)
             && !root_name(e)
                 .is_some_and(|n| self.scope.temps.contains(n) && !self.scope.lists.contains(n))
         {
@@ -743,7 +779,7 @@ impl Lower<'_> {
                 }
                 if let Some((list, index)) = self.scope.rows.get(n) {
                     let at = At(span);
-                    *e = at.index(at.path(list), at.name(index));
+                    e.kind = at.index(at.path(list), at.name(index)).kind;
                 }
             }
             ExprKind::Literal(_) => {}
@@ -754,7 +790,9 @@ impl Lower<'_> {
                     "`try` would leave the view without saving its state. Handle the result with `match` in the action.",
                 ));
             }
-            ExprKind::Spawn(_) | ExprKind::Await(_) if self.scope.build => {
+            ExprKind::Spawn(_) | ExprKind::Await(_)
+                if self.scope.build || self.scope.pure_callback =>
+            {
                 return Err(error(
                     "P610",
                     span,
@@ -839,10 +877,19 @@ impl Lower<'_> {
                 parameters, body, ..
             } => {
                 let outer = self.scope.clone();
+                self.scope.pure_callback |= self.scope.build;
+                self.scope.temps.clear();
                 self.scope.action = false;
                 self.scope.build = false;
+                self.scope.root_input = false;
                 for p in parameters {
                     self.local(&p.name, &p.span)?;
+                    if let Some(e) = &mut p.default {
+                        self.expression(e)?;
+                    }
+                    if p.mode != Ref {
+                        self.scope.temps.insert(p.name.clone());
+                    }
                 }
                 self.block(body)?;
                 self.scope = outer;
@@ -946,6 +993,14 @@ impl Lower<'_> {
             }
             out.push(binding);
             row_height = Some(name);
+        }
+        if canonical == "std.ui.Canvas"
+            && arguments
+                .iter()
+                .enumerate()
+                .any(|(i, a)| a.label.as_deref().map_or(i == 3, |n| n == "draw"))
+        {
+            return self.canvas(e, site, out);
         }
         for (i, a) in arguments.iter_mut().enumerate() {
             let param = match &a.label {
@@ -1052,13 +1107,17 @@ impl Lower<'_> {
             }
             a.value = pos.name(&name);
         }
-        **callee = At(&callee.span).name(&self.reference(&canonical));
+        callee.kind = ExprKind::Name(self.reference(&canonical));
         arguments.splice(..0, [arg(Mut, at.name(UI)), arg(Ref, at.nat(site))]);
         if !widget.builtin {
             out.push(at.command("enter", vec![arg(Ref, at.nat(site)), arg(Ref, at.nat(0))]));
         }
-        let call = std::mem::replace(&mut e.kind, ExprKind::Literal(Literal::Unit));
-        out.push(at.stmt(StmtKind::Expression(at.expr(call))));
+        let call = Expr {
+            id: e.id,
+            span: e.span.clone(),
+            kind: std::mem::replace(&mut e.kind, ExprKind::Literal(Literal::Unit)),
+        };
+        out.push(at.stmt(StmtKind::Expression(call)));
         if !widget.builtin {
             out.push(at.command("leave", vec![]));
         }
@@ -1066,6 +1125,82 @@ impl Lower<'_> {
         if ran {
             out.push(at.branch(at.ui("ran", vec![arg(Ref, at.name(UI))]), self.finish(&at)));
         }
+        Ok(true)
+    }
+
+    // Invoke the closure here instead of storing it in an unqualified function
+    // parameter. Its captures, receiver loan, and return type remain checked.
+    fn canvas(&mut self, e: &mut Expr, site: u64, out: &mut Vec<Stmt>) -> Result<bool> {
+        let at = At(&e.span);
+        let ExprKind::Call {
+            callee,
+            arguments,
+            type_arguments,
+        } = &mut e.kind
+        else {
+            unreachable!()
+        };
+        let widget = &self.widgets["std.ui.Canvas"];
+        let mut args = vec![arg(Mut, at.name(UI)), arg(Ref, at.nat(site))];
+        let mut draw = None;
+        for (i, mut a) in std::mem::take(arguments).into_iter().enumerate() {
+            let label = a
+                .label
+                .as_deref()
+                .or_else(|| widget.params.get(i).map(|p| p.0.as_str()));
+            if label == Some("draw") {
+                if a.mode != Ref || draw.is_some() {
+                    return Err(error(
+                        "P614",
+                        &a.value.span,
+                        "Pass one draw function, without `mut` or `take`.",
+                    ));
+                }
+                self.expression(&mut a.value)?;
+                draw = Some(a.value);
+            } else {
+                if a.mode != Ref {
+                    self.write(&a.value)?;
+                }
+                if i > 3 && a.label.is_none() {
+                    a.label = label.map(str::to_owned);
+                }
+                self.expression(&mut a.value)?;
+                args.push(a);
+            }
+        }
+        callee.kind = ExprKind::Name(format!("{LIB}.begin_canvas"));
+        let open = at.expr(ExprKind::Call {
+            callee: callee.clone(),
+            arguments: args,
+            type_arguments: std::mem::take(type_arguments),
+        });
+        let id = format!("$canvas${site}");
+        let painter = format!("$painter${site}");
+        out.push(at.bind(&id, false, open));
+        let draw = draw.expect("matched draw argument");
+        let pos = At(&draw.span.clone());
+        let invoke = pos.expr(ExprKind::Call {
+            callee: Box::new(draw),
+            arguments: vec![arg(Mut, pos.name(&painter))],
+            type_arguments: vec![],
+        });
+        let mut check = pos.bind(&format!("$draw${site}"), false, invoke);
+        if let StmtKind::Binding { annotation, .. } = &mut check.kind {
+            *annotation = Some(pos.ty("Unit"));
+        }
+        out.push(at.branch(
+            at.binary(at.name(&id), "!=", at.nat(0)),
+            vec![
+                at.bind(
+                    &painter,
+                    true,
+                    at.ui("Painter", vec![arg(Ref, at.name(&id))]),
+                ),
+                check,
+                at.command("end_canvas", vec![arg(Ref, at.name(&id))]),
+            ],
+        ));
         Ok(true)
     }
 
@@ -1163,7 +1298,12 @@ impl Lower<'_> {
             self.local(n, &stmt.span)?;
         }
         self.local(&item, &stmt.span)?;
-        let len = at.call("len", vec![arg(Ref, at.path(&list))]);
+        let len_name = if mutable {
+            "$mut_list_len$"
+        } else {
+            "$list_len$"
+        };
+        let len = at.call(len_name, vec![arg(Ref, at.path(&list))]);
         let (start, end, dest) = if let Some((parent, height, rows)) = lazy {
             let range = format!("$range${site}");
             let visible = at.ui(
@@ -1195,9 +1335,15 @@ impl Lower<'_> {
         } else {
             inner.push(at.bind(&item, false, at.index(at.path(&list), at.name(&idx))));
         }
-        let key = if let Some(k) = &mut key {
-            self.expression(k)?;
-            at.ui("key", vec![arg(Ref, key.unwrap())])
+        let key = if let Some(mut k) = key.take() {
+            self.expression(&mut k)?;
+            let name = format!("$key${site}");
+            let value = at.ui(
+                "key",
+                vec![arg(Ref, at.name(UI)), arg(Ref, at.nat(site)), arg(Ref, k)],
+            );
+            inner.push(at.bind(&name, false, value));
+            at.name(&name)
         } else {
             at.name(&idx)
         };
@@ -1264,7 +1410,7 @@ impl Lower<'_> {
             )
         };
         if test != binding.is_some()
-            || ((run || test) && !propagated)
+            || (run || test) != propagated
             || !type_arguments.is_empty()
             || arguments.len() != if test { 1 } else { 2 }
         {
@@ -1301,7 +1447,7 @@ impl Lower<'_> {
             return Err(bad());
         }
         self.reference("std.ui.Ui");
-        **callee = At(&callee.span).name(&self.reference(&canonical));
+        callee.kind = ExprKind::Name(self.reference(&canonical));
         let site = self.fresh();
         let open = |args| at.expr(ExprKind::Try(Box::new(at.ui("open", args))));
         let window = if test {
@@ -1352,6 +1498,7 @@ impl Lower<'_> {
         };
         let ui = || arg(Mut, at.name(&window));
         self.scope.build = true;
+        self.scope.root_input = true;
         for a in inputs.iter_mut() {
             if a.mode == Take {
                 return Err(error(
@@ -1363,6 +1510,7 @@ impl Lower<'_> {
             self.expression(&mut a.value)?;
         }
         self.scope.build = false;
+        self.scope.root_input = false;
         inputs.splice(..0, [ui(), arg(Ref, at.nat(site))]);
         let pass = at.stmt(StmtKind::While {
             condition: at.ui("pass", vec![ui()]),
@@ -1388,7 +1536,7 @@ impl Lower<'_> {
     }
 }
 
-fn internal(name: &str) -> bool {
+pub fn internal(name: &str) -> bool {
     matches!(
         name,
         "enter"
@@ -1406,11 +1554,27 @@ fn internal(name: &str) -> bool {
             | "rows"
             | "pass"
             | "reuse"
+            | "begin_canvas"
+            | "end_canvas"
+            | "signal_version"
     )
 }
 
 fn generated(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Name(n) if n.starts_with("$widgets$.") || n.starts_with("$views$"))
+}
+
+pub fn opaque_ui_type(name: &str) -> bool {
+    matches!(
+        name,
+        "std.ui.View" | "std.ui.Action" | "std.ui.Painter" | "std.ui.Signal"
+    )
+}
+
+fn implementation_function(name: &str, sig: &FunctionType) -> bool {
+    sig.parameters.first().is_some_and(|p| p.name == UI)
+        || (name.starts_with("std.ui.")
+            && matches!(sig.parameters.as_slice(), [ui, site, ..] if ui.ty == Type::named("std.ui.Ui") && ui.mode == Mut && site.name == "site"))
 }
 
 /// The storage API is generic but the native key carries no type. Only the pass
@@ -1429,31 +1593,158 @@ pub(super) fn check_access(checker: &mut Checker, e: &Expr, name: &str) {
             .result
             .functions
             .get(name)
-            .is_some_and(|f| f.parameters.first().is_some_and(|p| p.name == UI))
+            .is_some_and(|f| implementation_function(name, f))
     {
         checker.error(
             "P618",
             "Only a view can use this UI operation. Put the widget in a `view { ... }` block.",
             &e.span,
         );
+    } else if opaque_ui_type(name)
+        || name.rsplit_once('.').is_some_and(|(ty, field)| {
+            opaque_ui_type(ty)
+                && checker
+                    .fields
+                    .get(ty)
+                    .is_some_and(|fields| fields.contains_key(field))
+        })
+    {
+        checker.error(
+            "P618",
+            "Use the value that the UI gives you. Use `ui.signal`, `get` and `ui.set` for signals.",
+            &e.span,
+        );
     }
 }
 
-// `print` and `log` do not have a declared effect in Pear. Follow the same
-// canonical dependencies through wrappers as for declared effects.
+#[derive(Default)]
+pub(super) struct Calls {
+    pub(super) aliases: BTreeMap<u64, String>,
+    targets: BTreeMap<NodeId, String>,
+    roots: Vec<Expr>,
+}
+
+pub(super) fn call_target(checker: &Checker, e: &Expr) -> String {
+    if matches!(e.kind, ExprKind::Lambda { .. }) {
+        return format!("$lambda:{}", e.id.0);
+    }
+    if matches!(e.kind, ExprKind::Name(_) | ExprKind::Member { .. }) {
+        if let Some((place, binding)) = checker.place(e)
+            && binding.place == place
+        {
+            return checker
+                .view_calls
+                .aliases
+                .get(&binding.identity)
+                .cloned()
+                .unwrap_or_else(|| "$ui:impure".into());
+        }
+        if let Some(name) = checker.result.symbols.get(&e.id)
+            && checker.result.functions.contains_key(name)
+        {
+            return name.clone();
+        }
+    }
+    // The type of an arbitrary function value does not promise no global writes.
+    "$ui:impure".into()
+}
+
+pub(super) fn record_call(
+    checker: &mut Checker,
+    e: &Expr,
+    arguments: &[Argument],
+    signature: &FunctionType,
+) {
+    let target = call_target(checker, e);
+    if let Some(c) = &mut checker.context {
+        c.dependencies.insert(format!("body:{target}"));
+    }
+    if checker.emit
+        && generated(e)
+        && implementation_function(&target, signature)
+        && matches!(arguments.first(), Some(Argument {mode: Mut, value: Expr {kind: ExprKind::Name(window), ..}, ..}) if window != UI)
+    {
+        checker
+            .view_calls
+            .roots
+            .extend(arguments.iter().skip(2).map(|a| a.value.clone()));
+    }
+    checker.view_calls.targets.insert(e.id, target);
+}
+
+fn observable(name: &str) -> bool {
+    let Some(op) = name.strip_prefix("pear.runtime.") else {
+        return matches!(name, "print" | "log" | "$ui:impure");
+    };
+    let (module, op) = op.split_once('.').unwrap_or(("", op));
+    match module {
+        "temporal" => matches!(op, "now" | "sleep" | "monotonic"),
+        "crypto" => op == "random_bytes",
+        "ui" => matches!(
+            op,
+            "open"
+                | "next"
+                | "close"
+                | "pass"
+                | "click"
+                | "type_text"
+                | "press_key"
+                | "screenshot"
+                | "tree"
+                | "audit"
+                | "find"
+        ),
+        "cli" | "env" | "desktop" | "terminal" | "concurrency" | "files" | "process" | "native"
+        | "net" | "stream" => true,
+        _ => false,
+    }
+}
+
 fn impure_functions(checker: &Checker) -> BTreeSet<String> {
-    let mut pending = vec![
-        "print".to_string(),
-        "log".into(),
-        "std.ui.open".into(),
-        "std.ui.screenshot".into(),
-    ];
+    let mut pending = vec!["$ui:impure".into()];
+    pending.extend(
+        checker
+            .result
+            .functions
+            .iter()
+            .filter_map(|(n, sig)| (observable(n) || !sig.uses.is_empty()).then(|| n.clone())),
+    );
     for (name, captures) in &checker.function_captures {
         if captures.values().any(|m| *m != Ref) {
             pending.push(name.clone());
         }
     }
+    dependent_functions(checker, pending)
+}
+
+pub(super) fn record_capture_dependencies(checker: &Checker, context: &mut FunctionContext) {
+    if context.captures.values().any(|mode| *mode != Ref) {
+        context.dependencies.insert("body:$ui:impure".into());
+    }
+    if mutable_capture(checker, &context.captures) {
+        context.dependencies.insert("body:$ui:external".into());
+    }
+}
+
+fn mutable_capture(checker: &Checker, captures: &BTreeMap<String, Ownership>) -> bool {
+    captures.keys().any(|g| {
+        g.rsplit_once('.')
+            .and_then(|(m, n)| checker.globals.get(m)?.get(n))
+            .is_some_and(|b| !b.frozen)
+    })
+}
+
+fn dependent_functions(checker: &Checker, mut pending: Vec<String>) -> BTreeSet<String> {
     let mut callers = BTreeMap::<&str, Vec<&str>>::new();
+    for (name, definition) in &checker.definitions {
+        if matches!(&definition.kind, DefinitionKind::Class(c) if c.destructor.is_some())
+            && let Some((destructor, _)) = checker
+                .definitions
+                .get_key_value(&format!("{name}.destruct"))
+        {
+            callers.entry(destructor).or_default().push(name);
+        }
+    }
     for (key, dependencies) in &checker.result.dependencies {
         if let Some(caller) = key.strip_prefix("body:") {
             for dep in dependencies {
@@ -1474,23 +1765,174 @@ fn impure_functions(checker: &Checker) -> BTreeSet<String> {
     impure
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Key,
+    State,
+    Cache,
+}
+
+impl Stored {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Key => "$ui-key:",
+            Self::State => "$ui-state:",
+            Self::Cache => "$ui-cache:",
+        }
+    }
+}
+
+pub(super) fn check_storage_contracts(
+    checker: &mut Checker,
+    callee: &Expr,
+    sig: &FunctionType,
+    substitutions: &BTreeMap<String, Type>,
+    args: &[Argument],
+) {
+    if let ExprKind::Name(name) = &callee.kind
+        && matches!(name.as_str(), "$list_len$" | "$mut_list_len$")
+        && let Some(list) = args.first()
+        && !matches!(checker.result.types.get(&list.value.id), Some(Type::Named(n, _)) if n == "List")
+    {
+        checker.error(
+            "P616",
+            "Use a List in a keyed, indexed or lazy view loop.",
+            &list.value.span,
+        );
+    }
+    if let ExprKind::Name(name) = &callee.kind
+        && let Some(rule) = match name.as_str() {
+            "$widgets$.restore" | "$widgets$.keep" => Some(Stored::State),
+            "$widgets$.key" => Some(Stored::Key),
+            "$widgets$.reuse" => Some(Stored::Cache),
+            _ => None,
+        }
+        && let Some(value) = args.last()
+        && let Some(ty) = checker.result.types.get(&value.value.id).cloned()
+    {
+        validate_stored_type(checker, &ty, rule, &value.value.span, &mut BTreeSet::new());
+    }
+    for contract in &sig.call_contracts {
+        for rule in [Stored::Key, Stored::State, Stored::Cache] {
+            if let Some(var) = contract.strip_prefix(rule.prefix())
+                && let Some(ty) = substitutions.get(var)
+            {
+                validate_stored_type(checker, ty, rule, &callee.span, &mut BTreeSet::new());
+            }
+        }
+    }
+}
+
+fn validate_stored_type(
+    checker: &mut Checker,
+    ty: &Type,
+    rule: Stored,
+    span: &Span,
+    visiting: &mut BTreeSet<String>,
+) {
+    if let Type::Variable(n) = ty {
+        if let Some(c) = &mut checker.context {
+            c.inferred_contracts.insert(format!("{}{n}", rule.prefix()));
+        }
+        return;
+    }
+    if rule == Stored::Key {
+        if !matches!(checker.base_type(ty), Type::Int | Type::Nat | Type::String) {
+            checker.error("P616", "Use an Int, Nat or String for the row key.", span);
+        }
+        return;
+    }
+    if rule == Stored::Cache && (checker.linear_type(ty) || matches!(ty, Type::Function(_))) {
+        checker.error(
+            "P612",
+            "Pear cannot copy this input for comparison. Pass plain data or remove `cached`.",
+            span,
+        );
+        return;
+    }
+    match ty {
+        Type::Task(_) => checker.error(
+            "P613",
+            "A task cannot live in saved view state. Await it in an action.",
+            span,
+        ),
+        Type::Function(_) if checker.has_local_captures(ty) => checker.error(
+            "P613",
+            "A saved function cannot borrow local data. Keep it inside the action.",
+            span,
+        ),
+        Type::Named(name, _)
+            if matches!(
+                name.as_str(),
+                "std.ui.View" | "std.ui.Action" | "std.ui.Painter" | "std.ui.Ui"
+            ) =>
+        {
+            checker.error(
+                "P613",
+                "This UI value lasts for one call. Do not save it in a view.",
+                span,
+            )
+        }
+        Type::Tuple(items) | Type::Named(_, items) => {
+            for item in items {
+                validate_stored_type(checker, item, rule, span, visiting);
+            }
+            if let Type::Named(name, _) = ty
+                && visiting.insert(name.clone())
+            {
+                if let Some(Definition {
+                    kind: DefinitionKind::Class(c),
+                    ..
+                }) = checker.definitions.get(name)
+                {
+                    let subs = c
+                        .type_parameters
+                        .iter()
+                        .cloned()
+                        .zip(items.iter().cloned())
+                        .collect();
+                    let fields = checker
+                        .fields
+                        .get(name)
+                        .into_iter()
+                        .flat_map(|m| m.values())
+                        .map(|(t, _)| declarations::substitute(t, &subs))
+                        .collect::<Vec<_>>();
+                    for field in fields {
+                        validate_stored_type(checker, &field, rule, span, visiting);
+                    }
+                }
+                visiting.remove(name);
+            }
+        }
+        Type::Result(a, b) => {
+            validate_stored_type(checker, a, rule, span, visiting);
+            validate_stored_type(checker, b, rule, span, visiting);
+        }
+        Type::State { machine, stage } if visiting.insert(machine.clone()) => {
+            let fields = checker
+                .state_fields
+                .get(machine)
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| stage.as_ref().is_none_or(|s| s == *name))
+                .flat_map(|(_, fs)| fs.iter().cloned())
+                .collect::<Vec<_>>();
+            for field in fields {
+                validate_stored_type(checker, &field, rule, span, visiting);
+            }
+            visiting.remove(machine);
+        }
+        _ => {}
+    }
+}
+
 fn inspect_build(
     checker: &mut Checker,
     e: &Expr,
     impure: &BTreeSet<String>,
-    protected: &BTreeSet<&str>,
+    protected: Option<&BTreeSet<&str>>,
 ) {
-    if let ExprKind::Call {
-        callee, arguments, ..
-    } = &e.kind
-        && matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.keep")
-        && let Some(ty) = arguments
-            .last()
-            .and_then(|a| checker.result.types.get(&a.value.id))
-        && (contains_task(ty) || checker.has_local_captures(ty))
-    {
-        checker.error("P613", "A task or local capture cannot live in saved view state. Use a temporary inside an action.", &e.span);
-    }
     if generated(e) {
         return;
     }
@@ -1502,11 +1944,12 @@ fn inspect_build(
         .symbols
         .get(&e.id)
         .into_iter()
+        .chain(checker.view_calls.targets.get(&e.id))
         .chain(&signature.call_contracts)
         .any(|target| impure.contains(target));
     let mutating_receiver = matches!(&e.kind, ExprKind::Member { value, .. }
         if signature.parameters.first().is_some_and(|p| p.name == "self" && p.mode != Ref)
-        && (root_name(value).is_some_and(|n| protected.contains(n))
+        && (root_name(value).is_some_and(|n| protected.is_none_or(|set| set.contains(n)))
             || checker.result.symbols.get(&value.id).is_some_and(|n| n.contains('.'))));
     if !signature.uses.is_empty() || writes || mutating_receiver {
         checker.error(
@@ -1519,57 +1962,68 @@ fn inspect_build(
 
 /// Use the checker's fixed point, rather than guessing effects and global
 /// writes from the spelling of a call. In particular this covers aliases.
+pub(super) fn uses_builders(unit: &ModuleUnit) -> bool {
+    unit.program
+        .statements
+        .iter()
+        .any(|s| matches!(&s.kind, StmtKind::Import(i) if i.alias.as_deref() == Some(LIB)))
+}
+
+fn check_site_type(checker: &mut Checker, e: &Expr, states: &mut BTreeMap<u64, Type>) {
+    let ExprKind::Call {
+        callee, arguments, ..
+    } = &e.kind
+    else {
+        return;
+    };
+    if !matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.restore" || n == "$widgets$.keep")
+    {
+        return;
+    }
+    let [_, site, value] = arguments.as_slice() else {
+        return;
+    };
+    let ExprKind::Literal(Literal::Nat(site)) = site.value.kind else {
+        return;
+    };
+    if let Some(actual) = checker.result.types.get(&value.value.id)
+        && states.entry(site).or_insert_with(|| actual.clone()) != actual
+    {
+        checker.error(
+            "P613",
+            "Saved state must keep its original type. Store the new value in a different variable.",
+            &value.value.span,
+        );
+    }
+}
+
 pub(super) fn check_purity(checker: &mut Checker, units: &Modules) {
     let impure = impure_functions(checker);
-    for (module, unit) in units {
-        if !unit
-            .program
-            .statements
-            .iter()
-            .any(|s| matches!(&s.kind, StmtKind::Import(i) if i.alias.as_deref() == Some(LIB)))
+    let mut changing = vec![
+        "std.ui.action".into(),
+        "std.ui.rows".into(),
+        "$ui:external".into(),
+    ];
+    for (name, sig) in &checker.result.functions {
+        if name.starts_with("std.ui.")
+            && implementation_function(name, sig)
+            && sig.parameters.iter().skip(2).any(|p| p.mode == Mut)
         {
-            continue;
+            changing.push(name.clone());
         }
-        let mut root = |e: &Expr| {
-            if let ExprKind::Call {
-                callee, arguments, ..
-            } = &e.kind
-                && generated(callee)
-                && arguments.len() >= 2
-                && matches!(&arguments[0].value.kind, ExprKind::Name(n) if n != UI)
-                && arguments[0].mode == Mut
-                && !matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.enter")
-            {
-                for a in &arguments[2..] {
-                    flow::visit_expression(&a.value, &mut |e| {
-                        inspect_build(checker, e, &impure, &BTreeSet::new())
-                    });
-                }
-            }
-        };
-        for stmt in &unit.program.statements {
-            match &stmt.kind {
-                StmtKind::Function(f) if f.parameters.first().is_none_or(|p| p.name != UI) => {
-                    if let Some(body) = &f.body {
-                        flow::visit_block(body, &mut root);
-                    }
-                }
-                StmtKind::Class(c) => {
-                    for f in c.methods.iter().chain(&c.constructor).chain(&c.destructor) {
-                        if let Some(body) = &f.body {
-                            flow::visit_block(body, &mut root);
-                        }
-                    }
-                }
-                StmtKind::TypePrototype { methods, .. } => {
-                    for f in methods {
-                        if let Some(body) = &f.body {
-                            flow::visit_block(body, &mut root);
-                        }
-                    }
-                }
-                _ => flow::visit_statement(stmt, &mut root),
-            }
+    }
+    for (name, captures) in &checker.function_captures {
+        if mutable_capture(checker, captures) {
+            changing.push(name.clone());
+        }
+    }
+    let changing = dependent_functions(checker, changing);
+    for input in std::mem::take(&mut checker.view_calls.roots) {
+        flow::visit_expression(&input, &mut |e| inspect_build(checker, e, &impure, None));
+    }
+    for (module, unit) in units {
+        if !uses_builders(unit) {
+            continue;
         }
         for stmt in &unit.program.statements {
             let StmtKind::Function(f) = &stmt.kind else {
@@ -1596,15 +2050,9 @@ pub(super) fn check_purity(checker: &mut Checker, units: &Modules) {
             }
             if matches!(body.statements.first().map(|s| &s.kind), Some(StmtKind::If { condition, .. })
                 if matches!(&condition.kind, ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.reuse")))
-                && checker.function_captures.get(&name).is_some_and(|globals| {
-                    globals.keys().any(|g| {
-                        g.rsplit_once('.')
-                            .and_then(|(module, n)| checker.globals.get(module)?.get(n))
-                            .is_some_and(|b| !b.frozen && (b.mutable || b.borrowed))
-                    })
-                })
+                && changing.contains(&name)
             {
-                checker.error("P612", "A cached view reads changing global data. Pass it as an input or remove `cached`.", &f.span);
+                checker.error("P612", "This view or a child depends on a change outside its inputs. Pass the data as an input or remove `cached`.", &f.span);
             }
             let mut protected = f
                 .parameters
@@ -1626,7 +2074,9 @@ pub(super) fn check_purity(checker: &mut Checker, units: &Modules) {
                 }
             }
             let mut action = BTreeSet::new();
+            let mut state_types = BTreeMap::new();
             let mut inspect = |e: &Expr| {
+                check_site_type(checker, e, &mut state_types);
                 if let ExprKind::If {
                     condition,
                     then_block,
@@ -1639,7 +2089,7 @@ pub(super) fn check_purity(checker: &mut Checker, units: &Modules) {
                     });
                 }
                 if !action.contains(&e.id) {
-                    inspect_build(checker, e, &impure, &protected);
+                    inspect_build(checker, e, &impure, Some(&protected));
                 }
             };
             for p in &f.parameters {

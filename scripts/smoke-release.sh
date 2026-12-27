@@ -71,6 +71,41 @@ EOF
 ./headless > "$work/headless-native.txt"
 grep -qx 'true' "$work/headless-jit.txt"
 grep -qx 'true' "$work/headless-native.txt"
+if "$work/pear" run headless.pr > "$work/legacy-ui.txt" 2>&1; then
+  echo "The older toolkit must report a missing UI host" >&2
+  exit 1
+fi
+grep -q 'std.ui requires libpear_ui_host' "$work/legacy-ui.txt"
+if "$pear" compile headless.pr --target wasm > "$work/wasm-ui.txt" 2>&1; then
+  echo "WebAssembly must reject std.ui" >&2
+  exit 1
+fi
+grep -q 'std.ui requires a native target' "$work/wasm-ui.txt"
+cat > headless-test.pr <<'EOF'
+import std.testing.{ assert, test }
+import std.ui as ui
+view Form() {
+  var enabled = false
+  Column() {
+    Checkbox(mut enabled, label: "Enabled")
+    if enabled { Status("Ready") }
+  }
+}
+fn draw(mut w: ui.Ui) { ui.draw(mut w, view { Form() }) }
+@test("UI state survives a click")
+fn click() {
+  var w = try ui.open("Preferences", headless: true)
+  draw(mut w)
+  let id = ui.find(w, "checkbox", "Enabled")
+  try assert(id != 0)
+  ui.click(mut w, id)
+  draw(mut w)
+  try assert(ui.find(w, "status", "Ready") != 0)
+  ui.close(mut w)
+}
+EOF
+"$pear" test headless-test.pr > "$work/headless-test.txt"
+grep -qx '1 passed; 0 failed' "$work/headless-test.txt"
 printf 'import std.desktop as desk\nlog("desktop")\n' > desktop.pr
 if "$work/pear" run desktop.pr > "$work/legacy-desktop.txt" 2>&1; then
   echo "Expected the older toolkit to reject desktop programs" >&2
@@ -171,5 +206,5 @@ for command in ("check", "run", "compile"):
     if command == "run":
         assert result["stdout"] == expected, result
 assert (work / "native.txt").read_text() == expected
-print("PASS: unpacked version/help/check/JIT/native build and embedded stdlib")
+print("PASS: unpacked version/help/check/JIT/native build, headless UI and embedded stdlib")
 PY

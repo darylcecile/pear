@@ -449,7 +449,11 @@ impl Checker {
             StmtKind::State(state) => self.check_state(state, &statement.span),
             StmtKind::Model(model) => self.check_model(model, &statement.span),
             StmtKind::Widget { .. } | StmtKind::ViewFor { .. } | StmtKind::View(_) => {
-                self.error("P699", "Internal error: view statement reached checking before lowering.", &statement.span);
+                self.error(
+                    "P699",
+                    "Internal error: view statement reached checking before lowering.",
+                    &statement.span,
+                );
             }
             StmtKind::Import(_)
             | StmtKind::Function(_)
@@ -952,7 +956,16 @@ impl Checker {
         }
         if let Some(constructor) = &class.constructor {
             self.environment.scopes.push(BTreeMap::new());
-            for parameter in &self.result.functions[&canonical].parameters.clone() {
+            for (parameter, declaration) in self.result.functions[&canonical]
+                .parameters
+                .clone()
+                .iter()
+                .zip(&constructor.parameters)
+            {
+                if let Some(default) = &declaration.default {
+                    let actual = self.expression(default);
+                    self.expect(&parameter.ty, &actual, default);
+                }
                 if self.linear_type(&parameter.ty)
                     && parameter.mode != Ownership::Take
                     && !contains_type_variable(&parameter.ty)
@@ -1003,7 +1016,10 @@ impl Checker {
             );
         }
         self.environment = before;
-        if let Some(context) = self.context.take() {
+        if let Some(mut context) = self.context.take() {
+            if self.has_views {
+                views::record_capture_dependencies(self, &mut context);
+            }
             if !class.exported {
                 let signature = self
                     .result

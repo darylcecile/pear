@@ -457,6 +457,9 @@ pub enum TemplatePart {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub module: Option<String>,
+    /// Cleared by view lowering. Ordinary programs keep their original wire format.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_views: bool,
     pub statements: Vec<Stmt>,
     #[serde(default)]
     pub macros: Vec<MacroDecl>,
