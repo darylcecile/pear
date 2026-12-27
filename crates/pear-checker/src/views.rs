@@ -16,8 +16,8 @@ pub(super) use purity::{
     record_receiver, record_root, uses_builders,
 };
 pub(super) use row_borrows::{
-    GuardWrites, RowChanges, action_row_changes, check_row_back_edge, recheck_row_place,
-    record_row_index, record_widget_borrows,
+    GuardWrites, RowChanges, action_row_changes, check_row_back_edge, recheck_row_operands,
+    recheck_row_place, record_row_index, record_widget_borrows,
 };
 pub(super) use storage::check_storage_contracts;
 

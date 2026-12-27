@@ -49,38 +49,45 @@ impl Checker {
                 Literal::String(_) => Type::String,
             },
             ExprKind::Name(name) => self.name(expression, name),
-            ExprKind::Tuple(items) => Type::Tuple(
-                items
+            ExprKind::Tuple(items) => {
+                let types = items
                     .iter()
                     .map(|item| {
                         let ty = self.expression(item);
                         self.check_owned_input(item, &ty);
                         ty
                     })
-                    .collect(),
-            ),
+                    .collect();
+                views::recheck_row_operands(self, items.iter());
+                Type::Tuple(types)
+            }
             ExprKind::List(items) | ExprKind::Set(items) => {
                 let name = if matches!(expression.kind, ExprKind::List(_)) {
                     "List"
                 } else {
                     "Set"
                 };
-                let ty = self.collection_element(items, expression.id);
+                let ty = self.collection_element(items.iter(), expression.id);
+                views::recheck_row_operands(self, items.iter());
                 Type::Named(name.into(), vec![ty])
             }
             ExprKind::Map(items) => {
-                let keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
-                let values = items
-                    .iter()
-                    .map(|(_, value)| value.clone())
-                    .collect::<Vec<_>>();
-                Type::Named(
-                    "Map".into(),
-                    vec![
-                        self.collection_element(&keys, expression.id),
-                        self.collection_element(&values, expression.id),
-                    ],
-                )
+                let (keys, values) = if self.environment.row_changes.is_some() {
+                    // Each value runs before the next key. Check row uses in that order.
+                    let (mut keys, mut values) = (Type::Never, Type::Never);
+                    for (k, v) in items {
+                        keys = self.collection_item(k, keys, expression.id);
+                        values = self.collection_item(v, values, expression.id);
+                    }
+                    views::recheck_row_operands(self, items.iter().flat_map(|(k, v)| [k, v]));
+                    (keys, values)
+                } else {
+                    (
+                        self.collection_element(items.iter().map(|(k, _)| k), expression.id),
+                        self.collection_element(items.iter().map(|(_, v)| v), expression.id),
+                    )
+                };
+                Type::Named("Map".into(), vec![keys, values])
             }
             ExprKind::Unary { operator, operand } => self.unary(expression, operator, operand),
             ExprKind::Binary {
@@ -109,7 +116,14 @@ impl Checker {
                 }
                 let types = operands
                     .iter()
-                    .map(|operand| self.expression(operand))
+                    .enumerate()
+                    .map(|(i, operand)| {
+                        let ty = self.expression(operand);
+                        if i > 0 {
+                            views::recheck_row_place(self, &operands[i - 1]);
+                        }
+                        ty
+                    })
                     .collect::<Vec<_>>();
                 for (index, operator) in operators.iter().enumerate() {
                     if let (Some(left), Some(right)) =
@@ -176,6 +190,10 @@ impl Checker {
                 if known.is_none() {
                     self.error("P101", "With requires a class object.", &expression.span);
                 }
+                views::recheck_row_operands(
+                    self,
+                    std::iter::once(value.as_ref()).chain(fields.iter().map(|(_, v)| v)),
+                );
                 ty
             }
             ExprKind::Try(value) => {
@@ -314,21 +332,28 @@ impl Checker {
         Type::Unknown
     }
 
-    fn collection_element(&mut self, items: &[Expr], literal: NodeId) -> Type {
-        let mut element = Type::Never;
-        for item in items {
-            let ty = self.expression(item);
-            self.check_owned_input(item, &ty);
-            let diagnostics = self.result.diagnostics.len();
-            element = self.join_types(&element, &ty, &item.span);
-            // A later expected type can validate fresh literal members individually.
-            let errors = self.result.diagnostics.split_off(diagnostics);
-            if !errors.is_empty() {
-                self.literal_inference_errors
-                    .entry(literal)
-                    .or_default()
-                    .extend(errors);
-            }
+    fn collection_element<'a>(
+        &mut self,
+        items: impl Iterator<Item = &'a Expr>,
+        literal: NodeId,
+    ) -> Type {
+        items.fold(Type::Never, |element, item| {
+            self.collection_item(item, element, literal)
+        })
+    }
+
+    fn collection_item(&mut self, item: &Expr, element: Type, literal: NodeId) -> Type {
+        let ty = self.expression(item);
+        self.check_owned_input(item, &ty);
+        let diagnostics = self.result.diagnostics.len();
+        let element = self.join_types(&element, &ty, &item.span);
+        // A later expected type can validate fresh literal members individually.
+        let errors = self.result.diagnostics.split_off(diagnostics);
+        if !errors.is_empty() {
+            self.literal_inference_errors
+                .entry(literal)
+                .or_default()
+                .extend(errors);
         }
         element
     }
@@ -1000,15 +1025,16 @@ impl Checker {
                 );
             }
         }
-        if self.environment.row_changes.is_some()
-            && let Some((_, earlier)) = arguments.split_last()
-        {
-            views::recheck_row_place(self, callee);
-            for argument in earlier {
-                if argument.mode != Ownership::Take {
-                    views::recheck_row_place(self, &argument.value);
-                }
-            }
+        if !arguments.is_empty() {
+            views::recheck_row_operands(
+                self,
+                std::iter::once(callee).chain(
+                    arguments
+                        .iter()
+                        .filter(|a| a.mode != Ownership::Take)
+                        .map(|a| &a.value),
+                ),
+            );
         }
         if assigned.len() < parameters.len() {
             let declaration = canonical

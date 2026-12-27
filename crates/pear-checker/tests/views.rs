@@ -155,7 +155,8 @@ fn row_borrows_follow_branches_and_loop_edges() {
     let app = |handler: &str| {
         format!(
             r#"
-class Group {{ construct(members: List[String], others: List[String]) {{}} }}
+class Group {{ var count: Nat = 0
+  construct(members: List[String], others: List[String]) {{}} }}
 fn change(mut items: List[String]) {{}}
 fn check_items(mut items: List[String]) -> Bool {{ false }}
 fn choose_index(mut groups: List[Group]) -> Nat {{ 0 }}
@@ -180,6 +181,13 @@ view App(mut groups: List[Group], choose: Bool) {{
         "match choose { true if check_items(mut group.members) => {}, true => {}, false => { log(member) } }",
     ));
     accepts(&app("show(member + \"!\", rename(mut group.members))"));
+    accepts(&app("log(member == \"Ada\" == rename(mut group.members))"));
+    accepts(&app(
+        "let m = {\"first\": member + \"!\", rename(mut group.members): \"last\"}",
+    ));
+    accepts(&app(
+        "var out = [0, 0]\n(out[choose_index(mut groups)], out[1]) = (group.count, 1)",
+    ));
     for stale in [
         "if choose { change(mut group.members) }\nlog(member)",
         "groups = []\nmember = \"Ada\"",
@@ -194,6 +202,17 @@ view App(mut groups: List[Group], choose: Bool) {{
         "log(group.members[choose_index(mut groups)])",
         "log(member + rename(mut group.members))",
         "show(member, rename(mut group.members))",
+        "log(member == rename(mut group.members))",
+        "let names = [member, rename(mut group.members)]",
+        "let pair = (member, rename(mut group.members))",
+        "let names = set {member, rename(mut group.members)}",
+        "let m = {member: rename(mut group.members)}",
+        "let m = {\"first\": rename(mut group.members), member + \"!\": \"last\"}",
+        "let rows = [group, Group([choose_index(mut groups).to_string()], [])]",
+        "let copy = group with { members: [choose_index(mut groups).to_string()] }",
+        "let copy = Group([], []) with { members: group.members, others: [choose_index(mut groups).to_string()] }",
+        "var out = [\"\"]\nout[choose_index(mut groups)] = member",
+        "var out = [\"\"]\nout[choose_index(mut groups)] += member + \"!\"",
         "match choose { true if check_items(mut group.members) => {}, _ if check_items(mut group.members) => {}, false => { log(member) }, _ => {} }",
     ] {
         let result = check(unit(&app(stale)), BTreeMap::new());

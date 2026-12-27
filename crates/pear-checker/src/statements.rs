@@ -301,8 +301,12 @@ impl Checker {
                 value,
                 operator,
             } => {
+                if self.environment.row_changes.is_some() && operator != "=" {
+                    // Compound assignment evaluates the target to read it, then again to store.
+                    self.place_type(target);
+                }
                 let actual = self.result_expression(value);
-                self.assign(target, value, &actual, operator);
+                self.assign(target, value, &actual, operator, operator == "=");
             }
             StmtKind::Return(expression) => {
                 if let Some(expression) = expression {
@@ -729,7 +733,14 @@ impl Checker {
         self.loop_depth -= 1;
     }
 
-    fn assign(&mut self, target: &Expr, value: &Expr, actual: &Type, operator: &str) {
+    fn assign(
+        &mut self,
+        target: &Expr,
+        value: &Expr,
+        actual: &Type,
+        operator: &str,
+        deferred_rhs: bool,
+    ) {
         if let ExprKind::Tuple(targets) = &target.kind {
             if let Type::Tuple(types) = actual {
                 if targets.len() != types.len() {
@@ -740,7 +751,8 @@ impl Checker {
                         ExprKind::Tuple(items) => items.get(index).unwrap_or(value),
                         _ => value,
                     };
-                    self.assign(target, component, ty, operator);
+                    // Tuple unpacking copies the components before it evaluates any target.
+                    self.assign(target, component, ty, operator, false);
                 }
             } else {
                 self.error(
@@ -752,6 +764,9 @@ impl Checker {
             return;
         }
         let expected = self.place_type(target);
+        if deferred_rhs {
+            views::recheck_row_place(self, value);
+        }
         let Some((place, binding)) = self.place(target) else {
             self.error(
                 "P200",

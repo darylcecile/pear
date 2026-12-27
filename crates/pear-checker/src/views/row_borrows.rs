@@ -136,6 +136,22 @@ pub(crate) fn recheck_row_place(checker: &mut Checker, e: &Expr) {
     }
 }
 
+pub(crate) fn recheck_row_operands<'a>(
+    checker: &mut Checker,
+    operands: impl Iterator<Item = &'a Expr>,
+) {
+    if checker
+        .environment
+        .row_changes
+        .as_ref()
+        .is_some_and(|c| !c.is_empty())
+    {
+        for operand in operands {
+            recheck_row_place(checker, operand);
+        }
+    }
+}
+
 pub(crate) fn check_row_back_edge(checker: &mut Checker, start: usize, continuing: &[Environment]) {
     for i in start..checker.view_calls.row_uses.len() {
         let (list, span) = &checker.view_calls.row_uses[i];
