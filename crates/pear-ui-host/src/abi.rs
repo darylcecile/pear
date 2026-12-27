@@ -523,6 +523,11 @@ pub fn process_cpu_time() -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_micros(micros))
 }
 
+#[cfg(not(unix))]
+pub fn process_cpu_time() -> Result<std::time::Duration> {
+    Err("this CPU measurement driver requires a Unix host".into())
+}
+
 #[cfg(all(feature = "native-check", target_os = "macos"))]
 pub(crate) fn native_accessibility_children(window: &winit::window::Window) -> Result<usize> {
     use objc2::{msg_send, rc::Retained, runtime::AnyObject};

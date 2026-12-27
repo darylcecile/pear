@@ -148,6 +148,9 @@ impl Draft {
         if self.indices.contains_key(&node.id) {
             return Err("duplicate UI node: use a distinct key for each row".into());
         }
+        if content != 0 && !self.slots.contains_key(&content) {
+            return Err("UI slot is open, stale, or already placed".into());
+        }
         self.charge(
             node.text.len()
                 + node.label.len()
