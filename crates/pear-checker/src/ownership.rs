@@ -304,6 +304,10 @@ impl Checker {
     }
 
     pub(crate) fn borrow_binding(&mut self, expression: &Expr, binding: &mut Binding) {
+        if self.has_views && !binding.mutable && matches!(binding.ty, Type::Function(_)) {
+            let target = views::call_target(self, expression);
+            self.view_calls.aliases.insert(binding.identity, target);
+        }
         if is_copy(&binding.ty, &self.result.refinements) {
             return;
         }

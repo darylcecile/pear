@@ -139,9 +139,15 @@ fn build_is_pure_but_actions_can_change_values() {
         "var n = 0\nfn change() { n += 1 }\nfn indirect() { change() }\nview App() { indirect() }",
         "fn change(mut n: Nat) { n += 1 }\nview App(mut n: Nat) { change(mut n) }",
         "import std.data as data\nview App(mut xs: List[Nat]) { for x at i in mut xs { data.remove(mut xs, i) } }",
+        "var n = 0\nfn change() { n += 1 }\nview App() { let invoke = change\nColumn() { invoke() } }",
+        "var n = 0\nfn change() { n += 1 }\nfn indirect() { let invoke = fn() { change() }\ninvoke() }\nview App() { indirect() }",
+        "class Counter { var n: Nat = 0\nfn increment() { n += 1 } }\nview App(mut count: Counter) { count.increment() }",
     ] {
         rejects(text, "P610");
     }
+    accepts(
+        "fn title(n: Nat) -> String { n.to_string() }\nview App() { let show = title\nText(show(4)) }",
+    );
 }
 
 #[test]
@@ -187,6 +193,10 @@ view App(mut items: List[Nat]) {
         "view App() { var n = 1\nButton(\"+\", on_click: fn() { n = try Ok(2) }) }",
         "P615",
     );
+    rejects(
+        "fn consume(take xs: List[Nat]) {}\nview App() { var xs = [1]\nButton(\"x\", on_click: fn() { consume(take xs) }) }",
+        "P201",
+    );
 }
 
 #[test]
@@ -213,6 +223,26 @@ kit.close(mut window)
     rejects(
         "view Bad() { LazyColumn(row_height: 24) { Text(\"no loop\") } }",
         "P616",
+    );
+    rejects(
+        "view Items[T](xs: List[T]) { for x in xs by x { Text(\"x\") } }\nview App() { Items([false]) }",
+        "P616",
+    );
+    rejects(
+        "view App(xs: String) { for x at i in xs { Text(x) } }",
+        "P616",
+    );
+    rejects(
+        "view App(xs: List[String]) { for x in mut xs { Text(x) } }",
+        "P202",
+    );
+    rejects(
+        "var count = 0\nfn read() -> Nat { count }\nview Child() { Text(read().to_string()) }\ncached view App() { Child() }",
+        "P612",
+    );
+    rejects(
+        "import std.ui as ui\nview Child[T](v: T) { var xs = [v] }\nfn redraw[T](mut window: ui.Ui, v: T) { ui.draw(mut window, view { Child(v) }) }",
+        "P617",
     );
 }
 
@@ -256,4 +286,10 @@ fn lowering_is_idempotent_and_hidden_operations_are_not_callable() {
     }
     rejects("import std.ui as gui\nlet leak = gui.restore", "P618");
     rejects("view App() {}\nlet raw = App", "P618");
+    rejects("import std.ui.{ restore }\nlet leak = restore", "P618");
+    rejects(
+        "import std.ui as ui\nvar s = ui.signal(1)\ns = s with { version: 0 }",
+        "P618",
+    );
+    rejects("import std.ui as ui\nlet token = ui.Action(7)", "P618");
 }

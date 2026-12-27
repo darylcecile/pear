@@ -11,7 +11,7 @@ use pear_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
@@ -103,6 +103,7 @@ struct Document {
     function_signatures: BTreeMap<String, String>,
     library_members: BTreeMap<String, BTreeMap<String, String>>,
     analysis: Option<Analysis>,
+    view_keywords: BTreeSet<usize>,
 }
 
 impl Document {
@@ -117,17 +118,23 @@ impl Document {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| uri.clone());
         let source = SourceFile::new(path, text);
-        let (program, diagnostics, function_signatures, analysis) =
-            match pear_parser::parse(&source) {
-                Ok(program) => {
+        let (program, diagnostics, function_signatures, analysis, view_keywords) =
+            match pear_parser::parse_with_view_keywords(&source) {
+                Ok((program, keywords)) => {
                     let (diagnostics, function_signatures, analysis) = if check {
                         check_source(&source, &program, search_paths)
                     } else {
                         (vec![], BTreeMap::new(), None)
                     };
-                    (Some(program), diagnostics, function_signatures, analysis)
+                    (
+                        Some(program),
+                        diagnostics,
+                        function_signatures,
+                        analysis,
+                        keywords,
+                    )
                 }
-                Err(diagnostics) => (None, diagnostics, BTreeMap::new(), None),
+                Err(diagnostics) => (None, diagnostics, BTreeMap::new(), None, BTreeSet::new()),
             };
         let declarations = program
             .as_ref()
@@ -147,6 +154,7 @@ impl Document {
             function_signatures,
             library_members,
             analysis,
+            view_keywords,
         }
     }
 }
@@ -188,10 +196,24 @@ fn library_members(
         for item in &module.program.statements {
             match &item.kind {
                 StmtKind::Function(f) if f.exported => {
-                    members.insert(f.name.clone(), function_signature(f, &module.source));
+                    if import.module == "std.ui" && pear_checker::hidden_ui_operation(&f.name) {
+                        continue;
+                    }
+                    let detail = if import.module == "std.ui" && pear_checker::is_widget_function(f)
+                    {
+                        let mut public = f.clone();
+                        public.parameters.drain(..2);
+                        declaration_signature(&public, &module.source, "view")
+                    } else {
+                        function_signature(f, &module.source)
+                    };
+                    members.insert(f.name.clone(), detail);
                 }
                 StmtKind::View(view) if view.function.exported => {
-                    members.insert(view.function.name.clone(), view_signature(view, &module.source));
+                    members.insert(
+                        view.function.name.clone(),
+                        view_signature(view, &module.source),
+                    );
                 }
                 StmtKind::Class(class) if class.exported => {
                     members.insert(class.name.clone(), format!("class {}", class.name));
@@ -234,13 +256,22 @@ fn check_source(
         return (diagnostics, BTreeMap::new(), None);
     }
     let checked = pear_checker::check(entry, modules);
-    let function_signatures = checked
+    let analysis = Analysis::new(&checked, program);
+    let function_signatures = analysis
         .functions
         .iter()
         .filter(|(name, _)| !name.starts_with("pear.runtime."))
-        .map(|(name, signature)| (name.clone(), format_function_type(name, signature)))
+        .map(|(name, signature)| {
+            (
+                name.clone(),
+                analysis
+                    .view_signatures
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| format_function_type(name, signature)),
+            )
+        })
         .collect();
-    let analysis = Analysis::new(&checked);
     (checked.diagnostics, function_signatures, Some(analysis))
 }
 
@@ -519,7 +550,7 @@ impl Server {
             return items;
         }
         let mut items = BTreeMap::<String, Value>::new();
-        for keyword in KEYWORDS {
+        for keyword in KEYWORDS.iter().chain(["view", "cached"].iter()) {
             if keyword.starts_with(&prefix) {
                 items.insert(
                     (*keyword).to_owned(),
@@ -852,11 +883,24 @@ impl Server {
             .as_ref()
             .map(|analysis| semantic_overrides(analysis, &document.source.path))
             .unwrap_or_default();
+        let views: HashSet<_> = document
+            .declarations
+            .iter()
+            .filter(|d| {
+                d.kind == 3
+                    && (d.detail.starts_with("view ") || d.detail.starts_with("cached view "))
+            })
+            .map(|d| json_range_to_tuple(&d.selection))
+            .collect();
         let mut tokens = lexical_tokens(&document.source)
             .into_iter()
             .map(|token| {
                 let resolved = overrides.get(&(token.start, token.end));
-                let token_type = if declarations.contains(&token.range) {
+                let token_type = if document.view_keywords.contains(&token.start) {
+                    0
+                } else if views.contains(&token.range) {
+                    2
+                } else if declarations.contains(&token.range) {
                     token.declaration_type
                 } else {
                     resolved.map_or(token.kind, |(kind, _)| *kind)
@@ -1262,7 +1306,16 @@ fn collect_statements(
             }
             StmtKind::View(view) => {
                 let f = &view.function;
-                add_declaration(uri, source, &f.name, view_signature(view, source), 3, &f.span, container, declarations);
+                add_declaration(
+                    uri,
+                    source,
+                    &f.name,
+                    view_signature(view, source),
+                    3,
+                    &f.span,
+                    container,
+                    declarations,
+                );
                 collect_function_locals(uri, source, f, declarations);
             }
             StmtKind::Type(declaration) => {
@@ -1378,29 +1431,60 @@ fn collect_statements(
             StmtKind::Binding {
                 pattern,
                 annotation,
-                value, ..
+                value,
+                ..
             } => {
                 let detail = annotation
                     .as_ref()
                     .map(type_name)
                     .unwrap_or_else(|| "local value".into());
                 collect_pattern(uri, source, pattern, &detail, container, declarations);
-                collect_expr_blocks(value, &mut |block| collect_block(uri, source, block, container, declarations));
+                collect_expr_blocks(value, &mut |block| {
+                    collect_block(uri, source, block, container, declarations)
+                });
             }
-            StmtKind::Expression(value) | StmtKind::Return(Some(value)) | StmtKind::Assignment { value, .. } => {
-                collect_expr_blocks(value, &mut |block| collect_block(uri, source, block, container, declarations));
+            StmtKind::Expression(value)
+            | StmtKind::Return(Some(value))
+            | StmtKind::Assignment { value, .. } => {
+                collect_expr_blocks(value, &mut |block| {
+                    collect_block(uri, source, block, container, declarations)
+                });
             }
             StmtKind::Widget { call, children } => {
-                collect_expr_blocks(call, &mut |block| collect_block(uri, source, block, container, declarations));
+                collect_expr_blocks(call, &mut |block| {
+                    collect_block(uri, source, block, container, declarations)
+                });
                 collect_block(uri, source, children, container, declarations);
             }
-            StmtKind::ViewFor { item, index, iterable, body, .. } => {
+            StmtKind::ViewFor {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
                 let offset = statement.span.start.offset;
                 if let Some(header) = source.text.get(offset..iterable.span.start.offset) {
-                    let names = lexical_spans(header).into_iter().filter(|(_, _, kind)| *kind != COMMENT).skip(1).step_by(2);
-                    for ((start, end, _), (name, detail)) in names.zip(std::iter::once((item, "loop value")).chain(index.iter().map(|i| (i, "loop index: Nat")))) {
+                    let names = lexical_spans(header)
+                        .into_iter()
+                        .filter(|(_, _, kind)| *kind != COMMENT)
+                        .skip(1)
+                        .step_by(2);
+                    for ((start, end, _), (name, detail)) in names.zip(
+                        std::iter::once((item, "loop value"))
+                            .chain(index.iter().map(|i| (i, "loop index: Nat"))),
+                    ) {
                         if let Ok(span) = source.span(offset + start, offset + end) {
-                            add_declaration(uri, source, name, detail.into(), 6, &span, container, declarations);
+                            add_declaration(
+                                uri,
+                                source,
+                                name,
+                                detail.into(),
+                                6,
+                                &span,
+                                container,
+                                declarations,
+                            );
                         }
                     }
                 }
@@ -1435,33 +1519,65 @@ fn collect_expr_blocks(expr: &ast::Expr, visit: &mut impl FnMut(&Block)) {
     use ast::ExprKind::*;
     match &expr.kind {
         ViewBlock(body) | Lambda { body, .. } => visit(body),
-        If { condition, then_block, else_block } => {
+        If {
+            condition,
+            then_block,
+            else_block,
+        } => {
             collect_expr_blocks(condition, visit);
             visit(then_block);
-            if let Some(body) = else_block { visit(body); }
+            if let Some(body) = else_block {
+                visit(body);
+            }
         }
         Match { value, arms } => {
             collect_expr_blocks(value, visit);
-            for arm in arms { visit(&arm.body); }
+            for arm in arms {
+                visit(&arm.body);
+            }
         }
-        Call { callee, arguments, .. } => {
+        Call {
+            callee, arguments, ..
+        } => {
             collect_expr_blocks(callee, visit);
-            for arg in arguments { collect_expr_blocks(&arg.value, visit); }
+            for arg in arguments {
+                collect_expr_blocks(&arg.value, visit);
+            }
         }
-        Tuple(items) | List(items) | Set(items) | CompareChain { operands: items, .. } => {
-            for item in items { collect_expr_blocks(item, visit); }
+        Tuple(items)
+        | List(items)
+        | Set(items)
+        | CompareChain {
+            operands: items, ..
+        } => {
+            for item in items {
+                collect_expr_blocks(item, visit);
+            }
         }
         Map(entries) => {
-            for (k, v) in entries { collect_expr_blocks(k, visit); collect_expr_blocks(v, visit); }
+            for (k, v) in entries {
+                collect_expr_blocks(k, visit);
+                collect_expr_blocks(v, visit);
+            }
         }
-        Binary { left, right, .. } | Index { value: left, index: right } => {
+        Binary { left, right, .. }
+        | Index {
+            value: left,
+            index: right,
+        } => {
             collect_expr_blocks(left, visit);
             collect_expr_blocks(right, visit);
         }
-        Unary { operand, .. } | Try(operand) | Await(operand) | Spawn(operand) | Member { value: operand, .. } => collect_expr_blocks(operand, visit),
+        Unary { operand, .. }
+        | Try(operand)
+        | Await(operand)
+        | Spawn(operand)
+        | Member { value: operand, .. } => collect_expr_blocks(operand, visit),
         With { value, fields } => {
             collect_expr_blocks(value, visit);
-            for (_, field) in fields { collect_expr_blocks(field, visit); }
+            for (_, field) in fields {
+                collect_expr_blocks(field, visit);
+            }
         }
         Literal(_) | Name(_) => {}
     }
@@ -1487,7 +1603,12 @@ fn collect_function(
     collect_function_locals(uri, source, function, declarations);
 }
 
-fn collect_function_locals(uri: &str, source: &SourceFile, function: &ast::FunctionDecl, declarations: &mut Vec<Declaration>) {
+fn collect_function_locals(
+    uri: &str,
+    source: &SourceFile,
+    function: &ast::FunctionDecl,
+    declarations: &mut Vec<Declaration>,
+) {
     let start = declarations.len();
     for parameter in &function.parameters {
         add_declaration(
@@ -1589,10 +1710,18 @@ fn function_signature(function: &ast::FunctionDecl, source: &SourceFile) -> Stri
 }
 
 fn view_signature(view: &ast::ViewDecl, source: &SourceFile) -> String {
-    declaration_signature(&view.function, source, if view.cached { "cached view" } else { "view" })
+    declaration_signature(
+        &view.function,
+        source,
+        if view.cached { "cached view" } else { "view" },
+    )
 }
 
-fn declaration_signature(function: &ast::FunctionDecl, source: &SourceFile, keyword: &str) -> String {
+fn declaration_signature(
+    function: &ast::FunctionDecl,
+    source: &SourceFile,
+    keyword: &str,
+) -> String {
     let params = function
         .parameters
         .iter()
@@ -1603,8 +1732,14 @@ fn declaration_signature(function: &ast::FunctionDecl, source: &SourceFile, keyw
                     .text
                     .get(default.span.start.offset..default.span.end.offset)
             {
-                detail.push_str(" = ");
-                detail.push_str(text);
+                match (keyword, text) {
+                    ("view", "no_action" | "no_view") => detail.push_str(" (optional)"),
+                    ("view", "default_style") => detail.push_str(" = Style()"),
+                    _ => {
+                        detail.push_str(" = ");
+                        detail.push_str(text);
+                    }
+                }
             }
             detail
         })
@@ -1618,7 +1753,13 @@ fn declaration_signature(function: &ast::FunctionDecl, source: &SourceFile, keyw
     let mut text = format!("{keyword} {}{generics}({params})", function.name);
     if keyword == "fn" {
         text.push_str(" -> ");
-        text.push_str(&function.return_type.as_ref().map(type_name).unwrap_or_else(|| "Unit".into()));
+        text.push_str(
+            &function
+                .return_type
+                .as_ref()
+                .map(type_name)
+                .unwrap_or_else(|| "Unit".into()),
+        );
     }
     if !function.uses.is_empty() {
         text.push_str(&format!(" uses {}", function.uses.join(", ")));
@@ -2288,6 +2429,38 @@ mod tests {
             .iter()
             .map(|item| item["label"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn views_expose_source_signatures_and_definition_sites() {
+        let mut server = Server::default();
+        let uri = "file:///pear-view-features.pr";
+        open(
+            &mut server,
+            uri,
+            "import std.ui as ui\ncached view Label(title: String) { ui.Text(title) }\nview App() { Label(\"Hello\") }",
+        );
+        let detail = server.hover(&at(uri, 2, 15));
+        assert!(
+            detail["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("cached view Label(title: String)"),
+            "{detail}"
+        );
+        let location = server.definition(&at(uri, 2, 15));
+        assert_eq!(location["range"]["start"]["line"], 1);
+        let widget = server.hover(&at(uri, 1, 39));
+        assert!(
+            widget["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("view Text(value: String"),
+            "{widget}"
+        );
+        let completion = labels(&server.completion(&at(uri, 1, 38)));
+        assert!(completion.iter().any(|n| n == "Text"));
+        assert!(!completion.iter().any(|n| n == "restore"));
     }
 
     #[test]
