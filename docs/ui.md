@@ -169,8 +169,9 @@ view Basket(mut fruits: List[String]) {
 }
 ```
 
-`return`, `break` and `continue` cannot leave a layout or a child block
-that is still open. Use `if` to leave out a widget:
+In the code that builds a view, `return`, `break` and `continue` cannot leave
+a layout or a child block that is still open. In an action, `return` is fine.
+Use `if` to leave out a widget:
 
 ```pear
 view Guests(names: List[String]) {
@@ -685,7 +686,7 @@ Close it before you open the next one. Headless windows have no such limit.
 | `P612` | A `cached view` has a `mut`, `View` or `Action` input, an action, an input that cannot be compared, or reads a global. | Pass plain values or a `ui.Signal`. Remove the action. |
 | `P613` | Saved state clashes with another name, has no clear type, changes type, or holds a task or a one-call UI value. | Rename the variable, add a type such as `var names: List[String] = []`, or keep the value in the action. |
 | `P614` | A child block, `View` or `Action` is in the wrong place. | Call `content()` and actions only where the message says. Give a child block only to a layout widget or a view with `content: View`. |
-| `P615` | `try` or `return value` is in a view or an action, or `return`, `break` or `continue` leaves an open layout or child block. | Use `match` in the action. Use `if` to leave out a widget. |
+| `P615` | `try` or `return value` is in a view or an action, or `return`, `break` or `continue` in view code leaves an open layout or child block. | Use `match` in the action. Use `if` to leave out a widget. |
 | `P616` | `at`, `mut` or `by` is outside a view loop, or a `LazyColumn` does not contain one `for` over a list. | Use these forms only in a view `for` loop. |
 | `P617` | The root call has the wrong form. | Use `try ui.run(title, view { App() })`, `ui.draw(mut window, view { App() })` or `var window = try ui.test(view { App() })`. |
 | `P618` | The program uses a view as a value or calls an internal UI function. | Call views only in a view. Use `ui.signal`, `get` and `ui.set` for signals. |
