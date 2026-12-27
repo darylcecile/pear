@@ -431,6 +431,9 @@ impl CPaint {
             color: raw,
             text,
         } = self;
+        if kind > 3 {
+            return Err("invalid UI paint kind".into());
+        }
         let color = color(raw)?.ok_or("paint requires a UI color")?;
         if [x, y, w, h]
             .iter()
@@ -905,6 +908,9 @@ unsafe extern "C" fn pear_ui_send(
     y: f64,
 ) -> i32 {
     command(ui, |s| {
+        if kind > 4 {
+            return Err("invalid UI input kind".into());
+        }
         // SAFETY: the caller supplies readable UTF-8 input for this call.
         let text: String = unsafe { text.copy()? };
         if !x.is_finite() || !y.is_finite() {
@@ -915,6 +921,9 @@ unsafe extern "C" fn pear_ui_send(
         }
         if kind == 1 && !s.text_target(node) {
             return Err("UI text input requires an enabled, focusable Input target".into());
+        }
+        if kind == 2 && node != 0 && !s.focus_target(node) {
+            return Err("UI key input requires an enabled, focusable target".into());
         }
         let input = match kind {
             0 => Input::Click(node),

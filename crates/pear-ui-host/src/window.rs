@@ -184,6 +184,9 @@ impl Window {
                 height,
                 scale,
             } => validate_size(width, height, scale)?,
+            Input::SetValue(_, value) if !value.is_finite() => {
+                return Err("UI input values must be finite".into());
+            }
             Input::Key {
                 key: Key::Paste, ..
             } => {

@@ -480,6 +480,13 @@ impl Session {
             .get(&id)
             .is_some_and(|n| n.kind == Kind::Input && n.flags.focus && !n.flags.disabled)
     }
+
+    pub(crate) fn focus_target(&self, id: Id) -> bool {
+        self.retained
+            .nodes
+            .get(&id)
+            .is_some_and(|n| n.flags.focus && !n.flags.disabled)
+    }
 }
 
 pub(crate) fn validate_rows(count: u64, height: f64) -> Result<()> {
