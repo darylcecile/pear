@@ -74,8 +74,16 @@
           }
         },
         {
-          "match": "(?<=[(:,=])\\s*(view)(?=\\s*\\{)",
+          "match": "(?:^|(?<=[(:,=]))\\s*(view)(?=\\s*\\{)",
           "captures": { "1": { "name": "storage.type.pear" } }
+        },
+        {
+          "name": "support.function.pear",
+          "match": "\\b(?:Column|Row|Stack|Scroll|LazyColumn|Spacer|Divider|Text|Heading|Status|Progress|Button|Input|Checkbox|Switch|Slider|Canvas)(?=\\s*\\()"
+        },
+        {
+          "match": "(?<=:)\\s*(View|Action)\\b",
+          "captures": { "1": { "name": "support.type.pear" } }
         },
         {
           "begin": "\\b(for)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)(?:\\s+(at)\\s+([\\p{L}_][\\p{L}\\p{N}_]*))?\\s+(in)\\b",
