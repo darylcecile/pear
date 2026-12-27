@@ -2381,6 +2381,16 @@ static void builders_and_codepoints(void) {
     CHECK(!B("std.builder.append", builder, N(1))); clear_error();
     CHECK(!B("std.builder.append", S("x"), S("x"))); clear_error();
     CHECK(!B("std.builder.missing", builder)); clear_error();
+    PearValue *append_args[] = {drain_builder, S("more")};
+    atomic_int cancelled = 1;
+    c->batch_cancel = &cancelled;
+    CHECK(!pear_builder_op(c, PEAR_BUILDER_APPEND, 2, append_args));
+    CHECK(!strcmp(pear_context_error(c), "task cancelled"));
+    c->batch_cancel = NULL;
+    clear_error();
+    pear_freeze(drain_builder);
+    CHECK(!pear_builder_op(c, PEAR_BUILDER_APPEND, 2, append_args)); clear_error();
+    text(ok(B("std.builder.to_text", drain_builder)), "reuse");
     Buffer full = {.size = SIZE_MAX / 2, .capacity = SIZE_MAX / 2};
     CHECK(!buffer_append(c, &full, "xx", 2)); clear_error();
     EDGES("std.builder.create"); EDGES("std.builder.to_text", B("std.builder.create"));
@@ -2529,6 +2539,8 @@ static void json_documents(void) {
     CHECK(pear_as_nat(c, ok(B("std.json.parser_feed", literal, O(pear_bytes((const uint8_t *)"  -12 true", 10)), O(pear_bool(0))))) == 5);
     PearValue *whole = O(pear_result_take(c, B("std.json.parser_finish", literal)));
     CHECK(integer(ok(B("std.json.doc_int", whole, B("std.json.doc_root", whole)))) == -12);
+    EDGES("std.json.doc_int", whole, B("std.json.doc_root", whole));
+    EDGES("std.json.doc_emit", last, price);
     const char *invalid[] = {"", "1e+", "0.", "2 3", "nul", "\"unterminated", "{\"x\" 1}", "[1", "[2eX]"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
         err(B("std.json.doc_parse", S(invalid[i])));
@@ -2551,6 +2563,7 @@ static void json_documents(void) {
     PearValue *unicode_root = B("std.json.doc_root", unicode);
     PearValue *fruit = O(pear_clone(c, ok(B("std.json.doc_field", unicode, unicode_root, S("é")))));
     text(ok(B("std.json.doc_string", unicode, fruit)), "🍐");
+    EDGES("std.json.doc_string", unicode, fruit);
     const char duplicate[] = "{\"é\":1,\"\\u00e9\":2}";
     PearValue *bad = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
     err(B("std.json.parser_feed", bad, O(pear_bytes((const uint8_t *)duplicate, sizeof(duplicate) - 1)), O(pear_bool(1))));
@@ -2672,6 +2685,24 @@ static void map_index(void) {
     PearValue *pair[] = {I(1), O(pear_float(2.5))}, *natural_pair[] = {N(1), O(pear_float(2.5))}, *other_pair[] = {I(2), O(pear_float(2.5))};
     PearValue *many = B("std.data.map");
     for (int i = 0; i < 20; ++i) B("std.data.put", many, I(i), I(i));
+    EDGES("std.data.get", many, I(21));
+    EDGES("std.data.text", B("std.data.bytes", S("valid")));
+    PearValue *get_args[] = {many, I(3)};
+    /* Neither a failed value clone nor a failed Result allocation is a map miss. */
+    for (long i = 0; i < 2; ++i) {
+        fail_allocation = i;
+        CHECK(!pear_data_op(c, PEAR_DATA_GET, 2, get_args));
+        fail_allocation = -1;
+        CHECK(!strcmp(pear_context_error(c), "out of memory"));
+        clear_error();
+    }
+    atomic_int cancelled = 1;
+    c->batch_cancel = &cancelled;
+    CHECK(!pear_data_op(c, PEAR_DATA_GET, 2, get_args));
+    CHECK(!strcmp(pear_context_error(c), "task cancelled"));
+    c->batch_cancel = NULL;
+    clear_error();
+    CHECK(integer(ok(O(pear_data_op(c, PEAR_DATA_GET, 2, get_args)))) == 3);
     PearValue *function = O(pear_function(c, "f", 1, (PearValue *[]){pear_int(1)}));
     PearValue *probes[] = {
         I(0), N(0), O(pear_float(0)), O(pear_float(-0.0)), I(-1), O(pear_float(-1)), I(7), N(7), O(pear_float(7)),

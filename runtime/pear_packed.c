@@ -74,16 +74,30 @@ static int packed_write(PearContext *c, Packed *p, size_t index, PackedNumber va
     return 1;
 }
 
+static PearValue *packed_get(PearContext *c, int natural, PearValue *const *args) {
+    Resource *r = get_resource(c, args[0], natural ? RESOURCE_PACKED_NATS : RESOURCE_PACKED_INTS);
+    if (!r) return NULL;
+    const Packed *p = r->state;
+    uint64_t index = pear_as_nat(c, args[1]);
+    if (pear_context_failed(c)) return NULL;
+    if (index >= p->length) return primitive_data_error(c, "packed index out of bounds");
+    size_t at = p->offset + (size_t)index;
+    PackedNumber n = p->pages[at / PACKED_PAGE]->items[at % PACKED_PAGE];
+    return primitive_result(c, 1, natural ? pear_nat(n.natural) : pear_int(n.integer));
+}
+
 static PearValue *packed_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     int natural = !strncmp(op, "nats", 4);
     if (!natural && strncmp(op, "ints", 4)) { pear_fail(c, "unknown packed type"); return NULL; }
     enum ResourceKind kind = natural ? RESOURCE_PACKED_NATS : RESOURCE_PACKED_INTS;
     op += 4;
     if (!*op) return arity(c, count, 0) ? packed_new(c, kind) : NULL;
-    int size = !strcmp(op, "_size"), get = !strcmp(op, "_get"), slice = !strcmp(op, "_slice");
+    if (!strcmp(op, "_get"))
+        return pear_data_op(c, natural ? PEAR_DATA_PACKED_NAT : PEAR_DATA_PACKED_INT, count, args);
+    int size = !strcmp(op, "_size"), slice = !strcmp(op, "_slice");
     int push = !strcmp(op, "_push"), set = !strcmp(op, "_set");
-    if (!size && !get && !slice && !push && !set) { pear_fail(c, "unknown packed operation"); return NULL; }
-    if (!arity(c, count, size ? 1 : (get || push) ? 2 : 3)) return NULL;
+    if (!size && !slice && !push && !set) { pear_fail(c, "unknown packed operation"); return NULL; }
+    if (!arity(c, count, size ? 1 : push ? 2 : 3)) return NULL;
     Resource *r = get_resource(c, args[0], kind);
     if (!r) return NULL;
     Packed *p = r->state;
@@ -98,11 +112,6 @@ static PearValue *packed_call(PearContext *c, const char *op, size_t count, Pear
         return primitive_result(c, 1, packed_slice(c, p, kind, (size_t)index, (size_t)length));
     }
     if (!push && index >= p->length) return primitive_data_error(c, "packed index out of bounds");
-    if (get) {
-        size_t at = p->offset + (size_t)index;
-        PackedNumber n = p->pages[at / PACKED_PAGE]->items[at % PACKED_PAGE];
-        return primitive_result(c, 1, natural ? pear_nat(n.natural) : pear_int(n.integer));
-    }
     if (!mutable(c, args[0])) return NULL;
     PackedNumber n;
     if (natural) n.natural = pear_as_nat(c, args[count - 1]);

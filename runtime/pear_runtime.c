@@ -3001,10 +3001,13 @@ static int sort_items(PearContext *c, PearValue **items, size_t count) {
     return valid;
 }
 #include "pear_packed.c"
-static PearValue *data_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
-    if (!strncmp(op, "packed_", 7)) return packed_call(c, op + 7, count, args);
-    if (!strcmp(op, "slice_bytes")) {
-        if (!arity(c, count, 3) || !require(c, args[0], PEAR_BYTES)) return NULL;
+PearValue *pear_data_op(PearContext *c, PearDataOp op, size_t count, PearValue *const *args) {
+    size_t expected = op == PEAR_DATA_TEXT ? 1 : (op == PEAR_DATA_SLICE_BYTES || op == PEAR_DATA_PUT) ? 3 : 2;
+    if (!pear_ready(c) || !arity(c, count, expected)) return NULL;
+    if (op == PEAR_DATA_PACKED_INT || op == PEAR_DATA_PACKED_NAT)
+        return packed_get(c, op == PEAR_DATA_PACKED_NAT, args);
+    if (op == PEAR_DATA_SLICE_BYTES) {
+        if (!require(c, args[0], PEAR_BYTES)) return NULL;
         uint64_t begin = pear_as_nat(c, args[1]), length = pear_as_nat(c, args[2]);
         if (pear_context_failed(c)) return NULL;
         size_t size = args[0]->as.text.size;
@@ -3017,26 +3020,48 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
         slice->as.text.partial |= length != size;
         return primitive_result(c, 1, slice);
     }
+    if (op == PEAR_DATA_TEXT) {
+        if (!require(c, args[0], PEAR_BYTES)) return NULL;
+        size_t scalars;
+        if (!utf8_count(args[0]->as.text.bytes, args[0]->as.text.size, &scalars))
+            return primitive_data_error(c, "bytes are not valid UTF-8");
+        return primitive_result(c, 1, text_share(PEAR_STRING, args[0], scalars));
+    }
+    if (op == PEAR_DATA_APPEND) {
+        if (!mutable(c, args[0]) || !require(c, args[0], PEAR_LIST)) return NULL;
+        PearValue *item = pear_clone(c, args[1]);
+        return item && append_owned(c, args[0], item) ? primitive_value(c, pear_unit()) : NULL;
+    }
+    if (op == PEAR_DATA_CONTAINS) return primitive_value(c, pear_binary(c, "in", args[1], args[0]));
+    if (op == PEAR_DATA_GET) {
+        if (!require(c, args[0], PEAR_MAP)) return NULL;
+        size_t i = map_find(args[0], args[1]);
+        return i == SIZE_MAX ? primitive_data_error(c, "key not found") :
+               primitive_result(c, 1, pear_clone(c, args[0]->as.sequence.items[i]));
+    }
+    if (op == PEAR_DATA_PUT) {
+        pear_set_index(c, args[0], args[1], args[2]);
+        return primitive_value(c, pear_unit());
+    }
+    pear_fail(c, "unknown Data operation"); return NULL;
+}
+static PearValue *data_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    if (!strncmp(op, "packed_", 7)) return packed_call(c, op + 7, count, args);
+    if (!strcmp(op, "get")) return pear_data_op(c, PEAR_DATA_GET, count, args);
+    if (!strcmp(op, "put")) return pear_data_op(c, PEAR_DATA_PUT, count, args);
+    if (!strcmp(op, "contains")) return pear_data_op(c, PEAR_DATA_CONTAINS, count, args);
+    if (!strcmp(op, "append")) return pear_data_op(c, PEAR_DATA_APPEND, count, args);
+    if (!strcmp(op, "text")) return pear_data_op(c, PEAR_DATA_TEXT, count, args);
+    if (!strcmp(op, "slice_bytes")) return pear_data_op(c, PEAR_DATA_SLICE_BYTES, count, args);
     if (!strcmp(op, "list") || !strcmp(op, "map") || !strcmp(op, "set")) {
         if (!arity(c, count, 0)) return NULL;
         return !strcmp(op, "map") ? pear_map(c, 0, NULL, NULL) : pear_sequence(c, !strcmp(op, "list") ? PEAR_LIST : PEAR_SET, 0, NULL);
     }
-    size_t expected = !strcmp(op, "range") || !strcmp(op, "get") || !strcmp(op, "append") || !strcmp(op, "contains") ? 2 : !strcmp(op, "put") ? 3 : 1;
+    size_t expected = !strcmp(op, "range") ? 2 : 1;
     if (!arity(c, count, expected)) return NULL;
     if (!strcmp(op, "bytes")) {
         if (!require(c, args[0], PEAR_STRING)) return NULL;
         return text_share(PEAR_BYTES, args[0], args[0]->as.text.size);
-    }
-    if (!strcmp(op, "append")) {
-        if (!arity(c, count, 2) || !mutable(c, args[0]) || !require(c, args[0], PEAR_LIST)) return NULL;
-        PearValue *item = pear_clone(c, args[1]);
-        return item && append_owned(c, args[0], item) ? pear_unit() : NULL;
-    }
-    if (!strcmp(op, "text")) {
-        if (!require(c, args[0], PEAR_BYTES)) return NULL;
-        size_t scalars;
-        PearValue *text = utf8_count(args[0]->as.text.bytes, args[0]->as.text.size, &scalars) ? text_share(PEAR_STRING, args[0], scalars) : NULL;
-        return text ? pear_result(1, text) : error_result(c, "std.data.DataError", "bytes are not valid UTF-8");
     }
     if (!strcmp(op, "range")) {
         int64_t start = pear_as_int(c, args[0]), end = pear_as_int(c, args[1]);
@@ -3048,13 +3073,6 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
         }
         return list;
     }
-    if (!strcmp(op, "contains")) return pear_binary(c, "in", args[1], args[0]);
-    if (!strcmp(op, "get")) {
-        if (!require(c, args[0], PEAR_MAP)) return NULL;
-        size_t i = map_find(args[0], args[1]);
-        return i == SIZE_MAX ? error_result(c, "std.data.DataError", "key not found") : pear_result(1, pear_clone(c, args[0]->as.sequence.items[i]));
-    }
-    if (!strcmp(op, "put")) { pear_set_index(c, args[0], args[1], args[2]); return pear_unit(); }
     if (!strcmp(op, "keys") || !strcmp(op, "values")) {
         if (!require(c, args[0], PEAR_MAP)) return NULL;
         return pear_sequence(c, PEAR_LIST, args[0]->as.sequence.count, !strcmp(op, "keys") ? args[0]->as.sequence.keys : args[0]->as.sequence.items);

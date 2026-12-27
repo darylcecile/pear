@@ -93,8 +93,14 @@ impl Lowered {
             let mut pending = vec![ENTRY.to_owned()];
             while let Some(name) = pending.pop() {
                 let (literals, identifiers) = tokens(&self.functions[&name].source);
-                if identifiers.contains(&"pear_json_lookup") {
-                    families.insert("JSON");
+                for (entry, family) in [
+                    ("pear_json_lookup", "JSON"),
+                    ("pear_builder_op", "BUILDER"),
+                    ("pear_data_op", "DATA"),
+                ] {
+                    if identifiers.contains(&entry) {
+                        families.insert(family);
+                    }
                 }
                 let mut found: Vec<&String> = identifiers
                     .iter()

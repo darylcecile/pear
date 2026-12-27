@@ -966,6 +966,63 @@ log(try builder.to_text(page))
 }
 
 #[test]
+fn data_wrappers_preserve_nested_results_and_independent_owners() {
+    let result = checked(
+        r#"
+import std.data as data
+import std.builder as builder
+import std.json as json
+
+var answers = data.map[String, Result[Nat, String]]()
+let stored: Result[Nat, String] = Err("stored")
+data.put(mut answers, "key", stored)
+log(data.get(answers, "key"))
+match data.get(answers, "absent") { Ok(_) => log("unexpected"); Err(e) => log(e.message) }
+
+var lists = data.map[String, List[Nat]]()
+data.put(mut lists, "key", [1, 2])
+var copy = try data.get(lists, "key")
+data.append(mut copy, 3)
+log(copy)
+log(try data.get(lists, "key"))
+
+var doc = try json.document("[\"p\\u0065ar\",-42,1.50]")
+let root = json.root(doc)
+let name = try json.item_at(doc, root, 0)
+let number = try json.next_at(doc, name)
+let fraction = try json.next_at(doc, number)
+let decoded = try json.string_at(doc, name)
+let raw = try json.emit_at(doc, name)
+log(try json.int_at(doc, number))
+match json.int_at(doc, fraction) { Ok(_) => log("unexpected"); Err(e) => log(e.message) }
+match json.string_at(doc, number) { Ok(_) => log("unexpected"); Err(e) => log(e.message) }
+try json.replace_at(mut doc, name, "null")
+match json.int_at(doc, number) { Ok(_) => log("unexpected"); Err(e) => log(e.message) }
+var out = builder.create()
+builder.append(mut out, decoded)
+builder.append_bytes(mut out, raw.bytes())
+let snapshot = try builder.to_text(out)
+builder.append(mut out, "!")
+log(snapshot)
+log(try data.text(builder.drain_bytes(mut out)))
+"#,
+    );
+    let directory = Directory::new();
+    let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
+    assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
+    assert_eq!(
+        jit.stdout,
+        concat!(
+            "Ok(Err(stored))\nkey not found\n[1, 2, 3]\n[1, 2]\n-42\n",
+            "JSON number is not an Int\nJSON cursor is not a string\ninvalid or stale JSON cursor\n",
+            "pear\"p\\u0065ar\"\npear\"p\\u0065ar\"!\n"
+        )
+    );
+    assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
+    assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);
+}
+
+#[test]
 fn json_documents_keep_owned_cursors_and_number_text() {
     let result = checked(
         r#"

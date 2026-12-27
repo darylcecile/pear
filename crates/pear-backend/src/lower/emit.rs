@@ -42,12 +42,64 @@ enum Called {
     Scalar(Scalar),
 }
 
-fn json_lookup(name: &str) -> Option<&'static str> {
-    match name {
-        "pear.runtime.json.doc_field" => Some("PEAR_JSON_FIELD"),
-        "pear.runtime.json.doc_item" => Some("PEAR_JSON_ITEM"),
-        _ => None,
-    }
+/// Only checked private operations with owned returns. Fallible entries
+/// must produce a fresh Result, never a view into an argument.
+fn direct_primitive(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name.strip_prefix("pear.runtime.")? {
+        "json.doc_field" => ("pear_json_lookup", "PEAR_JSON_FIELD"),
+        "json.doc_item" => ("pear_json_lookup", "PEAR_JSON_ITEM"),
+        "json.doc_root" => ("pear_json_lookup", "PEAR_JSON_ROOT"),
+        "json.doc_next" => ("pear_json_lookup", "PEAR_JSON_NEXT"),
+        "json.doc_kind" => ("pear_json_lookup", "PEAR_JSON_KIND"),
+        "json.doc_emit" => ("pear_json_lookup", "PEAR_JSON_EMIT"),
+        "json.doc_number" => ("pear_json_lookup", "PEAR_JSON_NUMBER"),
+        "json.doc_bool" => ("pear_json_lookup", "PEAR_JSON_BOOL"),
+        "json.doc_string" => ("pear_json_lookup", "PEAR_JSON_STRING"),
+        "json.doc_int" => ("pear_json_lookup", "PEAR_JSON_INT"),
+        "json.doc_float" => ("pear_json_lookup", "PEAR_JSON_FLOAT"),
+        "builder.create" => ("pear_builder_op", "PEAR_BUILDER_CREATE"),
+        "builder.append" => ("pear_builder_op", "PEAR_BUILDER_APPEND"),
+        "builder.append_bytes" => ("pear_builder_op", "PEAR_BUILDER_APPEND_BYTES"),
+        "builder.to_text" => ("pear_builder_op", "PEAR_BUILDER_TO_TEXT"),
+        "builder.to_bytes" => ("pear_builder_op", "PEAR_BUILDER_TO_BYTES"),
+        "builder.drain_bytes" => ("pear_builder_op", "PEAR_BUILDER_DRAIN_BYTES"),
+        "data.get" => ("pear_data_op", "PEAR_DATA_GET"),
+        "data.put" => ("pear_data_op", "PEAR_DATA_PUT"),
+        "data.contains" => ("pear_data_op", "PEAR_DATA_CONTAINS"),
+        "data.append" => ("pear_data_op", "PEAR_DATA_APPEND"),
+        "data.text" => ("pear_data_op", "PEAR_DATA_TEXT"),
+        "data.slice_bytes" => ("pear_data_op", "PEAR_DATA_SLICE_BYTES"),
+        "data.packed_ints_get" => ("pear_data_op", "PEAR_DATA_PACKED_INT"),
+        "data.packed_nats_get" => ("pear_data_op", "PEAR_DATA_PACKED_NAT"),
+        _ => return None,
+    })
+}
+
+/// These operations still use ordinary dispatch, but construct both Result
+/// arms from owned payloads. In particular, tree access copies the selected
+/// member once inside the runtime, not a second time in the wrapper.
+fn fresh_result(name: &str) -> bool {
+    direct_primitive(name).is_some()
+        || matches!(
+            name,
+            "pear.runtime.json.parse"
+                | "pear.runtime.json.stringify"
+                | "pear.runtime.json.from_float"
+                | "pear.runtime.json.field"
+                | "pear.runtime.json.item"
+                | "pear.runtime.json.as_bool"
+                | "pear.runtime.json.as_int"
+                | "pear.runtime.json.as_float"
+                | "pear.runtime.json.as_string"
+                | "pear.runtime.json.as_list"
+                | "pear.runtime.json.as_map"
+                | "pear.runtime.convert.int_to_nat"
+                | "pear.runtime.convert.nat_to_int"
+                | "pear.runtime.convert.parse_int"
+                | "pear.runtime.convert.parse_nat"
+                | "pear.runtime.string.split"
+                | "pear.runtime.string.repeated"
+        )
 }
 
 enum Step<'p> {
@@ -487,7 +539,7 @@ pub(super) fn emit(
     match &definition.body {
         Body::Function(function) => {
             if let Some(block) = &function.body {
-                if !emitter.forward_lookup(block)? {
+                if !emitter.forward_result(block)? {
                     emitter.statements(block, true, false)?;
                 }
             } else {
@@ -798,9 +850,8 @@ impl Emitter<'_, '_> {
         self.line("goto pear_exit;");
     }
 
-    /// These two primitives allocate independent Results on both arms. Only
-    /// forward a whole wrapper body, never a named Result or a nested `try`.
-    fn forward_lookup(&mut self, block: &Block) -> Result<bool> {
+    /// Only forward a whole wrapper body, never a named Result or a nested `try`.
+    fn forward_result(&mut self, block: &Block) -> Result<bool> {
         let [statement] = block.statements.as_slice() else {
             return Ok(false);
         };
@@ -820,7 +871,7 @@ impl Emitter<'_, '_> {
         let Some(name) = self.call_name(callee) else {
             return Ok(false);
         };
-        if json_lookup(&name).is_none() || self.catalog.definitions.contains_key(&name) {
+        if !fresh_result(&name) || self.catalog.definitions.contains_key(&name) {
             return Ok(false);
         }
         let checked = self.catalog.checked;
@@ -831,10 +882,15 @@ impl Emitter<'_, '_> {
         if wrapper.returns != primitive.returns
             || wrapper.fails != primitive.fails
             || wrapper.fails.len() != 1
-            || primitive
+            || !wrapper.uses.is_empty()
+            || !primitive.uses.is_empty()
+            || wrapper.type_parameters != primitive.type_parameters
+            || wrapper.parameters.len() != primitive.parameters.len()
+            || !wrapper
                 .parameters
                 .iter()
-                .any(|p| p.mode != Ownership::Ref)
+                .zip(&primitive.parameters)
+                .all(|(w, p)| w.mode == Ownership::Ref && p.mode == Ownership::Ref && w.ty == p.ty)
             || arguments.len() != self.definition.parameters.len()
             || !arguments
                 .iter()
@@ -843,16 +899,17 @@ impl Emitter<'_, '_> {
                     param.mode == Ownership::Ref
                         && param.default.is_none()
                         && arg.mode == Ownership::Ref
+                        && arg.label.is_none()
                         && matches!(&arg.value.kind, ExprKind::Name(n) if n == &param.name)
                 })
         {
             return Ok(false);
         }
-        // The index may need a box. Do not allocate it if its frame failed.
+        // A scalar argument may need a box. Do not allocate it if its frame failed.
         self.guard();
         let ty = checked.types.get(&operand.id).cloned();
         let Called::Owned(call) = self.call(callee, arguments, false, ty)? else {
-            return Err(error("expected an owned JSON lookup Result"));
+            return Err(error("expected an owned primitive Result"));
         };
         self.line(format!("out={call};"));
         self.line("if(!out)pear_fail(ctx,\"missing owned value\");");
@@ -1821,8 +1878,8 @@ impl Emitter<'_, '_> {
                 return self
                     .effect_call(&effect, &operation, &values, &array, &ty)
                     .map(Called::Owned);
-            } else if let Some(operation) = json_lookup(&name) {
-                format!("pear_json_lookup(ctx,{operation},{},{array})", values.len())
+            } else if let Some((entry, operation)) = direct_primitive(&name) {
+                format!("{entry}(ctx,{operation},{},{array})", values.len())
             } else {
                 format!(
                     "pear_builtin(ctx,{},{},{array})",

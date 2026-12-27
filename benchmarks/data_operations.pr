@@ -1,0 +1,21 @@
+import std.builder as builder
+import std.data as data
+import std.json as json
+
+let doc = try json.document("{\"name\":\"pear\",\"count\":3}")
+let root = json.root(doc)
+let name = try json.field_at(doc, root, "name")
+let count = try json.field_at(doc, root, "count")
+var prices = data.map[String, Int]()
+data.put(mut prices, "pear", 7)
+var output = builder.create()
+var total: Int = 0
+repeat 50000 {
+  let key = try json.string_at(doc, name)
+  let price = try data.get(prices, key)
+  total += price * try json.int_at(doc, count)
+  builder.append(mut output, try json.emit_at(doc, name))
+  builder.append_bytes(mut output, "\n".bytes())
+}
+log(total)
+log(len(builder.drain_bytes(mut output)))

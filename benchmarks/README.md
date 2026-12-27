@@ -55,6 +55,12 @@ Report median CPU and elapsed time separately. Compare the same input through
 `examples/price_pipeline.pr` to include parsing, worker scheduling and I/O.
 Neither workload measures end-to-end `pear-jq` throughput.
 
+Use `benchmarks/data_operations.pr` with the same procedure for a mixed
+workload. It reads an escaped or quoted JSON token in raw and decoded form,
+looks up the decoded key in a map, reads an integer, and appends text and
+bytes to a builder. After 50,000 iterations it must print `1050000` and
+`350000` on separate lines (total price and output byte count).
+
 ## Native compilation
 
 For representative compiler performance, use a release-built CLI and harness:
