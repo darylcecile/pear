@@ -259,6 +259,16 @@ const SHOTS: &[Shot] = &[
         },
     },
     Shot {
+        name: "controls-contrast",
+        size: [460.0, 600.0],
+        frame: controls,
+        act: |tree| {
+            tree.input(Input::HighContrast(true));
+            tab(tree, 2);
+            hover(tree, "Default");
+        },
+    },
+    Shot {
         name: "form",
         size: [420.0, 480.0],
         frame: form,
