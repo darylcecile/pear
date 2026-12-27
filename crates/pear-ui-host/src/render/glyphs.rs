@@ -69,8 +69,18 @@ impl Glyphs {
             padded: Vec::new(),
             fonts: HashMap::new(),
             entries: HashMap::new(),
-            mask: Atlas::new(device, wgpu::TextureFormat::R8Unorm, 512, max_texture.min(4096)),
-            color: Atlas::new(device, wgpu::TextureFormat::Rgba8Unorm, 256, max_texture.min(2048)),
+            mask: Atlas::new(
+                device,
+                wgpu::TextureFormat::R8Unorm,
+                512,
+                max_texture.min(4096),
+            ),
+            color: Atlas::new(
+                device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                256,
+                max_texture.min(2048),
+            ),
             grown: true,
         }
     }
@@ -190,7 +200,11 @@ impl Glyphs {
                 }
             }
         }
-        let atlas = if color { &mut self.color } else { &mut self.mask };
+        let atlas = if color {
+            &mut self.color
+        } else {
+            &mut self.mask
+        };
         let Some((x, y)) = atlas.allocate(device, queue, pw as u32, ph as u32, &mut self.grown)
         else {
             return Err(Full);

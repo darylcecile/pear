@@ -79,7 +79,7 @@ impl Renderer {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        let gpu = self.gpu()?;
+        let gpu = live(&mut self.gpu, &self.window)?;
         check_size(gpu, size.width, size.height)?;
         let result = gpu.present(scene, size.width, size.height, &mut self.instances);
         self.finish(result)
@@ -90,25 +90,10 @@ impl Renderer {
         if scene.width == 0 || scene.height == 0 {
             return Ok(Vec::new());
         }
-        let gpu = self.gpu()?;
+        let gpu = live(&mut self.gpu, &self.window)?;
         check_size(gpu, scene.width, scene.height)?;
         let result = gpu.read(scene, &mut self.instances);
         self.finish(result)
-    }
-
-    /// The live device, recreated after it was lost.
-    fn gpu(&mut self) -> Result<&mut Gpu, String> {
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|g| g.lost.load(Ordering::Relaxed))
-        {
-            self.gpu = None;
-            self.gpu = Some(Gpu::new(self.window.clone())?);
-        }
-        self.gpu
-            .as_mut()
-            .ok_or_else(|| "the graphics device is not available".into())
     }
 
     fn finish<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
@@ -125,6 +110,16 @@ impl Renderer {
             }
         }
     }
+}
+
+/// The live device, recreated after it was lost.
+fn live<'a>(gpu: &'a mut Option<Gpu>, window: &Option<Arc<Window>>) -> Result<&'a mut Gpu, String> {
+    if gpu.as_ref().is_none_or(|g| g.lost.load(Ordering::Relaxed)) {
+        *gpu = None;
+        *gpu = Some(Gpu::new(window.clone())?);
+    }
+    gpu.as_mut()
+        .ok_or_else(|| "the graphics device is not available".into())
 }
 
 fn check_size(gpu: &Gpu, width: u32, height: u32) -> Result<(), String> {
@@ -361,7 +356,11 @@ impl Gpu {
         }
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
         {
-            let data = o.buffer.slice(..).get_mapped_range();
+            let data = o
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| format!("cannot read the image: {e}"))?;
             for row in data.chunks_exact(o.row as usize).take(height as usize) {
                 pixels.extend_from_slice(&row[..width as usize * 4]);
             }
@@ -397,6 +396,7 @@ impl Gpu {
             format: OFFSCREEN,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pear readback"),
@@ -452,6 +452,7 @@ impl Gpu {
                 mapped_at_creation: false,
             }));
         }
+        let pipeline = self.pipeline(format);
         let buffer = self.instance_buffer.as_ref().ok_or("no instance buffer")?;
         if !bytes.is_empty() {
             self.queue.write_buffer(buffer, 0, bytes);
@@ -459,7 +460,7 @@ impl Gpu {
         let globals = [
             (width as f32).to_bits(),
             (height as f32).to_bits(),
-            u32::from(format.is_srgb()),
+            u32::from(format.has_srgb_suffix()),
             0,
         ];
         self.queue
@@ -489,7 +490,6 @@ impl Gpu {
                 ],
             }));
         }
-        let pipeline = self.pipeline(format);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -499,7 +499,10 @@ impl Gpu {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color(scene.background, format.is_srgb())),
+                        load: wgpu::LoadOp::Clear(clear_color(
+                            scene.background,
+                            format.has_srgb_suffix(),
+                        )),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -528,7 +531,7 @@ impl Gpu {
                     module: &self.shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[Instance::LAYOUT],
+                    buffers: &[Some(Instance::LAYOUT)],
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
@@ -561,7 +564,7 @@ fn configure(surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter) -> Result
         .formats
         .iter()
         .copied()
-        .find(|f| !f.is_srgb())
+        .find(|f| !f.has_srgb_suffix())
         .or_else(|| caps.formats.first().copied())
         .ok_or(unsupported)?;
     let mut config = surface

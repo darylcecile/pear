@@ -168,7 +168,12 @@ fn push_all(
                     // Cheap rejection before rasterizing: a glyph is within a few ems of its origin.
                     let reach = run.size * 4.0;
                     if intersect(
-                        [origin_x - reach, origin_y - reach, origin_x + reach, origin_y + reach],
+                        [
+                            origin_x - reach,
+                            origin_y - reach,
+                            origin_x + reach,
+                            origin_y + reach,
+                        ],
                         clip,
                     )
                     .is_none()
@@ -228,7 +233,12 @@ fn edges(r: Rect) -> [f32; 4] {
 }
 
 fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
-    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 
@@ -238,6 +248,7 @@ fn pixels(r: [f32; 4]) -> [f32; 4] {
 }
 
 fn pack(c: Rgba) -> u32 {
-    let b = c.0.map(|v| (finite(v).clamp(0.0, 1.0) * 255.0).round() as u8);
+    let b =
+        c.0.map(|v| (finite(v).clamp(0.0, 1.0) * 255.0).round() as u8);
     u32::from_le_bytes(b)
 }

@@ -152,5 +152,6 @@ fn create(device: &wgpu::Device, format: wgpu::TextureFormat, size: u32) -> wgpu
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
