@@ -181,7 +181,7 @@ pub(super) fn register(
     );
     op(
         "button",
-        args!(ui:ui Mut,site:Nat,label:String,action:Nat,style:style,disabled:Bool),
+        args!(ui:ui Mut,site:Nat,label:String,action:Nat,style:style,disabled:Bool,name:String),
         Unit,
         None,
     );

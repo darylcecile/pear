@@ -584,6 +584,7 @@ static uint64_t ui_control(PearContext *c, UiWindow *w, PearUiOp op, PearValue *
         if (op == PEAR_UI_OP_button) {
             node->role = PEAR_UI_ROLE_BUTTON;
             node->text = ui_text(c, a[2]);
+            node->label = ui_text(c, a[6]);
             action = pear_as_nat(c, a[3]);
             if (pear_as_bool(c, a[5])) node->flags |= PEAR_UI_DISABLED;
         } else {

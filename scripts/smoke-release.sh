@@ -86,8 +86,10 @@ import std.testing.{ assert, test }
 import std.ui as ui
 view Form() {
   var enabled = false
-  Column() {
+  Column(style: ui.Style(align: ui.begin, justify: ui.center)) {
     Checkbox(mut enabled, label: "Enabled")
+    Button("Remove", name: "Remove draft")
+    Button("Remove", name: "Remove copy")
     if enabled { Status("Ready") }
   }
 }
@@ -96,6 +98,9 @@ fn draw(mut w: ui.Ui) { ui.draw(mut w, view { Form() }) }
 fn click() {
   var w = try ui.open("Preferences", headless: true)
   draw(mut w)
+  try assert(ui.find(w, "button", "Remove draft") != 0)
+  try assert(ui.find(w, "button", "Remove") == 0)
+  try assert(len(ui.audit(w)) == 0)
   let id = ui.find(w, "checkbox", "Enabled")
   try assert(id != 0)
   ui.click(mut w, id)
