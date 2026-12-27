@@ -25,7 +25,8 @@ brew test --HEAD darylcecile/pear/pear
 ```
 
 The [formula](https://github.com/darylcecile/pear/blob/main/Formula/pear.rb)
-installs LLVM 20 and OpenSSL 3.
+installs LLVM 20 and OpenSSL 3. It also builds the `std.ui` host library,
+so `pear run` and `pear compile` work with UI programs.
 It needs Rust only for the build. To update, run
 `brew upgrade --fetch-HEAD darylcecile/pear/pear`.
 

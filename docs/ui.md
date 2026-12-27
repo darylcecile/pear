@@ -63,7 +63,10 @@ Lend it with `mut` to the view that changes it:
 
 ```pear
 view Field(mut name: String) {
-  Input(mut name, label: "Name", hint: "Your name")
+  Column(gap: 4) {
+    Text("Name")
+    Input(mut name, label: "Name", hint: "Your name")
+  }
 }
 
 view Greeting() {
@@ -87,7 +90,10 @@ view Notes() uses Files {
   var note = ""
   var message = ""
   Column(gap: 8) {
-    Input(mut note, label: "Note", multiline: true)
+    Column(gap: 4) {
+      Text("Note")
+      Input(mut note, label: "Note", multiline: true)
+    }
     Button("Save", on_click: fn() {
       match files.write("note.txt", note) {
         Ok(_) => { message = "Saved." }
@@ -138,9 +144,43 @@ The button shows `Remove`, but a screen reader says `Remove Buy pears`.
 Without `name`, every row has a button with the same name,
 and [`ui.audit`](#check-with-uiaudit) reports `duplicate-name`.
 
-![The todo example: a text field, an Add button and three todos with quiet Remove buttons](images/ui-todos.png)
+![The todo example: a "New todo" label, a text field, an Add button and three todos with quiet Remove buttons](images/ui-todos.png)
 
 See [the complete todo app](../examples/ui/todos.pr).
+
+After an action changes the list, do not use the row name again in that action.
+The name can then refer to a different item. Use the row first, then change the list.
+To remove the row as the last step is correct:
+
+```pear
+import std.data as data
+
+view Basket(mut fruits: List[String]) {
+  var message = ""
+  Column(gap: 8) {
+    for fruit at i in mut fruits by fruit {
+      Button("Remove " + fruit, on_click: fn() {
+        message = "Removed " + fruit + "."
+        data.remove(mut fruits, i)
+      })
+    }
+    Status(message)
+  }
+}
+```
+
+`return`, `break` and `continue` cannot leave a layout or a child block
+that is still open. Use `if` to leave out a widget:
+
+```pear
+view Guests(names: List[String]) {
+  Column(gap: 4) {
+    for name in names {
+      if name != "" { Text(name) }
+    }
+  }
+}
+```
 
 ## Layout and styles
 
@@ -178,6 +218,7 @@ let quiet = Style(background: theme.background, color: theme.muted, border: 0,
 
 view Search(mut text: String, on_clear: Action) {
   Row(gap: 8, style: line) {
+    Text("Search")
     Input(mut text, label: "Search", style: fill)
     Button("Clear", style: quiet, disabled: text == "", on_click: on_clear)
   }
@@ -226,6 +267,12 @@ If you set only `background`, Pear picks a text color with enough contrast.
 Ignore the first two parameters there, `ui` and `site`. Pear supplies them.
 If you declare a view with the same name as a widget, Pear uses your view.
 
+`Input`, `Slider` and `Progress` do not draw their `label`.
+The label is the name that a screen reader says.
+To show the name on the screen too, put a `Text` with the same words above
+or next to the control. A `hint` is not a label. It goes away when the user types.
+`Button`, `Checkbox` and `Switch` draw their label.
+
 ```pear
 view Settings() {
   var name = ""
@@ -233,15 +280,30 @@ view Settings() {
   var alerts = true
   var volume = 0.5
   var message = ""
-  Column(gap: 8) {
-    Input(mut name, label: "Name", hint: "Your name")
-    Input(mut password, label: "Password", password: true, on_submit: fn() {
-      message = "Signed in."
-    })
+  Column(gap: 16) {
+    Column(gap: 4) {
+      Text("Name")
+      Input(mut name, label: "Name", hint: "Your name")
+    }
+    Column(gap: 4) {
+      Text("Password")
+      Input(mut password, label: "Password", password: true, on_submit: fn() {
+        message = "Signed in."
+      })
+    }
     Switch(mut alerts, label: "Alerts")
-    Slider(mut volume, label: "Volume", minimum: 0, maximum: 1, step: 0.1)
-    Progress(volume, label: "Volume level")
+    Column(gap: 4) {
+      Text("Volume")
+      Slider(mut volume, label: "Volume", minimum: 0, maximum: 1, step: 0.1)
+    }
     Status(message)
+  }
+}
+
+view Download(file: String, done: Float) {
+  Column(gap: 4) {
+    Text("Downloading " + file)
+    Progress(done, label: "Downloading " + file)
   }
 }
 ```
@@ -319,6 +381,22 @@ The buttons show `−` and `+`. Screen readers say `Fewer pears` and `More pears
 Call an `Action` parameter only in an action, or pass it on: `on_click: on_limit`.
 A `View` or `Action` parameter of your own view cannot have a default value.
 
+A call to an `Action` parameter must be the last step on its path through the action.
+Pear runs the caller's action after your action ends,
+because your action can still borrow the caller's data.
+Make your own changes first, then call the action:
+
+```pear
+view ClearButton(mut items: List[String], on_clear: Action) {
+  Button("Clear", disabled: len(items) == 0, on_click: fn() {
+    items = []
+    on_clear()
+  })
+}
+```
+
+Use `if` and `else` to choose one of two actions.
+
 ### Level 3: draw with Canvas
 
 `Canvas` calls your `draw` function with a `Painter`. The painter has `rect`,
@@ -332,6 +410,20 @@ view Meter(level: Float, label: String) {
   Canvas(width: 240, height: 12, label: label, draw: fn(mut p: Painter) {
     p.rect(0, 0, 240, 12, theme.track, radius: 6)
     p.rect(0, 0, 240.0 * level, 12, theme.accent, radius: 6)
+  })
+}
+```
+
+A canvas with `decorative: true` needs no label. Screen readers ignore it:
+
+```pear
+import std.ui.{ Painter, theme }
+
+view Dots() {
+  Canvas(width: 40, height: 8, decorative: true, draw: fn(mut p: Painter) {
+    p.circle(4, 4, 4, theme.muted)
+    p.circle(20, 4, 4, theme.muted)
+    p.circle(36, 4, 4, theme.muted)
   })
 }
 ```
@@ -378,12 +470,18 @@ Use these tools only when a view is measurably slow:
 
 `LazyColumn` builds only the rows near the visible area.
 All rows have the same `row_height`. The block must contain exactly one `for`
-loop over a `List`.
+loop over a `List`. Each pass of the loop is one row, however many widgets it adds.
+Use a `Row` to put them side by side.
 
 ```pear
 view Log(lines: List[String]) {
   LazyColumn(row_height: 24, label: "Log") {
-    for line in lines { Text(line) }
+    for line at i in lines {
+      Row(gap: 8) {
+        Text((i + 1).to_string())
+        Text(line)
+      }
+    }
   }
 }
 ```
@@ -438,7 +536,10 @@ See the [performance targets](performance.md#user-interface-targets).
 ### Names
 
 - `Input`, `Checkbox`, `Switch`, `Slider`, `Progress` and `Canvas` need a `label`.
-  The program does not compile without it.
+  The program does not compile without it. A `Canvas` with `decorative: true`
+  needs no label.
+- `Input`, `Slider` and `Progress` do not draw the label. Also show it in a `Text`.
+  See [Built-in widgets](#built-in-widgets).
 - If the button text is short, add a `name`: `Button("+", name: "More pears")`.
 - Give `Scroll` and `LazyColumn` a `label` when they hold a whole region.
 - Use `Heading` with the correct `level` for titles.
@@ -457,7 +558,7 @@ These functions read and control the last drawn frame:
 | `ui.find(window, role, name)` | The ID of the node with exactly this role and name, or `0`. |
 | `ui.click(mut window, id)` | Select the node. |
 | `ui.type_text(mut window, id, text)` | Focus a text field and type. |
-| `ui.press_key(mut window, "Tab")` | Send a key. Add `Shift+` for Shift. |
+| `ui.press_key(mut window, "Tab")` | Send a key. Add `Shift+` for Shift. See [key names](#key-names). |
 | `try ui.screenshot(window, "app.png")` | Write the frame to a PNG file. This needs a graphics adapter. The host tries a software adapter when it finds no GPU. |
 
 Roles include `button`, `checkbox`, `switch`, `text_input`, `slider`,
@@ -466,6 +567,14 @@ The audit codes are `missing-name`, `low-contrast`, `small-target`,
 `duplicate-name`, `empty-heading`, `heading-skip` and `focusable-hidden`.
 An empty audit does not prove that the window is accessible.
 Also test with a keyboard and a screen reader.
+
+<a id="key-names"></a>`ui.press_key` accepts these key names:
+`Tab`, `Enter`, `Space`, `Escape`, `Backspace`, `Delete`,
+`Left`, `Right`, `Up`, `Down` (or `ArrowLeft` and the other arrow names),
+`Home`, `End`, `PageUp`, `PageDown`, `SelectAll`, `Copy`, `Cut`, `Paste`,
+`WordLeft`, `WordRight`, `WordBackspace` and `WordDelete`.
+An unknown name stops the program. There is no name for **Cmd+Enter** or
+**Ctrl+Enter**, so a test cannot submit a `multiline` input.
 
 ### Test a window
 
@@ -477,7 +586,10 @@ view Greet() {
   var name = ""
   var message = ""
   Column(gap: 8) {
-    Input(mut name, label: "Name")
+    Column(gap: 4) {
+      Text("Name")
+      Input(mut name, label: "Name")
+    }
     Button("Greet", on_click: fn() { message = "Hello, " + name })
     Status(message)
   }
@@ -533,8 +645,12 @@ ui.close(mut window)
 
 `ui.next` waits until the window needs a new frame.
 It returns `false` when the user closes the window.
+In a headless window, `ui.next` does not wait. It returns `true` at once.
+In a test, draw a fixed number of frames instead.
 `ui.close` releases the window and all saved state at once.
 Open and use windows only in the main task.
+Only one window with a display can be open at a time.
+Close it before you open the next one. Headless windows have no such limit.
 
 ## Platforms and limits
 
@@ -550,6 +666,13 @@ Open and use windows only in the main task.
 - There are no menus, dialogs, file pickers, tabs, tables or drag and drop.
   Use [`std.desktop`](standard-library.md#desktop) for native GTK or AppKit controls.
 - A headless window always uses the light theme and reduced motion.
+- One frame can have at most 65,536 widgets, 100,000 Canvas commands and
+  16 MiB of text. One string, such as the value of a `Text`, can have at most 1 MiB.
+  The text of one `Canvas` can also have at most 1 MiB.
+- Views and blocks can nest at most 127 levels deep. Each view call and each
+  child block `{ }` adds one level.
+- Above a limit, the program stops with an error.
+  Split a long text into lines and show them in a `LazyColumn`.
 
 ## Error codes
 
