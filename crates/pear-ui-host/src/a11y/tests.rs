@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Flags, Range, Role};
+use crate::model::{EditText, Flags, Range, Role, TextRun};
 use crate::scene::{Rect, Rgba};
 use accesskit::{Action, ActionData, ActionRequest, NodeId, Toggled, TreeId};
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler, TreeState};
@@ -25,6 +25,7 @@ fn item(id: Id, depth: u32, role: Role, name: &str) -> Accessible {
         colors: None,
         text_size: 14.0,
         weight: 400,
+        edit: None,
     }
 }
 
@@ -197,6 +198,70 @@ fn requests_become_tree_input() {
     assert_eq!(ask(Action::ScrollIntoView, 3, None), Some(Input::Reveal(3)));
     assert_eq!(ask(Action::Click, 3, None), None);
     assert_eq!(ask(Action::Click, 0, None), None);
+}
+
+fn run(line: u32, start: usize, end: usize, lengths: &[u8], words: &[u8]) -> TextRun {
+    TextRun {
+        line,
+        start,
+        end,
+        rtl: false,
+        bounds: Rect {
+            x: 12.0,
+            y: 20.0 + 16.0 * line as f32,
+            w: 8.0 * lengths.len() as f32,
+            h: 16.0,
+        },
+        lengths: lengths.to_vec(),
+        positions: (0..lengths.len()).map(|k| 8.0 * k as f32).collect(),
+        widths: vec![8.0; lengths.len()],
+        words: words.to_vec(),
+    }
+}
+
+/// Screen readers read an input by character, word and line, and move its caret.
+#[test]
+fn input_text_and_selection_round_trip() {
+    let mut input = item(2, 0, Role::TextInput, "Note");
+    input.flags.multiline = true;
+    input.focused = true;
+    input.value = "Hé yo\nok".into();
+    input.edit = Some(EditText {
+        anchor: 1,
+        focus: 8,
+        runs: vec![
+            run(0, 0, 7, &[1, 2, 1, 1, 1, 1], &[0, 3]),
+            run(1, 7, 9, &[1, 1], &[0]),
+        ],
+    });
+    let mut tree = Tree::new(update(&[input.clone()], "Notes", 1.0).unwrap(), true);
+    let state = tree.state();
+    let field = node(state, 2);
+    assert!(field.supports_text_ranges());
+    assert_eq!(field.document_range().text(), "Hé yo\nok");
+    let selection = field.text_selection().unwrap();
+    assert_eq!(selection.text(), "é yo\no");
+
+    let request = ActionRequest {
+        action: Action::SetTextSelection,
+        target_tree: TreeId::ROOT,
+        target_node: NodeId(2),
+        data: Some(ActionData::SetTextSelection(selection.to_text_selection())),
+    };
+    let select = Input::Select {
+        id: 2,
+        anchor: 1,
+        focus: 8,
+    };
+    assert_eq!(super::request(&request, &[input.clone()]), Some(select));
+
+    // A password exposes bullets only, so a real character drops its runs.
+    input.flags.password = true;
+    tree.update_and_process_changes(
+        update(&[input], "Notes", 1.0).unwrap(),
+        &mut Changes(Vec::new()),
+    );
+    assert!(!node(tree.state(), 2).supports_text_ranges());
 }
 
 fn gray(v: f32, a: f32) -> Rgba {
