@@ -20,6 +20,10 @@ pub fn parse(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
 /// Generated code has fresh node IDs. Its diagnostics point at the annotation,
 /// never at synthetic byte offsets in the user's source file.
 pub fn parse_expansion(text: &str, site: &Span) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
+    parse_expansion_program(text, site).map(|program| program.statements)
+}
+
+pub fn parse_expansion_program(text: &str, site: &Span) -> Result<Program, Vec<Diagnostic>> {
     let source = SourceFile::new(&site.file, text);
     let mut tokens = lexer::lex(&source).map_err(|mut errors| {
         for error in &mut errors {
@@ -46,7 +50,7 @@ pub fn parse_expansion(text: &str, site: &Span) -> Result<Vec<Stmt>, Vec<Diagnos
             site.clone(),
         )]);
     }
-    Ok(program.statements)
+    Ok(program)
 }
 
 /// Format valid source without changing comments, literal spelling, or syntax.
