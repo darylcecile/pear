@@ -177,9 +177,10 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         case 3u: {
             let size = vec2<f32>(textureDimensions(mask_atlas));
             let a = textureSampleLevel(mask_atlas, atlas_sampler, in.local / size, 0.0).r;
-            // A mild contrast boost for dark text keeps small sizes from looking washed out.
+            // Blending in sRGB space makes dark text heavier and light text thinner than
+            // linear blending would. Lift the coverage of light text to even this out.
             let luma = dot(in.color.rgb / max(in.color.a, 1e-4), vec3<f32>(0.30, 0.59, 0.11));
-            let k = 0.4 * clamp(1.0 - luma * 1.5, 0.0, 1.0);
+            let k = 0.6 * clamp(luma * 2.0 - 0.8, 0.0, 1.0);
             color = in.color * (a * (k + 1.0) / (a * k + 1.0));
         }
         case 4u: {
