@@ -149,7 +149,7 @@ fn namespace_members(analysis: &Analysis, namespace: &str, items: &mut BTreeMap<
             json!({
                 "label": name,
                 "kind": if is_method(function) { KIND_METHOD } else { KIND_FUNCTION },
-                "detail": signature_label(canonical, function, false),
+                "detail": analysis.view_signatures.get(canonical).cloned().unwrap_or_else(|| signature_label(canonical, function, false)),
                 "documentation": documentation(analysis, canonical),
                 "sortText": format!("1-{name}")
             }),
@@ -330,7 +330,11 @@ impl Server {
                 && let Some(function) = analysis.functions.get(symbol)
             {
                 markdown(
-                    &display_signature(symbol, function),
+                    &analysis
+                        .view_signatures
+                        .get(symbol)
+                        .cloned()
+                        .unwrap_or_else(|| display_signature(symbol, function)),
                     analysis.documentation(symbol),
                 )
             } else if let Some(ty) = analysis.type_of(node.id) {
@@ -437,7 +441,11 @@ impl Server {
             let method_call = is_method(&function)
                 && matches!(&callee.kind, NodeKind::Member { value, .. }
                     if analysis.type_of(*value).is_some());
-            let label = signature_label(&name, &function, method_call);
+            let label = analysis
+                .view_signatures
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| signature_label(&name, &function, method_call));
             let parameters = visible_parameters(&function, method_call);
             let visible = function
                 .parameters
