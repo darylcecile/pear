@@ -59,7 +59,7 @@ impl Tree {
     }
 
     /// A list with nothing to focus takes focus itself, so the keyboard can scroll it.
-    fn can_focus(&self, index: usize) -> bool {
+    pub(super) fn can_focus(&self, index: usize) -> bool {
         let node = &self.nodes[index];
         let inside = &self.nodes[index + 1..node.end];
         node.focusable() || index > 0 && node.scrolls() && !inside.iter().any(Node::focusable)

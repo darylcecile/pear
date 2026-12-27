@@ -1,14 +1,15 @@
 //! The accesskit tree and the requests that assistive technology sends back.
 use super::runs;
 use super::view::{Info, View, view};
-use crate::model::{Accessible, Flags, Input, Role};
+use crate::model::{Accessible, Input, Role, Scrolled};
 use accesskit::{
-    Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Rect, Role as Platform, Toggled,
-    TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Rect, Role as Platform,
+    ScrollUnit, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use std::collections::HashSet;
 
 pub(super) const ROOT: NodeId = NodeId(0);
+const LINE: f64 = 40.0;
 
 pub(super) fn update(items: &[Accessible], title: &str, scale: f32) -> TreeUpdate {
     let view = view(items);
@@ -71,7 +72,7 @@ fn ids(view: &View, indices: &[usize]) -> Vec<NodeId> {
 
 fn node(view: &View, i: usize) -> Node {
     let (item, info) = (&view.items[i], &view.info[i]);
-    let mut node = Node::new(platform_role(info.role, item.flags));
+    let mut node = Node::new(platform_role(info.role, item));
     describe(&mut node, item, info);
     state(&mut node, item, info);
     actions(&mut node, item, info);
@@ -86,8 +87,11 @@ fn node(view: &View, i: usize) -> Node {
     node
 }
 
-fn platform_role(role: Role, flags: Flags) -> Platform {
+fn platform_role(role: Role, item: &Accessible) -> Platform {
+    let flags = item.flags;
     match role {
+        // The macOS adapter gives a scroll view an unknown role.
+        Role::Group if item.scroll.is_some() && !cfg!(target_os = "macos") => Platform::ScrollView,
         Role::None => Platform::GenericContainer,
         Role::Group => Platform::Group,
         Role::Text => Platform::Label,
@@ -131,6 +135,14 @@ fn describe(node: &mut Node, item: &Accessible, info: &Info) {
     let value = shown_value(item, info.role);
     if info.role == Role::TextInput || (info.role != Role::Text && !value.is_empty()) {
         node.set_value(value);
+    }
+    if let Some(Scrolled { offset, max }) = item.scroll {
+        node.set_scroll_x(offset[0]);
+        node.set_scroll_x_min(0.0);
+        node.set_scroll_x_max(max[0]);
+        node.set_scroll_y(offset[1]);
+        node.set_scroll_y_min(0.0);
+        node.set_scroll_y_max(max[1]);
     }
     if matches!(info.role, Role::Slider | Role::Progress) {
         let r = item.range;
@@ -185,6 +197,17 @@ fn actions(node: &mut Node, item: &Accessible, info: &Info) {
     if item.flags.click {
         node.add_action(Action::Click);
     }
+    let scrolls = [
+        Action::ScrollUp,
+        Action::ScrollDown,
+        Action::ScrollLeft,
+        Action::ScrollRight,
+    ];
+    for action in scrolls {
+        if scroll(item, action, None).is_some() {
+            node.add_action(action);
+        }
+    }
     match info.role {
         Role::TextInput => node.add_action(Action::SetValue),
         Role::Slider => {
@@ -213,6 +236,10 @@ pub(super) fn request(request: &ActionRequest, items: &[Accessible]) -> Option<I
         Action::SetTextSelection if info.role == Role::TextInput => {
             runs::select(item, request.data.as_ref())
         }
+        action @ (Action::ScrollUp
+        | Action::ScrollDown
+        | Action::ScrollLeft
+        | Action::ScrollRight) => scroll(item, action, request.data.as_ref()),
         Action::Increment if info.role == Role::Slider => step(item, 1.0),
         Action::Decrement if info.role == Role::Slider => step(item, -1.0),
         _ => None,
@@ -231,6 +258,30 @@ fn set_value(item: &Accessible, role: Role, data: Option<&ActionData>) -> Option
     number
         .is_finite()
         .then_some(Input::SetValue(item.id, number))
+}
+
+/// One page, or one line for the unit `Item`, as the keyboard does. `None` at the end.
+fn scroll(item: &Accessible, action: Action, data: Option<&ActionData>) -> Option<Input> {
+    let Scrolled { offset, max } = item.scroll?;
+    let (axis, direction, size) = match action {
+        Action::ScrollUp => (1, -1.0, item.bounds.h),
+        Action::ScrollDown => (1, 1.0, item.bounds.h),
+        Action::ScrollLeft => (0, -1.0, item.bounds.w),
+        Action::ScrollRight => (0, 1.0, item.bounds.w),
+        _ => return None,
+    };
+    let left = if direction < 0.0 {
+        offset[axis]
+    } else {
+        max[axis] - offset[axis]
+    };
+    let distance = match data {
+        Some(ActionData::ScrollUnit(ScrollUnit::Item)) => LINE,
+        _ => (f64::from(size) - LINE).max(LINE),
+    };
+    let mut by = [0.0; 2];
+    by[axis] = direction * distance;
+    (left > 0.0).then_some(Input::Scroll { id: item.id, by })
 }
 
 /// One step up or down, inside the range. Without a step, a hundredth of the range.

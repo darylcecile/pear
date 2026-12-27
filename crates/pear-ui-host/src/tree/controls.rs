@@ -16,11 +16,11 @@ const INSET: f32 = 2.0;
 const MARK: [[f32; 2]; 3] = [[4.4, 8.4], [6.9, 10.9], [11.6, 5.5]];
 
 /// `top` is the top of the first text line, in logical pixels.
-pub(super) fn draw(brush: &mut Brush, node: &Node, top: f32, focus: bool) {
+pub(super) fn draw(brush: &mut Brush, node: &Node, top: f32) {
     match node.control {
         Control::Check => check(brush, node, indicator(node, top)),
         Control::Switch => switch(brush, node, indicator(node, top)),
-        Control::Slider => slider(brush, node, focus),
+        Control::Slider => slider(brush, node),
         Control::Progress => progress(brush, node),
         _ => {}
     }
@@ -80,16 +80,27 @@ fn switch(brush: &mut Brush, node: &Node, rect: Rect) {
     brush.fill(knob, size / 2.0, mix(off, on_accent, on));
 }
 
-fn slider(brush: &mut Brush, node: &Node, focus: bool) {
+/// Where the middle of the slider knob can go: its first place, and the distance to its last.
+pub(super) fn travel(node: &Node) -> (f32, f32) {
     let area = node.inner();
-    let middle = area.y + area.h / 2.0;
-    let hover = node.shown.now.hover;
-    let knob = Rect {
-        x: area.x + (area.w - KNOB).max(0.0) * node.level(),
-        y: middle - KNOB / 2.0,
+    (area.x + KNOB / 2.0, (area.w - KNOB).max(0.0))
+}
+
+pub(super) fn knob(node: &Node) -> Rect {
+    let area = node.inner();
+    let (start, length) = travel(node);
+    Rect {
+        x: start - KNOB / 2.0 + length * node.level(),
+        y: area.y + (area.h - KNOB) / 2.0,
         w: KNOB,
         h: KNOB,
-    };
+    }
+}
+
+fn slider(brush: &mut Brush, node: &Node) {
+    let area = node.inner();
+    let hover = node.shown.now.hover;
+    let knob = knob(node);
     // A light knob is hard to see on the light accent of the dark theme, so the rail stops
     // before it. In the light theme the knob has an outline and covers the rail.
     let theme = brush.theme;
@@ -102,7 +113,7 @@ fn slider(brush: &mut Brush, node: &Node, focus: bool) {
     };
     let filled = Rect {
         x: area.x,
-        y: middle - RAIL / 2.0,
+        y: area.y + (area.h - RAIL) / 2.0,
         w: knob.x - gap - area.x,
         h: RAIL,
     };
@@ -114,9 +125,6 @@ fn slider(brush: &mut Brush, node: &Node, focus: bool) {
     };
     brush.fill(rest, RAIL / 2.0, brush.theme.token(Token::Track));
     brush.fill(filled, RAIL / 2.0, accent(brush, hover));
-    if focus {
-        brush.ring(knob, KNOB / 2.0);
-    }
     brush.frame(knob, KNOB / 2.0, face, 1.0, edge);
 }
 

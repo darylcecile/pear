@@ -858,6 +858,12 @@ unsafe extern "C" fn pear_ui_accessible(
         check(count)?;
         let out = &mut h.snapshots;
         out.accessible = h.session.window.tree.accessible();
+        for item in &mut out.accessible {
+            let ranged = matches!(item.role, Role::Slider | Role::Progress);
+            if ranged && item.range.minimum < item.range.maximum {
+                item.value = item.range.value.to_string();
+            }
+        }
         out.list = out.accessible.iter().map(CAccessible::from).collect();
         // SAFETY: outputs were checked and are caller-writable; snapshots own all returned bytes.
         unsafe {
@@ -1148,6 +1154,29 @@ mod tests {
             assert_eq!(event.text.copy::<String>().unwrap(), text);
         }
         assert_eq!(pear_ui_pass(ui), 2);
+        pear_ui_close(ui);
+    }
+
+    #[test]
+    fn the_tree_gives_the_number_of_a_range() {
+        let ui = open();
+        assert_eq!(pear_ui_pass(ui), 2);
+        let node = CNode {
+            kind: Kind::Canvas as u32,
+            role: Role::Progress as u32,
+            value: 0.6,
+            maximum: 1.0,
+            ..Default::default()
+        };
+        // SAFETY: node and outputs are live locals; the list is read before the next call.
+        unsafe {
+            assert_ne!(pear_ui_node(ui, 3, &node), 0);
+            assert_eq!(pear_ui_pass(ui), 0);
+            let (mut items, mut count) = (ptr::null(), 0);
+            assert_eq!(pear_ui_accessible(ui, &mut items, &mut count), 1);
+            assert_eq!(count, 1);
+            assert_eq!((*items).value.copy::<String>().unwrap(), "0.6");
+        }
         pear_ui_close(ui);
     }
 

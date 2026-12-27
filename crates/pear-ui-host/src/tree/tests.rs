@@ -1,6 +1,8 @@
 use super::Tree;
+use super::theme::contrast;
 use crate::model::{
     Accessible, Event, EventKind, Flags, Frame, Id, Input, Key, Kind, NodeSpec, Range, Role, Style,
+    Token,
 };
 use crate::scene::{Rect, Rgba, Shape};
 use std::sync::Arc;
@@ -302,6 +304,49 @@ fn scrolls_by_wheel_key_bar_and_reveal() {
     assert_eq!(rect(&tree, 59), last_place(last, &tree));
 }
 
+#[test]
+fn a_scroll_region_with_focus_is_in_the_accessibility_tree() {
+    let region = |end| {
+        let rows = (10..end).map(|id| text(id, "Row")).collect();
+        open(column(vec![group(2, Kind::Scroll, rows)]))
+    };
+    let short = region(12).accessible();
+    assert!(short.iter().all(|item| item.id != 2));
+    let mut tree = region(60);
+    key(&mut tree, Key::Tab);
+    let before = node(&tree, 2);
+    assert!(before.role == Role::Group && before.focused && before.flags.focus);
+    let by = [0.0, 60.0];
+    tree.input(Input::Scroll { id: 2, by });
+    assert_eq!(node(&tree, 2).scroll.unwrap().offset, by);
+}
+
+#[test]
+fn the_focus_ring_stays_in_the_window() {
+    let fill = button(2, "Fill").style(Style {
+        width: Some(400.0),
+        height: Some(300.0),
+        ..Style::default()
+    });
+    let mut tree = open(column(vec![fill]));
+    key(&mut tree, Key::Tab);
+    let scene = tree.tick(Duration::ZERO).scene.unwrap();
+    let focus = tree.theme.token(Token::Focus);
+    let ring = scene.items.iter().find_map(|item| match item.shape {
+        Shape::Quad {
+            rect, border_color, ..
+        } if border_color == focus => Some(rect),
+        _ => None,
+    });
+    let window = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 800.0,
+        h: 600.0,
+    };
+    assert_eq!(ring, Some(window));
+}
+
 /// The end of the list, which can be a little below a revealed row.
 fn last_place(revealed: Rect, tree: &Tree) -> Rect {
     let scroll = tree.nodes[tree.find(2).unwrap()].scroll.as_ref().unwrap();
@@ -362,6 +407,28 @@ fn a_slider_stays_in_its_range() {
     tree.input(Input::PointerDown);
     let out = tree.input(Input::PointerMove { x: 9999.0, y: 0.0 });
     assert_eq!(values(&out), [1.0]);
+}
+
+#[test]
+fn a_padded_slider_follows_the_pointer() {
+    let part = slider(2, 0.2).style(Style {
+        padding_x: Some(28.0),
+        width: Some(300.0),
+        ..Style::default()
+    });
+    let mut tree = open(column(vec![part]));
+    let at = rect(&tree, 2);
+    let mut click = |x| {
+        let y = at.y + at.h / 2.0;
+        tree.input(Input::PointerMove { x, y });
+        let events = tree.input(Input::PointerDown);
+        tree.input(Input::PointerUp);
+        values(&events)
+    };
+    // The knob is 16 wide, so its middle goes from 36 to 264.
+    assert_eq!(click(at.x + 36.0), [0.0]);
+    assert_eq!(click(at.x + 36.0 + 0.3 * 228.0), [0.3]);
+    assert_eq!(click(at.x + 264.0), [1.0]);
 }
 
 #[test]
@@ -431,6 +498,28 @@ fn describes_names_values_and_colors() {
     assert_eq!(node(&tree, 4).name, "Inside");
     let (Rgba(color), Rgba(behind)) = node(&tree, 6).colors.unwrap();
     assert_eq!((color[3], behind[3]), (0.5, 1.0));
+}
+
+#[test]
+fn a_hint_is_readable_on_the_background_of_its_field() {
+    let mut field = input(2, "").style(Style {
+        look: crate::model::Look {
+            background: Some(crate::model::Color::Theme(Token::Muted)),
+            ..Default::default()
+        },
+        ..Style::default()
+    });
+    field.spec.hint = "Search".into();
+    let mut tree = Tree::new(400.0, 300.0, 2.0);
+    tree.commit(frame(column(vec![field])));
+    let scene = tree.tick(Duration::ZERO).scene.unwrap();
+    let painted = scene.items.iter().find_map(|item| match &item.shape {
+        Shape::Glyphs(run) => Some(run.color),
+        _ => None,
+    });
+    let (color, behind) = node(&tree, 2).colors.unwrap();
+    assert_eq!(painted, Some(color));
+    assert!(contrast(color, behind) >= 4.5);
 }
 
 #[test]

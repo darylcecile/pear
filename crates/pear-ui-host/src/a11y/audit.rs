@@ -31,8 +31,9 @@ fn issue(item: &Accessible, code: &'static str, message: String) -> Issue {
     }
 }
 
-fn noun(role: Role) -> String {
+fn noun(item: &Accessible, role: Role) -> String {
     match role {
+        Role::Group if item.scroll.is_some() => "scroll region".into(),
         Role::None => "control".into(),
         role => role_name(role).replace('_', " "),
     }
@@ -50,7 +51,7 @@ fn missing_names(view: &View, issues: &mut Vec<Issue>) {
                 | Role::Link
                 | Role::Image
                 | Role::Progress
-        );
+        ) || item.flags.focus;
         if !needs || !info.name.trim().is_empty() {
             continue;
         }
@@ -59,7 +60,7 @@ fn missing_names(view: &View, issues: &mut Vec<Issue>) {
         } else {
             "Add a label."
         };
-        let message = format!("This {} has no name. {fix}", noun(info.role));
+        let message = format!("This {} has no name. {fix}", noun(item, info.role));
         issues.push(issue(item, "missing-name", message));
     }
 }
@@ -70,7 +71,9 @@ fn contrast(view: &View, issues: &mut Vec<Issue>) {
         let Some((fg, bg)) = item.colors else {
             continue;
         };
-        let text = !item.name.trim().is_empty() || !item.value.is_empty();
+        // An empty input can show a hint.
+        let text =
+            info.role == Role::TextInput || !item.name.trim().is_empty() || !item.value.is_empty();
         if info.hidden || info.inactive || !text {
             continue;
         }
@@ -150,7 +153,7 @@ fn small_targets(view: &View, issues: &mut Vec<Issue>) {
             let (item, b) = (&view.items[i], view.items[i].bounds);
             let message = format!(
                 "This {} is {}x{} px. Make it at least 24x24 px, or leave more space around it.",
-                noun(view.info[i].role),
+                noun(item, view.info[i].role),
                 b.w,
                 b.h
             );
@@ -268,7 +271,10 @@ fn focusable_hidden(view: &View, issues: &mut Vec<Issue>) {
         } else {
             continue;
         };
-        let message = format!("This {} can get keyboard focus, but {fix}", noun(info.role));
+        let message = format!(
+            "This {} can get keyboard focus, but {fix}",
+            noun(item, info.role)
+        );
         issues.push(issue(item, "focusable-hidden", message));
     }
 }

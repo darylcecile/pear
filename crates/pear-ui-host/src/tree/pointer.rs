@@ -1,6 +1,6 @@
 //! Clicks, drags, scroll bars and the wheel.
 use super::Tree;
-use super::controls::KNOB;
+use super::controls::travel;
 use super::node::Control;
 use super::place::text_origin;
 use super::scroll::{Axis, Bar, contains, intersect};
@@ -192,6 +192,12 @@ impl Tree {
         self.scroll_from(front.unwrap_or(0), [-f64::from(dx), -f64::from(dy)]);
     }
 
+    pub(super) fn scroll_by_id(&mut self, id: Id, delta: [f64; 2]) {
+        if let Some(index) = self.find(id) {
+            self.scroll_from(index, delta);
+        }
+    }
+
     pub(super) fn scroll_from(&mut self, mut index: usize, delta: [f64; 2]) {
         loop {
             let node = &mut self.nodes[index];
@@ -208,11 +214,11 @@ impl Tree {
 
     fn slide(&mut self, index: usize, x: f32, events: &mut Vec<Event>) {
         let node = &self.nodes[index];
-        let edge = match node.control {
-            Control::Slider => KNOB / 2.0,
-            _ => 0.0,
+        let (start, length) = match node.control {
+            Control::Slider => travel(node),
+            _ => (node.rect.x, node.rect.w),
         };
-        let at = (x - node.rect.x - edge) / (node.rect.w - 2.0 * edge).max(1.0);
+        let at = (x - start) / length.max(1.0);
         let range = node.spec.range;
         let width = range.maximum - range.minimum;
         self.set_value(
