@@ -86,12 +86,20 @@ impl Drop for Native {
     }
 }
 
+#[derive(Default)]
+enum Composition {
+    #[default]
+    Idle,
+    Preview(Id),
+    DiscardCommit,
+}
+
 pub(crate) struct Window {
     pub tree: Tree,
     native: Option<Box<Native>>,
     events: VecDeque<Event>,
     event_bytes: usize,
-    ime_target: Option<Id>,
+    composition: Composition,
     start: Instant,
     wake: Option<Instant>,
     dirty: bool,
@@ -120,7 +128,7 @@ impl Window {
             native: None,
             events: VecDeque::new(),
             event_bytes: 0,
-            ime_target: None,
+            composition: Composition::Idle,
             start: Instant::now(),
             wake: None,
             dirty: false,
@@ -192,6 +200,9 @@ impl Window {
     }
 
     pub fn input(&mut self, mut input: Input) -> Result<()> {
+        if matches!(self.composition, Composition::DiscardCommit) {
+            self.composition = Composition::Idle;
+        }
         #[cfg(feature = "native-check")]
         if let Some(native) = &mut self.native {
             native.inputs += 1;
@@ -583,30 +594,38 @@ impl Window {
     }
 
     fn ime(&mut self, ime: Ime) -> Result<()> {
+        let target = self.tree.ime_target();
+        let previous = std::mem::take(&mut self.composition);
+        // Focus can leave and return to the same field. Its editor has already cancelled.
+        let interrupted = matches!(previous, Composition::Preview(id)
+            if Some(id) != target || !self.tree.composing());
         match ime {
-            Ime::Enabled => Ok(()),
-            // Winit clears preedit just before commit. Keep the target through that clear.
-            Ime::Preedit(text, _) if text.is_empty() => self.input(Input::Compose(None)),
-            Ime::Preedit(text, _) => {
-                self.ime_target = self.tree.ime_target();
-                if self.ime_target.is_some() {
-                    self.input(Input::Compose(Some(text)))?;
+            Ime::Enabled => {}
+            Ime::Disabled => self.input(Input::Compose(None))?,
+            Ime::Preedit(text, _) if text.is_empty() => {
+                self.input(Input::Compose(None))?;
+                // Winit sends a clear immediately before a commit, but also on cancellation.
+                if interrupted {
+                    self.composition = Composition::DiscardCommit;
                 }
-                Ok(())
+            }
+            Ime::Preedit(_, _) if interrupted => self.composition = previous,
+            Ime::Preedit(text, _) => {
+                if let Some(id) = target {
+                    self.input(Input::Compose(Some(text)))?;
+                    self.composition = Composition::Preview(id);
+                }
             }
             Ime::Commit(text) => {
-                let target = self.tree.ime_target();
-                let original = self.ime_target.take();
-                if target.is_some() && (original.is_none() || original == target) {
+                if target.is_some()
+                    && !interrupted
+                    && !matches!(previous, Composition::DiscardCommit)
+                {
                     self.input(Input::Text(text))?;
                 }
-                Ok(())
-            }
-            Ime::Disabled => {
-                self.ime_target = None;
-                self.input(Input::Compose(None))
             }
         }
+        Ok(())
     }
 
     fn handle_user(&mut self, event: UserEvent) -> Result<()> {
@@ -1079,6 +1098,7 @@ mod tests {
             .unwrap();
         window.ime(Ime::Enabled).unwrap();
         let preview = || Ime::Preedit("に".into(), Some((3, 3)));
+        let clear = || Ime::Preedit(String::new(), None);
         window.ime(preview()).unwrap();
         check(&window, "Pにs", (4, 4));
         window.ime(Ime::Disabled).unwrap();
@@ -1091,7 +1111,7 @@ mod tests {
         window.input(Input::Active(true)).unwrap();
         window.ime(preview()).unwrap();
         window.ime(Ime::Preedit("にち".into(), None)).unwrap();
-        window.ime(Ime::Preedit(String::new(), None)).unwrap();
+        window.ime(clear()).unwrap();
         check(&window, "Péars", (5, 1));
         window.ime(Ime::Commit("日".into())).unwrap();
         check(&window, "P日s", (4, 4));
@@ -1106,12 +1126,50 @@ mod tests {
         next.nodes[1].id = 6;
         window.commit(next).unwrap();
         window.input(Input::Focus(6)).unwrap();
-        window.ime(Ime::Preedit(String::new(), None)).unwrap();
+        window.ime(clear()).unwrap();
         window.ime(Ime::Commit("日".into())).unwrap();
         window.input(Input::Text("!".into())).unwrap();
         assert_eq!(
             window.pop_event().unwrap().kind,
             EventKind::Text("New!".into())
+        );
+
+        window.commit(field("")).unwrap();
+        window.input(Input::Focus(2)).unwrap();
+        window.ime(preview()).unwrap();
+        let mut disabled = field("");
+        disabled.nodes[1].flags.disabled = true;
+        window.commit(disabled).unwrap();
+        window.commit(field("")).unwrap();
+        window.input(Input::Focus(2)).unwrap();
+        window.ime(clear()).unwrap();
+        window.ime(Ime::Commit("日".into())).unwrap();
+        check(&window, "", (0, 0));
+
+        let mut pair = field("");
+        pair.nodes[2] = pair.nodes[1].clone();
+        pair.nodes[2].id = 6;
+        window.commit(pair).unwrap();
+        window.input(Input::Focus(2)).unwrap();
+        window.ime(preview()).unwrap();
+        window.input(Input::Focus(6)).unwrap();
+        window.ime(Ime::Preedit("にち".into(), None)).unwrap();
+        window.ime(clear()).unwrap();
+        window.ime(Ime::Commit("日".into())).unwrap();
+        assert!(window.events.is_empty());
+
+        window.input(Input::Focus(2)).unwrap();
+        window.ime(preview()).unwrap();
+        window.ime(clear()).unwrap();
+        window.input(Input::Focus(6)).unwrap();
+        window.ime(clear()).unwrap();
+        window.ime(Ime::Commit("é".into())).unwrap();
+        assert_eq!(
+            window.pop_event().unwrap(),
+            Event {
+                node: 6,
+                kind: EventKind::Text("é".into())
+            }
         );
     }
 }
