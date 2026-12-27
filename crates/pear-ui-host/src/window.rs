@@ -565,7 +565,7 @@ impl Window {
             UserEvent::Access(e) if e.window_id == id => match e.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => self.accessibility(),
                 accesskit_winit::WindowEvent::ActionRequested(request) => {
-                    if let Some(input) = a11y::request(&request) {
+                    if let Some(input) = a11y::request(&request, &self.tree.accessible()) {
                         self.input(input)?;
                     }
                 }
