@@ -211,11 +211,15 @@ pub enum Input {
     DarkMode(bool),
     HighContrast(bool),
     ReduceMotion(bool),
+    /// False while another window has the keyboard. It hides the caret and the focus ring.
+    Active(bool),
     /// Requests from assistive technology, also used by tests.
     Click(Id),
     Focus(Id),
     SetText(Id, String),
     SetValue(Id, f64),
+    /// Scroll a node into view without moving focus.
+    Reveal(Id),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +242,10 @@ pub enum Key {
     Copy,
     Cut,
     Paste,
+    WordLeft,
+    WordRight,
+    WordBackspace,
+    WordDelete,
 }
 
 /// An event for Pear. Hover, scroll, focus and animation do not produce one.
