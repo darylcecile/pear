@@ -48,22 +48,6 @@ pub(super) fn walk_block(block: &Block, nested: bool, visit: &mut Visitor<'_>) {
                 walk_expression(iterable, visit);
                 walk_block(body, nested, visit);
             }
-            StmtKind::ViewFor {
-                iterable,
-                key,
-                body,
-                ..
-            } => {
-                walk_expression(iterable, visit);
-                if let Some(key) = key {
-                    walk_expression(key, visit);
-                }
-                walk_block(body, nested, visit);
-            }
-            StmtKind::Widget { call, children } => {
-                walk_expression(call, visit);
-                walk_block(children, nested, visit);
-            }
             StmtKind::Provide { provider, body, .. } => {
                 walk_expression(provider, visit);
                 walk_block(body, nested, visit);
@@ -152,8 +136,11 @@ fn walk_expression(expression: &Expr, visit: &mut Visitor<'_>) {
                 walk_expression(value, visit);
             }
         }
-        ExprKind::Lambda { body, .. } | ExprKind::ViewBlock(body) => walk_block(body, true, visit),
-        ExprKind::Name(_) | ExprKind::Literal(_) | ExprKind::If { .. } | ExprKind::Match { .. } => {
-        }
+        ExprKind::Lambda { body, .. } => walk_block(body, true, visit),
+        ExprKind::Name(_)
+        | ExprKind::Literal(_)
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::ViewBlock(_) => {}
     }
 }

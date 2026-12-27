@@ -131,6 +131,22 @@ fn stale_call_and_control_flow_shapes_return_diagnostics() {
 }
 
 #[test]
+fn unlowered_views_in_stale_checked_programs_return_diagnostics() {
+    let mut invalid = checked("log(1)");
+    let call = expression(&mut invalid).clone();
+    expression(&mut invalid).kind = ExprKind::ViewBlock(Block::default());
+    fails(&invalid, "view block reached the backend before lowering");
+    invalid.entry.program.statements[0].kind = StmtKind::Widget {
+        call,
+        children: Block::default(),
+    };
+    fails(
+        &invalid,
+        "view statement reached the backend before lowering",
+    );
+}
+
+#[test]
 fn stale_binding_and_ownership_shapes_cannot_lower_unsafe_writes() {
     let mut invalid = checked("let n=1");
     let StmtKind::Binding { pattern, .. } = &mut invalid.entry.program.statements[0].kind else {

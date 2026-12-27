@@ -291,13 +291,12 @@ fn remove_unused_frames(declarations: &mut String, code: &mut String, scopes: &[
 
 fn free_expr(expression: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSet<String>) {
     match &expression.kind {
-        ExprKind::ViewBlock(body) => free_block(body, &mut bound.clone(), free),
         ExprKind::Name(name) => {
             if !bound.contains(name) {
                 free.insert(name.clone());
             }
         }
-        ExprKind::Literal(_) => {}
+        ExprKind::Literal(_) | ExprKind::ViewBlock(_) => {}
         ExprKind::Tuple(items)
         | ExprKind::List(items)
         | ExprKind::Set(items)
@@ -431,27 +430,6 @@ fn free_block(block: &Block, bound: &mut BTreeSet<String>, free: &mut BTreeSet<S
                 free_block(body, &mut bound.clone(), free);
             }
             StmtKind::Scope(body) => free_block(body, &mut bound.clone(), free),
-            StmtKind::Widget { call, children } => {
-                free_expr(call, bound, free);
-                free_block(children, &mut bound.clone(), free);
-            }
-            StmtKind::ViewFor {
-                item,
-                index,
-                iterable,
-                key,
-                body,
-                ..
-            } => {
-                free_expr(iterable, bound, free);
-                let mut bound = bound.clone();
-                bound.insert(item.clone());
-                bound.extend(index.iter().cloned());
-                if let Some(key) = key {
-                    free_expr(key, &bound, free);
-                }
-                free_block(body, &mut bound, free);
-            }
             _ => {}
         }
     }

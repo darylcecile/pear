@@ -12,6 +12,8 @@ use std::{
 
 #[path = "support/cli.rs"]
 mod cli;
+#[path = "support/ui.rs"]
+mod ui;
 
 struct Directory(PathBuf);
 
