@@ -967,6 +967,10 @@ unsafe extern "C" fn pear_ui_screenshot(ui: Handle, path: Text) -> i32 {
 }
 
 #[cfg(test)]
+#[path = "abi/boundary_tests.rs"]
+mod boundary_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fmt::Write as _;
@@ -1108,7 +1112,11 @@ mod tests {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             assert!(unsafe { pear_ui_open(Text::default(), 400., 300., 0) }.is_null());
             assert_eq!(pear_ui_next(ui), -1);
-            assert!(pear_ui_error(ui).length > 0);
+            // SAFETY: error bytes belong to this thread's registry and are copied immediately.
+            assert_eq!(
+                unsafe { pear_ui_error(ui).copy::<String>() }.unwrap(),
+                BAD_HANDLE
+            );
             pear_ui_close(ui);
         })
         .join()
