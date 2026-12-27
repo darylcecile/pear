@@ -8,6 +8,10 @@ use crate::scene::{Rect, Rgba, Shape};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod gestures;
+mod keyboard;
+mod presentation;
+
 const FOCUS: Flags = Flags {
     focus: true,
     click: false,
@@ -123,11 +127,20 @@ fn column(inside: Vec<Part>) -> Part {
 }
 
 fn key(tree: &mut Tree, key: Key) -> Vec<Event> {
+    modified(tree, key, false, false)
+}
+
+fn modified(tree: &mut Tree, key: Key, shift: bool, command: bool) -> Vec<Event> {
     tree.input(Input::Key {
         key,
-        shift: false,
-        command: false,
+        shift,
+        command,
     })
+}
+
+fn selection(tree: &Tree, id: Id) -> (usize, usize) {
+    let edit = node(tree, id).edit.unwrap();
+    (edit.anchor, edit.focus)
 }
 
 fn node(tree: &Tree, id: Id) -> Accessible {
@@ -662,8 +675,6 @@ fn the_deepest_tree_fits_a_small_stack() {
     thread.spawn(work).unwrap().join().unwrap();
 }
 
-/// Prints the median and the 95th percentile of each kind of frame:
-/// `cargo test --release -p pear-ui-host --lib measures -- --ignored --nocapture`
 /// The system font of macOS has one design for text and one for display.
 #[test]
 #[cfg(target_os = "macos")]
@@ -686,9 +697,33 @@ fn small_text_uses_the_text_design_at_every_scale() {
     assert_ne!(coords(14.0, 2.0), coords(28.0, 1.0));
 }
 
+/// Prints the median and the 95th percentile of each kind of frame:
+/// `cargo test --release -p pear-ui-host --lib measures -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, for a release build"]
 fn measures_frames() {
+    frame_workloads(300, |name, step| {
+        let mut times: Vec<f64> = (0..300)
+            .map(|index| {
+                let start = std::time::Instant::now();
+                step(index);
+                start.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("{name}: {:.3} ms, p95 {:.3} ms", times[150], times[285]);
+    });
+}
+
+#[test]
+fn frame_workloads_redraw_changed_forms_and_request_the_next_page() {
+    frame_workloads(2, |_, step| {
+        step(0);
+        step(1);
+    });
+}
+
+fn frame_workloads(samples: u64, mut run: impl FnMut(&str, &mut dyn FnMut(u64))) {
     let page = |changed: u64| {
         let rows = (0..250u64).map(|row| {
             let id = 10 + row * 4;
@@ -705,48 +740,42 @@ fn measures_frames() {
         });
         column(vec![group(2, Kind::Scroll, rows.collect())])
     };
-    let report = |name: &str, mut step: Box<dyn FnMut(u64) + '_>| {
-        let mut times: Vec<f64> = (0..300)
-            .map(|index| {
-                let start = std::time::Instant::now();
-                step(index);
-                start.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        times.sort_by(f64::total_cmp);
-        println!("{name}: {:.3} ms, p95 {:.3} ms", times[150], times[285]);
-    };
-    let mut frames: Vec<Frame> = (1000..1300).rev().map(|n| frame(page(n))).collect();
-    let mut same: Vec<Frame> = (0..300).map(|_| frame(page(1000))).collect();
+    let mut frames: Vec<Frame> = (1000..1000 + samples)
+        .rev()
+        .map(|n| frame(page(n)))
+        .collect();
+    let mut same: Vec<Frame> = (0..samples).map(|_| frame(page(1000))).collect();
     let mut tree = open(page(0));
     let mut change = |_| {
         tree.commit(frames.pop().unwrap());
         assert!(tree.tick(Duration::ZERO).scene.is_some());
     };
-    report("one changed text", Box::new(&mut change));
+    run("one changed text", &mut change);
     tree.commit(frame(page(1000)));
     tree.tick(Duration::ZERO);
     let mut unchanged = |_| {
         tree.commit(same.pop().unwrap());
         assert!(tree.tick(Duration::ZERO).scene.is_none());
     };
-    report("unchanged commit", Box::new(&mut unchanged));
-    report("idle tick", Box::new(|_| drop(tree.tick(Duration::ZERO))));
-    let hover = |index| {
+    run("unchanged commit", &mut unchanged);
+    run("idle tick", &mut |_| {
+        assert!(tree.tick(Duration::ZERO).scene.is_none())
+    });
+    let mut hover = |index| {
         let y = 20.0 + (index % 8) as f32 * 32.0;
         tree.input(Input::PointerMove { x: 380.0, y });
         tree.tick(Duration::ZERO);
     };
-    report("pointer move", Box::new(hover));
-    let wheel = |index| {
+    run("pointer move", &mut hover);
+    let mut wheel = |index| {
         let dy = if index % 200 < 100 { -40.0 } else { 40.0 };
         tree.input(Input::Wheel { dx: 0.0, dy });
         assert!(tree.tick(Duration::ZERO).scene.is_some());
     };
-    report("wheel", Box::new(wheel));
+    run("wheel", &mut wheel);
     let mut tree = open(lazy(1e5, 0, 40));
     point(&mut tree, 2);
-    let far = |_| {
+    let mut far = |_| {
         tree.input(Input::Wheel {
             dx: 0.0,
             dy: -3000.0,
@@ -756,5 +785,5 @@ fn measures_frames() {
         tree.commit(frame(lazy(1e5, first, end)));
         assert!(tree.tick(Duration::ZERO).scene.is_some());
     };
-    report("a new page of a list of 100,000 rows", Box::new(far));
+    run("a new page of a list of 100,000 rows", &mut far);
 }

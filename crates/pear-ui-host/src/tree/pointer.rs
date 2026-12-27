@@ -50,6 +50,10 @@ struct Clicks {
 }
 
 impl Pointer {
+    pub(super) fn release(&mut self) {
+        self.held = None;
+    }
+
     pub fn holds(&self, id: Id) -> bool {
         self.held.is_some_and(|(held, _)| held == id)
     }
@@ -143,7 +147,7 @@ impl Tree {
     }
 
     pub(super) fn cancel_press(&mut self) {
-        self.pointer.held = None;
+        self.pointer.release();
         self.recolor();
     }
 

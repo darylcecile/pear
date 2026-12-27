@@ -47,6 +47,9 @@ impl Tree {
         if !same(&node.spec, &spec) {
             self.dirty.look = true;
             self.dirty.paint = true;
+            if spec.flags.disabled && self.pointer.holds(spec.id) {
+                self.pointer.release();
+            }
         }
         node.replace(spec);
         self.dirty.flow |= flows;

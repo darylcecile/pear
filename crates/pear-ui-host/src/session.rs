@@ -549,7 +549,7 @@ mod tests {
     use crate::model::{Flags, Role};
 
     fn session() -> Session {
-        Session::new(Window::new("Test".into(), 640., 400., true).unwrap()).unwrap()
+        Session::headless(640., 400.).unwrap()
     }
 
     fn button() -> NodeSpec {
@@ -595,7 +595,10 @@ mod tests {
         assert_eq!(keyed(&mut s, 0), b);
         let c = keyed(&mut s, 100);
         assert_eq!(keyed(&mut s, u64::MAX), a);
-        assert!(s.push(3, 0).unwrap_err().contains("duplicate"));
+        assert_eq!(
+            s.push(3, 0).unwrap_err(),
+            "duplicate UI scope: use a distinct key for each row"
+        );
         s.pass().unwrap();
         s.pass().unwrap();
         assert_eq!(keyed(&mut s, 100), c);
@@ -615,12 +618,14 @@ mod tests {
         let mut s = session();
         s.pass().unwrap();
         let slot = s.slot(1).unwrap();
-        assert!(s.place(slot).is_err());
-        assert!(s.pop().is_err());
+        let unavailable = "UI slot is open, stale, or already placed";
+        assert_eq!(s.place(slot).unwrap_err(), unavailable);
+        assert_eq!(s.node(1, button(), slot).unwrap_err(), unavailable);
+        assert_eq!(s.pop().unwrap_err(), "unbalanced UI scope or slot");
         let visible = s.node(2, button(), 0).unwrap();
         s.end_slot().unwrap();
         s.place(slot).unwrap();
-        assert!(s.place(slot).is_err());
+        assert_eq!(s.place(slot).unwrap_err(), unavailable);
         let lost = s.slot(2).unwrap();
         let hidden = s.node(2, button(), 0).unwrap();
         s.end_slot().unwrap();
@@ -631,7 +636,7 @@ mod tests {
         let next = s.slot(2).unwrap();
         s.end_slot().unwrap();
         assert_ne!(next, lost);
-        assert!(s.place(lost).is_err());
+        assert_eq!(s.place(lost).unwrap_err(), unavailable);
         s.place(next).unwrap();
     }
 
@@ -690,7 +695,10 @@ mod tests {
             s.node(2, button(), 0).unwrap();
             s.push(1, 0).unwrap();
             assert!(s.reuse().unwrap());
-            assert!(s.reuse().is_err());
+            assert_eq!(
+                s.reuse().unwrap_err(),
+                "cannot add contents to a reused UI scope"
+            );
             assert_eq!(s.draft.nodes[2].children, [1]);
             assert_eq!(s.draft.nodes[1].id, child);
             assert_eq!(s.draft.nodes[2].id, container);
@@ -765,7 +773,10 @@ mod tests {
         s.push(3, 1).unwrap();
         let mut changed = button();
         changed.kind = Kind::Input;
-        assert!(s.node(4, changed, 0).unwrap_err().contains("kind changed"));
+        assert_eq!(
+            s.node(4, changed, 0).unwrap_err(),
+            "UI node kind changed at the same site; use a distinct site or key"
+        );
         assert_eq!(s.node(4, button(), 0).unwrap(), a.1);
         assert_eq!(s.event(a.1).unwrap(), Some(&EventKind::Click));
         assert_eq!(s.pass().unwrap(), Pass::Build);
@@ -783,8 +794,11 @@ mod tests {
         for _ in 0..MAX_DEPTH {
             s.push(1, 0).unwrap();
         }
-        assert!(s.push(1, 0).is_err());
-        assert!(s.pass().unwrap_err().contains("unclosed"));
+        assert_eq!(s.push(1, 0).unwrap_err(), "UI scope depth exceeds 128");
+        assert_eq!(
+            s.pass().unwrap_err(),
+            "unclosed UI scope or slot at end of build"
+        );
         s.pass().unwrap();
         let mut previous = 0;
         for i in 0..=MAX_DEPTH as u64 {
@@ -794,6 +808,260 @@ mod tests {
             previous = slot;
         }
         s.place(previous).unwrap();
-        assert!(s.pass().unwrap_err().contains("depth"));
+        assert_eq!(s.pass().unwrap_err(), "UI tree depth exceeds 128");
+    }
+
+    #[test]
+    fn protocol_errors_leave_the_last_committed_frame_available() {
+        let mut s = session();
+        assert_eq!(s.node(1, button(), 0).unwrap_err(), "no active UI pass");
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert_eq!(
+            s.next().unwrap_err(),
+            "finish the current UI pass before next"
+        );
+        assert_eq!(s.end_row().unwrap_err(), "no open lazy row slot");
+        let id = s.node(1, button(), 0).unwrap();
+        assert_eq!(
+            s.node(1, button(), 0).unwrap_err(),
+            "duplicate UI node: use a distinct key for each row"
+        );
+        assert_eq!(
+            s.paint(id, vec![]).unwrap_err(),
+            "paint requires a Canvas node"
+        );
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert!(s.scene().is_some());
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert_eq!(s.event(id).unwrap_err(), "unknown or stale UI node");
+        assert_eq!(s.node(1, button(), 0).unwrap(), id);
+        assert_eq!(
+            s.reuse().unwrap_err(),
+            "reuse must be the first operation in a UI scope"
+        );
+        s.slot(2).unwrap();
+        assert_eq!(
+            s.pass().unwrap_err(),
+            "unclosed UI scope or slot at end of build"
+        );
+        assert!(s.has_node(id));
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert!(s.reuse().unwrap());
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert!(s.has_node(id));
+    }
+
+    #[test]
+    fn lazy_rows_are_rebuilt_and_group_only_multiple_children() {
+        let mut s = session();
+        for _ in 0..2 {
+            assert_eq!(s.pass().unwrap(), Pass::Build);
+            assert!(!s.reuse().unwrap());
+            for (count, height) in [(u64::from(u32::MAX) + 1, 10.0), (2, f64::NAN), (2, 0.5)] {
+                assert_eq!(
+                    s.rows(1, count, height).unwrap_err(),
+                    "invalid lazy list count or row height"
+                );
+            }
+            assert_eq!(s.rows(1, 2, 20.0).unwrap(), (0, 2));
+            let contents = s.slot(10).unwrap();
+            s.slot(0).unwrap();
+            let first = s.node(2, button(), 0).unwrap();
+            assert!(s.end_row().unwrap());
+            let row = s.slot(1).unwrap();
+            s.node(2, button(), 0).unwrap();
+            s.node(3, button(), 0).unwrap();
+            assert!(!s.end_row().unwrap());
+            let group = NodeSpec {
+                kind: Kind::Column,
+                ..button()
+            };
+            let second = s.node(4, group, row).unwrap();
+            s.end_slot().unwrap();
+            let lazy = NodeSpec {
+                kind: Kind::Lazy,
+                role: Role::List,
+                range: crate::model::Range {
+                    value: 2.0,
+                    minimum: 0.0,
+                    maximum: 2.0,
+                    step: 20.0,
+                },
+                ..button()
+            };
+            s.node(1, lazy, contents).unwrap();
+            assert_eq!(s.pass().unwrap(), Pass::Done);
+            let rows: Vec<_> = s
+                .window
+                .tree
+                .accessible()
+                .into_iter()
+                .filter_map(|item| Some((item.id, item.row?)))
+                .collect();
+            assert_eq!(rows, [(first, 0), (second, 1)]);
+        }
+    }
+
+    #[test]
+    fn cached_contents_do_not_capture_slots_from_another_scope_or_pass() {
+        let mut s = session();
+        for _ in 0..2 {
+            assert_eq!(s.pass().unwrap(), Pass::Build);
+            let supplied = s.slot(1).unwrap();
+            let id = s.node(1, button(), 0).unwrap();
+            s.end_slot().unwrap();
+            s.push(1, 0).unwrap();
+            assert!(!s.reuse().unwrap());
+            s.place(supplied).unwrap();
+            s.pop().unwrap();
+            s.push(2, 0).unwrap();
+            assert!(!s.reuse().unwrap());
+            s.slot(2).unwrap();
+            s.end_slot().unwrap(); // The caller chose not to place this slot.
+            s.pop().unwrap();
+            assert_eq!(s.pass().unwrap(), Pass::Done);
+            assert!(s.has_node(id));
+        }
+    }
+
+    #[test]
+    fn frame_text_and_replacement_paint_share_a_byte_budget() {
+        use crate::model::{Color, Token};
+        let mut s = session();
+        s.pass().unwrap();
+        let canvas = s
+            .node(
+                1,
+                NodeSpec {
+                    kind: Kind::Canvas,
+                    text: "".into(),
+                    ..button()
+                },
+                0,
+            )
+            .unwrap();
+        let megabyte: std::sync::Arc<str> = "x".repeat(MAX_TEXT).into();
+        let label = NodeSpec {
+            text: megabyte.clone(),
+            ..button()
+        };
+        let paint = Paint::Text {
+            at: [0.0; 2],
+            size: 14.0,
+            color: Color::Theme(Token::Text),
+            text: "x".into(),
+        };
+        s.paint(canvas, vec![paint.clone()]).unwrap();
+        s.slot(2).unwrap();
+        for site in 1..(MAX_FRAME_TEXT / MAX_TEXT) as u64 {
+            s.node(site, label.clone(), 0).unwrap();
+        }
+        s.node(
+            30,
+            NodeSpec {
+                text: megabyte[1..].into(),
+                ..button()
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            s.node(0, button(), 0).unwrap_err(),
+            "UI pass exceeds 16 MiB of text"
+        );
+        assert_eq!(
+            s.paint(canvas, vec![paint.clone(), paint]).unwrap_err(),
+            "UI paint exceeds the pass text or command limit"
+        );
+        s.paint(canvas, vec![]).unwrap();
+        s.node(
+            0,
+            NodeSpec {
+                text: "y".into(),
+                ..button()
+            },
+            0,
+        )
+        .unwrap();
+        s.end_slot().unwrap();
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert!(s.has_node(canvas));
+    }
+
+    #[test]
+    fn a_reused_drawing_counts_towards_the_new_frames_command_limit() {
+        use crate::model::{Color, Token};
+        let canvas = || NodeSpec {
+            kind: Kind::Canvas,
+            ..button()
+        };
+        let line = Paint::Line {
+            from: [0.0; 2],
+            to: [1.0; 2],
+            width: 1.0,
+            color: Color::Theme(Token::Text),
+        };
+        let mut s = session();
+        s.pass().unwrap();
+        s.push(1, 0).unwrap();
+        let saved = s.node(1, canvas(), 0).unwrap();
+        s.paint(saved, vec![line.clone()]).unwrap();
+        s.pop().unwrap();
+        s.pass().unwrap();
+        s.pass().unwrap();
+        let drawing = s.node(2, canvas(), 0).unwrap();
+        s.paint(drawing, vec![line; MAX_PAINT]).unwrap();
+        s.push(1, 0).unwrap();
+        assert_eq!(s.reuse().unwrap_err(), "too many UI paint commands");
+        s.paint(drawing, vec![]).unwrap();
+        assert!(s.reuse().unwrap());
+        s.pop().unwrap();
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert!(s.has_node(saved));
+    }
+
+    #[test]
+    fn limits_include_unplaced_nodes_and_empty_scopes() {
+        let mut s = session();
+        s.pass().unwrap();
+        s.slot(1).unwrap();
+        let label = button();
+        for site in 0..MAX_NODES as u64 {
+            s.node(site, label.clone(), 0).unwrap();
+        }
+        assert_eq!(
+            s.node(MAX_NODES as u64, label, 0).unwrap_err(),
+            "UI pass exceeds 65536 nodes"
+        );
+        s.end_slot().unwrap();
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        s.pass().unwrap();
+        for key in 1..MAX_SCOPES as u64 {
+            s.push(1, key).unwrap();
+            s.pop().unwrap();
+        }
+        assert_eq!(
+            s.push(1, MAX_SCOPES as u64).unwrap_err(),
+            "too many UI scopes in one pass"
+        );
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+    }
+
+    #[test]
+    fn speculative_row_queries_release_their_identities_at_commit() {
+        let mut s = session();
+        s.pass().unwrap();
+        let limit = (2 * (MAX_NODES + MAX_SCOPES)) as u64;
+        for site in 0..limit {
+            s.rows(site, 1, 20.0).unwrap();
+        }
+        assert_eq!(
+            s.rows(limit, 1, 20.0).unwrap_err(),
+            "too many different UI identities before commit"
+        );
+        assert_eq!(s.rows(0, 1, 20.0).unwrap(), (0, 1));
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert_eq!(s.rows(limit, 1, 20.0).unwrap(), (0, 1));
     }
 }
