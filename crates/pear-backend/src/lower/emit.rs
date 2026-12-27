@@ -540,7 +540,12 @@ pub(super) fn emit(
             emitter.line("}else{");
             if let Some(default) = &parameter.default {
                 let value = emitter.expr(default)?;
-                if matches!(value.owner, Owner::Borrow | Owner::Global(_)) {
+                // UI widget defaults are frozen prototypes. Borrow them for the
+                // call instead of duplicating the entire style tree per widget.
+                let ui_prototype = definition.module == "std.ui"
+                    && mode == Ownership::Ref
+                    && matches!(&value.owner, Owner::Global(_));
+                if !ui_prototype && matches!(value.owner, Owner::Borrow | Owner::Global(_)) {
                     let frame = emitter.frame();
                     emitter.line(format!(
                         "{local}=pear_frame_track({frame},pear_clone(ctx,{}));",

@@ -217,19 +217,6 @@ fn namespace(unit: &ModuleUnit) -> Namespace {
     ns
 }
 
-fn has_syntax(unit: &ModuleUnit) -> bool {
-    unit.program
-        .statements
-        .iter()
-        .any(|s| matches!(s.kind, StmtKind::View(_)))
-        || (unit.source.text.contains("view")
-            && !unit
-                .program
-                .statements
-                .iter()
-                .any(|s| matches!(&s.kind, StmtKind::Import(i) if i.alias.as_deref() == Some(LIB))))
-}
-
 /// Run before cache preparation, and again (idempotently) for direct checker clients.
 pub fn lower_views(
     entry: &mut ModuleUnit,
@@ -237,7 +224,7 @@ pub fn lower_views(
 ) -> std::result::Result<(), Vec<Diagnostic>> {
     if !std::iter::once(&*entry)
         .chain(modules.values())
-        .any(has_syntax)
+        .any(|unit| unit.program.has_views)
     {
         return Ok(());
     }
@@ -260,7 +247,7 @@ pub fn lower_views(
     let mut site = 0;
     for unit in std::iter::once(entry)
         .chain(modules.values_mut())
-        .filter(|u| has_syntax(u))
+        .filter(|u| u.program.has_views)
     {
         let mut pass = Lower {
             ns: namespace(unit),
@@ -274,6 +261,7 @@ pub fn lower_views(
         };
         pass.statements(&mut unit.program.statements, false)
             .map_err(|d| vec![d])?;
+        unit.program.has_views = false;
         if !pass.imports.is_empty() {
             pass.imports.insert("std.ui".into(), LIB.into());
             for (module, alias) in pass.imports {

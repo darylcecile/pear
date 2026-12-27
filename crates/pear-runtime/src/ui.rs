@@ -117,7 +117,7 @@ pub(super) fn register(
         Unit,
         None,
     );
-    op("key", args!(value:generic), Nat, None);
+    op("key", args!(ui:ui,site:Nat,value:generic), Nat, None);
     op(
         "rows",
         args!(ui:ui Mut,site:Nat,count:Nat,row_height:Float),

@@ -59,7 +59,7 @@ export fn fire(mut ui: Ui, a: Action) { runtime.fire(mut ui, a.id) }
 export fn ran(ui: Ui) -> Bool { runtime.ran(ui) }
 export fn restore[T](mut ui: Ui, site: Nat, mut value: T) { runtime.restore(mut ui, site, mut value) }
 export fn keep[T](mut ui: Ui, site: Nat, take value: T) { runtime.keep(mut ui, site, take value) }
-export fn key[T](value: T) -> Nat { runtime.key(value) }
+export fn key[T](ui: Ui, site: Nat, value: T) -> Nat { runtime.key(ui, site, value) }
 export fn rows(mut ui: Ui, site: Nat, count: Nat, row_height: Float) -> (Nat, Nat) {
   runtime.rows(mut ui, site, count, row_height)
 }
@@ -140,14 +140,20 @@ export class Painter {
     runtime.paint_text(id, x, y, value, color.code, size)
   }
 }
+export fn begin_canvas(mut ui: Ui, site: Nat, width: Float, height: Float, label: String,
+  decorative: Bool = false, style: Style = default_style) -> Nat {
+  runtime.canvas(mut ui, site, width, height, label, decorative, style)
+}
+export fn end_canvas(mut ui: Ui, id: Nat) { runtime.end_canvas(mut ui, id) }
+
 /// Draw into a retained canvas. Name it or explicitly mark it decorative.
 export fn Canvas(mut ui: Ui, site: Nat, width: Float, height: Float, label: String, draw: fn(mut Painter) -> Unit,
   decorative: Bool = false, style: Style = default_style) {
-  let id = runtime.canvas(mut ui, site, width, height, label, decorative, style)
+  let id = begin_canvas(mut ui, site, width, height, label, decorative, style)
   if id != 0 {
     var p = Painter(id)
     draw(mut p)
-    runtime.end_canvas(mut ui, id)
+    end_canvas(mut ui, id)
   }
 }
 
