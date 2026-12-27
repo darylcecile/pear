@@ -171,6 +171,7 @@ impl Tree {
             Input::SetText(id, text) => self.replace_text(id, &text, events),
             Input::SetValue(id, value) => self.set_value_by_id(id, value, events),
             Input::Reveal(id) => self.reveal(id),
+            Input::Scroll { id, by } => self.scroll_by_id(id, by),
             Input::Select { id, anchor, focus } => self.select_text(id, anchor, focus),
         }
     }

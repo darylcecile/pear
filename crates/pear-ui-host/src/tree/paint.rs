@@ -6,7 +6,7 @@ use super::hover::bars;
 use super::node::{Control, Node};
 use super::place::{text_origin, view_clip};
 use super::scroll::{grow, intersect};
-use super::theme::{Theme, fade};
+use super::theme::{Theme, contrast, fade, over};
 use crate::model::{Kind, Paint, Token};
 use crate::scene::{GlyphRun, Item, Rect, Rgba, Scene, Shape};
 
@@ -97,14 +97,23 @@ impl Brush<'_> {
         });
     }
 
-    /// The mark of keyboard focus around a box.
-    pub fn ring(&mut self, rect: Rect, radius: f32) {
+    /// The mark of keyboard focus around a box. At an edge of the window it goes inside the box.
+    fn ring(&mut self, rect: Rect, radius: f32, fill: Rgba, window: Rect) {
         let around = RING + RING_GAP;
-        let color = self.theme.token(Token::Focus);
+        let [color, page] = [Token::Focus, Token::Background].map(|t| self.theme.token(t));
         let clip = self.clip;
+        let outer = grow(rect, around);
+        let ring = intersect(outer, window);
+        // A corner that moves in on both axes follows the corner of the box.
+        let cut = (outer.w - ring.w).min(outer.h - ring.h).min(around);
+        let radius = radius + around - cut;
+        if ring != outer && contrast(color, over(fill, page)) < 3.0 {
+            self.clip = intersect(clip, self.snap(rect));
+            let gap = grow(ring, -RING);
+            self.frame(gap, radius - RING, Rgba::default(), RING_GAP, page);
+        }
         self.clip = grow(clip, around * self.scale);
-        let radius = radius + around;
-        self.frame(grow(rect, around), radius, Rgba::default(), RING, color);
+        self.frame(ring, radius, Rgba::default(), RING, color);
         self.clip = clip;
     }
 
@@ -155,10 +164,10 @@ impl Tree {
         }];
         let mut index = 1;
         while index < self.nodes.len() {
-            self.close_levels(&mut brush, &mut levels, index);
+            self.close_levels(&mut brush, &mut levels, index, &view);
             index = self.paint_node(&mut brush, &mut levels, index, &view);
         }
-        self.close_levels(&mut brush, &mut levels, usize::MAX);
+        self.close_levels(&mut brush, &mut levels, usize::MAX, &view);
         Scene {
             width: width as u32,
             height: height as u32,
@@ -167,28 +176,71 @@ impl Tree {
         }
     }
 
-    /// Draws the borders and the bars of the scrolling subtrees that end before `index`.
-    fn close_levels(&self, brush: &mut Brush, levels: &mut Vec<Level>, index: usize) {
+    /// Draws what is in front of the subtrees that end before `index`.
+    fn close_levels(&self, brush: &mut Brush, levels: &mut Vec<Level>, index: usize, view: &View) {
         while let Some(level) = levels.pop_if(|level| level.end <= index) {
             brush.opacity = level.opacity;
-            let node = &self.nodes[level.index];
-            if node.scroll.is_none() {
-                continue;
+            if self.nodes[level.index].scroll.is_some() {
+                self.draw_scroll(brush, level.index);
             }
-            if !node.is_field() {
-                let look = node.shown.now;
-                brush.clip_to(node.clip);
-                let (border, clear) = (node.metrics.border, Rgba::default());
-                brush.frame(node.rect, look.radius, clear, border, look.border);
+            if view.ring && view.focus == Some(level.index) {
+                self.draw_ring(brush, level.index);
             }
-            brush.clip_to(view_clip(node));
-            for (axis, bar) in bars(node).into_iter().flatten() {
-                let touched = self.pointer.bar == Some((level.index, axis))
-                    || self.pointer.holds_bar(node.spec.id, axis);
-                let strength = if touched { 0.55 } else { 0.3 };
-                let color = fade(self.theme.token(Token::Text), strength);
-                brush.fill(bar.thumb, bar.thumb.w.min(bar.thumb.h) / 2.0, color);
-            }
+        }
+    }
+
+    /// The border and the bars of a scrolling box.
+    fn draw_scroll(&self, brush: &mut Brush, index: usize) {
+        let node = &self.nodes[index];
+        if !node.is_field() {
+            let look = node.shown.now;
+            brush.clip_to(node.clip);
+            let (border, clear) = (node.metrics.border, Rgba::default());
+            brush.frame(node.rect, look.radius, clear, border, look.border);
+        }
+        brush.clip_to(view_clip(node));
+        for (axis, bar) in bars(node).into_iter().flatten() {
+            let touched = self.pointer.bar == Some((index, axis))
+                || self.pointer.holds_bar(node.spec.id, axis);
+            let strength = if touched { 0.55 } else { 0.3 };
+            let color = fade(self.theme.token(Token::Text), strength);
+            brush.fill(bar.thumb, bar.thumb.w.min(bar.thumb.h) / 2.0, color);
+        }
+    }
+
+    /// A field shows focus with its border.
+    fn draw_ring(&self, brush: &mut Brush, index: usize) {
+        let node = &self.nodes[index];
+        let look = node.shown.now;
+        let (rect, radius) = match node.control {
+            Control::Field => return,
+            Control::Slider => (controls::knob(node), controls::KNOB / 2.0),
+            _ => (node.rect, look.radius),
+        };
+        brush.clip_to(node.clip);
+        brush.ring(rect, radius, look.fill, self.nodes[0].rect);
+    }
+
+    /// The color of the hint in an empty field.
+    pub(super) fn hint_color(&self, index: usize) -> Option<Rgba> {
+        let node = &self.nodes[index];
+        let shows = node.is_field() && node.block.is_empty() && !node.spec.hint.is_empty();
+        shows.then(|| {
+            let muted = self.theme.token(Token::Muted);
+            self.theme.on(self.backdrop(index), muted)
+        })
+    }
+
+    /// The opaque color behind the content of a node.
+    fn backdrop(&self, index: usize) -> Rgba {
+        if index == 0 {
+            return self.theme.token(Token::Background);
+        }
+        let node = &self.nodes[index];
+        let fill = node.shown.target.fill;
+        match fill.0[3] >= 1.0 {
+            true => fill,
+            false => over(fill, self.backdrop(node.parent)),
         }
     }
 
@@ -200,6 +252,7 @@ impl Tree {
         index: usize,
         view: &View,
     ) -> usize {
+        let hint = self.hint_color(index);
         let node = &mut self.nodes[index];
         let shown = node.shown.now;
         let parent = levels.last();
@@ -226,20 +279,17 @@ impl Tree {
             brush.opacity = opacity;
             brush.clip_to(node.clip);
             let focus = view.focus == Some(index);
-            draw_box(brush, node, focus, focus && view.ring);
-            draw_content(brush, node, color, focus, view);
+            draw_box(brush, node, focus);
+            draw_content(brush, node, color, hint, focus, view);
         }
         index + 1
     }
 }
 
-fn draw_box(brush: &mut Brush, node: &Node, focus: bool, ring: bool) {
+fn draw_box(brush: &mut Brush, node: &Node, focus: bool) {
     let look = node.shown.now;
     if let Some(blur) = node.style().shadow.filter(|blur| *blur > 0.0) {
         brush.shadow(node.rect, look.radius, blur);
-    }
-    if ring && !matches!(node.control, Control::Field | Control::Slider) {
-        brush.ring(node.rect, look.radius);
     }
     let (border, color) = match focus && node.is_field() {
         true => (
@@ -253,14 +303,21 @@ fn draw_box(brush: &mut Brush, node: &Node, focus: bool, ring: bool) {
     brush.frame(node.rect, look.radius, look.fill, border, color);
 }
 
-fn draw_content(brush: &mut Brush, node: &mut Node, color: Rgba, focus: bool, view: &View) {
+fn draw_content(
+    brush: &mut Brush,
+    node: &mut Node,
+    color: Rgba,
+    hint: Option<Rgba>,
+    focus: bool,
+    view: &View,
+) {
     if node.is_field() {
-        draw_field(brush, node, color, focus, focus && view.caret);
+        draw_field(brush, node, color, hint, focus, focus && view.caret);
         return;
     }
     let origin = text_origin(node, brush.scale);
     let top = origin[1] / brush.scale;
-    controls::draw(brush, node, top, focus && view.ring);
+    controls::draw(brush, node, top);
     match node.spec.kind {
         Kind::Canvas => draw_canvas(brush, node),
         Kind::Text => {
@@ -274,7 +331,14 @@ fn draw_content(brush: &mut Brush, node: &mut Node, color: Rgba, focus: bool, vi
     }
 }
 
-fn draw_field(brush: &mut Brush, node: &mut Node, color: Rgba, focus: bool, caret: bool) {
+fn draw_field(
+    brush: &mut Brush,
+    node: &mut Node,
+    color: Rgba,
+    hint: Option<Rgba>,
+    focus: bool,
+    caret: bool,
+) {
     let scale = brush.scale;
     let origin = text_origin(node, scale);
     let caret = caret_rect(node, scale).filter(|_| caret);
@@ -286,10 +350,8 @@ fn draw_field(brush: &mut Brush, node: &mut Node, color: Rgba, focus: bool, care
         ..inside
     };
     brush.clip_to(intersect(node.clip, text));
-    let empty = node.block.is_empty();
-    if let Some(hint) = node.extra.first_mut().filter(|_| empty) {
-        let muted = fade(brush.theme.token(Token::Muted), brush.opacity);
-        brush.glyphs(hint.runs(origin, muted));
+    if let (Some(block), Some(hint)) = (node.extra.first_mut(), hint) {
+        brush.glyphs(block.runs(origin, fade(hint, brush.opacity)));
     }
     if focus {
         draw_selection(brush, node, origin, color);

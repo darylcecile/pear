@@ -220,6 +220,11 @@ pub enum Input {
     SetValue(Id, f64),
     /// Scroll a node into view without moving focus.
     Reveal(Id),
+    /// Scroll a box by logical pixels on x and y.
+    Scroll {
+        id: Id,
+        by: [f64; 2],
+    },
     /// Select text of an input. Byte offsets in `Accessible::value`.
     Select {
         id: Id,
@@ -283,6 +288,8 @@ pub struct Accessible {
     pub description: String,
     pub value: String,
     pub range: Range,
+    /// `None` if the content fits.
+    pub scroll: Option<Scrolled>,
     pub bounds: Rect,
     /// Resolved text and background colors, for the contrast audit. `None` without text.
     pub colors: Option<(Rgba, Rgba)>,
@@ -290,6 +297,13 @@ pub struct Accessible {
     pub weight: u32,
     /// The characters and the selection of an input.
     pub edit: Option<EditText>,
+}
+
+/// How far the content of a box moved, and how far it can move, on x and y.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scrolled {
+    pub offset: [f64; 2],
+    pub max: [f64; 2],
 }
 
 /// Where the characters of an input are. Offsets are bytes in `Accessible::value`, so a password

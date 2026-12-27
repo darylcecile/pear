@@ -197,7 +197,8 @@ export class Accessible {
     description: String, value: String, x: Float, y: Float, width: Float, height: Float) {}
 }
 export class Issue { construct(id: Nat, code: String, message: String, name: String) {} }
-/// Read the last committed accessibility tree in reading order.
+/// Read the last committed accessibility tree in reading order. `value` is the text of an input,
+/// or the number of a slider or a progress bar.
 export fn tree(window: Ui) -> List[Accessible] { runtime.tree(window) }
 /// Read accessibility findings for the last committed tree.
 export fn audit(window: Ui) -> List[Issue] { runtime.audit(window) }

@@ -3,7 +3,7 @@ use super::node::{Control, Node};
 use super::scroll::intersect;
 use super::theme::{fade, over};
 use super::{Tree, reading};
-use crate::model::{Accessible, Kind, Role, Token};
+use crate::model::{Accessible, Kind, Role, Scrolled, Token};
 use crate::scene::{Rect, Rgba};
 
 /// What a node gives to its children.
@@ -82,7 +82,7 @@ impl Tree {
             Role::None if node.spec.kind == Kind::Text => text_role(node),
             Role::Text => text_role(node),
             Role::None if node.is_field() => Role::TextInput,
-            Role::None if !node.spec.label.is_empty() => Role::Group,
+            Role::None if !node.spec.label.is_empty() || self.can_focus(index) => Role::Group,
             role => role,
         }
     }
@@ -95,11 +95,15 @@ impl Tree {
             false => &spec.description,
         };
         let has_text = node.has_text() || absorbs(node);
+        let color = self.hint_color(index).unwrap_or(context.color);
+        let scroll = node.scroll.as_ref().filter(|_| node.scrolls());
+        let mut flags = spec.flags;
+        flags.focus |= self.can_focus(index);
         Accessible {
             id: spec.id,
             depth: context.depth,
             role,
-            flags: spec.flags,
+            flags,
             level: spec.level,
             focused: self.focus.id == Some(spec.id) && self.focused_index() == Some(index),
             name: self.name(index),
@@ -109,8 +113,12 @@ impl Tree {
                 .as_ref()
                 .map_or_else(String::new, |editor| editor.spoken()),
             range: spec.range,
+            scroll: scroll.map(|scroll| Scrolled {
+                offset: scroll.offset,
+                max: scroll.max,
+            }),
             bounds: node.rect,
-            colors: has_text.then(|| (fade(context.color, context.opacity), context.background)),
+            colors: has_text.then(|| (fade(color, context.opacity), context.background)),
             text_size: node.metrics.font.size,
             weight: node.metrics.font.weight as u32,
             edit: reading::characters(node, self.scale),

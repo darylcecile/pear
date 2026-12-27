@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{EditText, Flags, Range, Role, TextRun};
+use crate::model::{EditText, Flags, Range, Role, Scrolled, TextRun};
 use crate::scene::{Rect, Rgba};
 use accesskit::{Action, ActionData, ActionRequest, NodeId, Toggled, TreeId};
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler, TreeState};
@@ -16,6 +16,7 @@ fn item(id: Id, depth: u32, role: Role, name: &str) -> Accessible {
         description: String::new(),
         value: String::new(),
         range: Range::default(),
+        scroll: None,
         bounds: Rect {
             x: 10.0,
             y: 10.0 * id as f32,
@@ -173,7 +174,13 @@ fn hidden_and_private_content_stays_hidden() {
 fn requests_become_tree_input() {
     let mut off = button(3, 0, "Off");
     off.flags.disabled = true;
-    let items = [slider(1), item(2, 0, Role::TextInput, "Name"), off];
+    let mut region = item(4, 0, Role::Group, "Terms");
+    region.scroll = Some(Scrolled {
+        offset: [0.0, 0.0],
+        max: [0.0, 500.0],
+    });
+    region.bounds.h = 200.0;
+    let items = [slider(1), item(2, 0, Role::TextInput, "Name"), off, region];
     let ask = |action, node, data| {
         let request = ActionRequest {
             action,
@@ -196,6 +203,12 @@ fn requests_become_tree_input() {
         Some(Input::SetText(2, "Ada".into()))
     );
     assert_eq!(ask(Action::ScrollIntoView, 3, None), Some(Input::Reveal(3)));
+    let by = [0.0, 160.0];
+    assert_eq!(
+        ask(Action::ScrollDown, 4, None),
+        Some(Input::Scroll { id: 4, by })
+    );
+    assert_eq!(ask(Action::ScrollUp, 4, None), None);
     assert_eq!(ask(Action::Click, 3, None), None);
     assert_eq!(ask(Action::Click, 0, None), None);
 }
@@ -336,6 +349,10 @@ fn audit_reports_each_problem_once() {
     let mut small_off = tiny.clone();
     small_off.id = 9;
     small_off.flags.disabled = true;
+    let mut region = item(11, 0, Role::Group, "");
+    region.flags.focus = true;
+    let mut search = item(12, 0, Role::TextInput, "");
+    search.colors = Some((gray(0.4, 1.0), gray(0.45, 1.0)));
     let items = [
         first,
         skipped,
@@ -347,12 +364,17 @@ fn audit_reports_each_problem_once() {
         focusable,
         small_off,
         button(10, 0, ""),
+        region,
+        search,
     ];
     let found: Vec<(&str, Id)> = audit(&items).iter().map(|i| (i.code, i.id)).collect();
     assert_eq!(
         found,
         [
             ("missing-name", 10),
+            ("missing-name", 11),
+            ("missing-name", 12),
+            ("low-contrast", 12),
             ("small-target", 5),
             ("duplicate-name", 3),
             ("empty-heading", 2),
