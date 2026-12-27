@@ -4,6 +4,10 @@ mod emit;
 mod facts;
 mod reach;
 
+#[cfg(test)]
+#[path = "../tests/support/lookup.rs"]
+mod lookup_tests;
+
 use crate::{Result, error};
 use pear_core::{ast::*, contracts::CheckedProgram};
 use std::collections::{BTreeMap, BTreeSet};

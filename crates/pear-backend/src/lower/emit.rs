@@ -42,6 +42,14 @@ enum Called {
     Scalar(Scalar),
 }
 
+fn json_lookup(name: &str) -> Option<&'static str> {
+    match name {
+        "pear.runtime.json.doc_field" => Some("PEAR_JSON_FIELD"),
+        "pear.runtime.json.doc_item" => Some("PEAR_JSON_ITEM"),
+        _ => None,
+    }
+}
+
 enum Step<'p> {
     None,
     Scalar(&'p Pattern, String),
@@ -479,7 +487,9 @@ pub(super) fn emit(
     match &definition.body {
         Body::Function(function) => {
             if let Some(block) = &function.body {
-                emitter.statements(block, true, false)?;
+                if !emitter.forward_lookup(block)? {
+                    emitter.statements(block, true, false)?;
+                }
             } else {
                 return Err(error(format!(
                     "function {} has no implementation",
@@ -786,6 +796,69 @@ impl Emitter<'_, '_> {
     fn return_scalar(&mut self, value: &Scalar) {
         self.line(format!("out={};", value.code));
         self.line("goto pear_exit;");
+    }
+
+    /// These two primitives allocate independent Results on both arms. Only
+    /// forward a whole wrapper body, never a named Result or a nested `try`.
+    fn forward_lookup(&mut self, block: &Block) -> Result<bool> {
+        let [statement] = block.statements.as_slice() else {
+            return Ok(false);
+        };
+        let StmtKind::Expression(Expr {
+            kind: ExprKind::Try(operand),
+            ..
+        }) = &statement.kind
+        else {
+            return Ok(false);
+        };
+        let ExprKind::Call {
+            callee, arguments, ..
+        } = &operand.kind
+        else {
+            return Ok(false);
+        };
+        let Some(name) = self.call_name(callee) else {
+            return Ok(false);
+        };
+        if json_lookup(&name).is_none() || self.catalog.definitions.contains_key(&name) {
+            return Ok(false);
+        }
+        let checked = self.catalog.checked;
+        let Some(wrapper) = checked.functions.get(&self.definition.name) else {
+            return Ok(false);
+        };
+        let primitive = &checked.functions[&name];
+        if wrapper.returns != primitive.returns
+            || wrapper.fails != primitive.fails
+            || wrapper.fails.len() != 1
+            || primitive
+                .parameters
+                .iter()
+                .any(|p| p.mode != Ownership::Ref)
+            || arguments.len() != self.definition.parameters.len()
+            || !arguments
+                .iter()
+                .zip(&self.definition.parameters)
+                .all(|(arg, param)| {
+                    param.mode == Ownership::Ref
+                        && param.default.is_none()
+                        && arg.mode == Ownership::Ref
+                        && matches!(&arg.value.kind, ExprKind::Name(n) if n == &param.name)
+                })
+        {
+            return Ok(false);
+        }
+        // The index may need a box. Do not allocate it if its frame failed.
+        self.guard();
+        let ty = checked.types.get(&operand.id).cloned();
+        let Called::Owned(call) = self.call(callee, arguments, false, ty)? else {
+            return Err(error("expected an owned JSON lookup Result"));
+        };
+        self.line(format!("out={call};"));
+        self.line("if(!out)pear_fail(ctx,\"missing owned value\");");
+        self.line("if(*failed){pear_drop(ctx,out);out=NULL;}");
+        self.line("goto pear_exit;");
+        Ok(true)
     }
 
     fn return_expression(&mut self, expression: &Expr) -> Result<()> {
@@ -1748,6 +1821,8 @@ impl Emitter<'_, '_> {
                 return self
                     .effect_call(&effect, &operation, &values, &array, &ty)
                     .map(Called::Owned);
+            } else if let Some(operation) = json_lookup(&name) {
+                format!("pear_json_lookup(ctx,{operation},{},{array})", values.len())
             } else {
                 format!(
                     "pear_builtin(ctx,{},{},{array})",

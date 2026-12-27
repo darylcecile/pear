@@ -2471,6 +2471,16 @@ static void json_documents(void) {
     PearValue *doc = O(pear_result_take(c, result));
     PearValue *root = B("std.json.doc_root", doc);
     PearValue *a = O(pear_clone(c, ok(B("std.json.doc_field", doc, root, S("a")))));
+    PearValue *lookup[] = {doc, root, S("a")};
+    CHECK(!pear_json_lookup(c, PEAR_JSON_FIELD, 2, lookup)); clear_error();
+    atomic_int cancelled = 1;
+    c->batch_cancel = &cancelled;
+    CHECK(!pear_json_lookup(c, PEAR_JSON_FIELD, 3, lookup));
+    CHECK(!strcmp(pear_context_error(c), "task cancelled"));
+    c->batch_cancel = NULL;
+    clear_error();
+    CHECK(pear_equal(a, ok(O(pear_json_lookup(c, PEAR_JSON_FIELD, 3, lookup)))));
+    EDGES("std.json.doc_item", doc, a, N(0));
     PearValue *number = O(pear_clone(c, ok(B("std.json.doc_item", doc, a, N(0)))));
     text(ok(B("std.json.doc_number", doc, number)), "123456789012345678901234567890");
     err(B("std.json.doc_int", doc, number));
@@ -2563,6 +2573,7 @@ static void json_documents(void) {
     err(B("std.json.doc_parse", S(deep)));
     EDGES("std.json.doc_parse", S("{\"a\":[1,\"text\"]}"));
     EDGES("std.json.doc_field", doc, fresh, S("a"));
+    EDGES("std.json.doc_field", doc, fresh, S("missing"));
     PearValue *initial = S("[1]");
     PearValue *replacement = S("[2]");
     int completed = 0;

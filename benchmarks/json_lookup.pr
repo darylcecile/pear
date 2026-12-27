@@ -1,0 +1,12 @@
+import std.json as json
+
+let doc = try json.document("{\"prices\":[1,2,3,4]}")
+let root = json.root(doc)
+let key = "prices"
+var total: Int = 0
+repeat 100000 {
+  let prices = try json.field_at(doc, root, key)
+  let price = try json.item_at(doc, prices, 2)
+  total += try json.int_at(doc, price)
+}
+log(total)

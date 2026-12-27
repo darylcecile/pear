@@ -44,6 +44,10 @@ int pear_is_scalar(const PearValue *value, PearScalar scalar);
 /* The checks before every compiled call: record cancellation, then return
  * whether the context may still run the callee. */
 int pear_ready(PearContext *context);
+/* Borrow the arguments and return a fresh owned Result on either arm. */
+typedef enum PearJsonLookup { PEAR_JSON_FIELD, PEAR_JSON_ITEM } PearJsonLookup;
+PearValue *pear_json_lookup(PearContext *context, PearJsonLookup operation,
+                            size_t count, PearValue *const *args);
 /* Ask the JIT resolver for the direct entry of a compiled function. */
 void *pear_resolve_direct(PearContext *context, const char *name);
 
