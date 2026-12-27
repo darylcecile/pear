@@ -2,9 +2,9 @@
 use crate::model::Align;
 use crate::scene::{GlyphRun, Rgba};
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontWeight,
-    GenericFamily, Layout, LayoutContext, LineHeight, OverflowWrap, PositionedLayoutItem,
-    StyleProperty,
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontVariation,
+    FontVariations, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, OverflowWrap,
+    PositionedLayoutItem, StyleProperty, setting::Tag,
 };
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -95,6 +95,12 @@ impl Block {
         ))));
         builder.push_default(StyleProperty::FontSize(font.size));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(font.weight)));
+        // System fonts have a wider design for small text. The axis counts logical pixels, and a
+        // font without it ignores the setting.
+        let optical = [FontVariation::new(Tag::new(b"opsz"), font.size)];
+        builder.push_default(StyleProperty::FontVariations(FontVariations::from(
+            &optical,
+        )));
         builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(font.line)));
         builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
         let mut layout = builder.build(&self.text);
