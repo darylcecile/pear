@@ -1,0 +1,217 @@
+module std.ui
+#runtime.bindings.ui
+
+export type Ui = runtime.Ui
+export class UiError { construct(message: String) {} }
+export class View { construct(id: Nat = 0) {} }
+export class Action { construct(id: Nat = 0) {} }
+export class Color { construct(code: Nat = 0) {} }
+
+/// A fixed sRGB color. Each channel ranges from 0 through 255.
+export fn rgb(red: Nat, green: Nat, blue: Nat, alpha: Nat = 255) -> Color {
+  Color(runtime.rgb(red, green, blue, alpha))
+}
+
+export class Theme {
+  let background: Color = Color(1099511627777)
+  let surface: Color = Color(1099511627778)
+  let raised: Color = Color(1099511627779)
+  let text: Color = Color(1099511627780)
+  let muted: Color = Color(1099511627781)
+  let accent: Color = Color(1099511627782)
+  let on_accent: Color = Color(1099511627783)
+  let danger: Color = Color(1099511627784)
+  let on_danger: Color = Color(1099511627785)
+  let border: Color = Color(1099511627786)
+  let focus: Color = Color(1099511627787)
+  let track: Color = Color(1099511627788)
+}
+export prototype theme = Theme()
+
+// Give the literals the Int type of Style.align and Style.justify.
+fn alignment(value: Int) -> Int { value }
+export prototype begin = alignment(0)
+export prototype center = alignment(1)
+export prototype end = alignment(2)
+export prototype stretch = alignment(3)
+export prototype between = alignment(4)
+
+/// Paint overrides for hover, press or keyboard focus; -1 means inherit.
+export class Look {
+  construct(background: Color = Color(), color: Color = Color(), border_color: Color = Color(), opacity: Float = -1.0) {}
+}
+
+/// Layout and paint overrides. Unset fields inherit the widget default.
+export class Style {
+  construct(padding: Float = -1.0, padding_x: Float = -1.0, padding_y: Float = -1.0,
+    gap: Float = -1.0, width: Float = -1.0, height: Float = -1.0,
+    min_width: Float = -1.0, max_width: Float = -1.0, min_height: Float = -1.0, max_height: Float = -1.0,
+    grow: Float = -1.0, align: Int = -1, justify: Int = -1,
+    radius: Float = -1.0, border: Float = -1.0, shadow: Float = -1.0, opacity: Float = -1.0,
+    text_size: Float = -1.0, weight: Int = -1, animate_ms: Int = -1,
+    background: Color = Color(), color: Color = Color(), border_color: Color = Color(),
+    hover: Look = Look(), press: Look = Look(), focus: Look = Look()) {}
+}
+prototype default_style = Style()
+prototype no_view = View()
+prototype no_action = Action()
+
+export fn enter(mut ui: Ui, site: Nat, key: Nat = 0) { runtime.enter(mut ui, site, key) }
+export fn leave(mut ui: Ui) { runtime.leave(mut ui) }
+export fn slot(mut ui: Ui, site: Nat) -> View { View(runtime.slot(mut ui, site)) }
+export fn end_slot(mut ui: Ui) { runtime.end_slot(mut ui) }
+export fn end_row(mut ui: Ui, site: Nat, content: View) {
+  if not runtime.end_row(mut ui) { Column(mut ui, site, gap: 0, content: content) }
+}
+export fn place(mut ui: Ui, content: View) { runtime.place(mut ui, content.id) }
+export fn action(mut ui: Ui, site: Nat) -> Action { Action(runtime.action(mut ui, site)) }
+export fn fired(ui: Ui, a: Action) -> Bool { runtime.fired(ui, a.id) }
+export fn fire(mut ui: Ui, a: Action) { runtime.fire(mut ui, a.id) }
+export fn ran(ui: Ui) -> Bool { runtime.ran(ui) }
+export fn restore[T](mut ui: Ui, site: Nat, mut value: T) { runtime.restore(mut ui, site, mut value) }
+export fn keep[T](mut ui: Ui, site: Nat, take value: T) { runtime.keep(mut ui, site, take value) }
+export fn key[T](ui: Ui, site: Nat, value: T) -> Nat { runtime.key(ui, site, value) }
+export fn rows(mut ui: Ui, site: Nat, count: Nat, row_height: Float) -> (Nat, Nat) {
+  runtime.rows(mut ui, site, count, row_height)
+}
+export fn pass(mut ui: Ui) -> Bool { runtime.pass(mut ui) }
+export fn reuse[T](mut ui: Ui, site: Nat, inputs: T) -> Bool { runtime.reuse(mut ui, site, inputs) }
+
+/// Lay out children from top to bottom.
+export fn Column(mut ui: Ui, site: Nat, gap: Float = -1.0, style: Style = default_style, content: View = no_view) {
+  runtime.column(mut ui, site, gap, style, content.id)
+}
+/// Lay out children from left to right.
+export fn Row(mut ui: Ui, site: Nat, gap: Float = -1.0, style: Style = default_style, content: View = no_view) {
+  runtime.row(mut ui, site, gap, style, content.id)
+}
+/// Overlay children in declaration order.
+export fn Stack(mut ui: Ui, site: Nat, style: Style = default_style, content: View = no_view) {
+  runtime.stack(mut ui, site, style, content.id)
+}
+/// Place children in a scrollable region, optionally named for screen readers.
+export fn Scroll(mut ui: Ui, site: Nat, label: String = "", style: Style = default_style, content: View = no_view) {
+  runtime.scroll(mut ui, site, label, style, content.id)
+}
+/// Build the visible rows of a fixed-height list.
+export fn LazyColumn(mut ui: Ui, site: Nat, row_height: Float, label: String = "", style: Style = default_style, content: View = no_view) {
+  runtime.lazy_column(mut ui, site, row_height, label, style, content.id)
+}
+/// Leave space between neighboring widgets.
+export fn Spacer(mut ui: Ui, site: Nat, style: Style = default_style) { runtime.spacer(mut ui, site, style) }
+/// Draw a decorative separator.
+export fn Divider(mut ui: Ui, site: Nat, style: Style = default_style) { runtime.divider(mut ui, site, style) }
+/// Display plain text.
+export fn Text(mut ui: Ui, site: Nat, value: String, style: Style = default_style) { runtime.text(mut ui, site, value, style) }
+/// Display a heading of level 1 through 6.
+export fn Heading(mut ui: Ui, site: Nat, value: String, level: Nat = 1, style: Style = default_style) {
+  runtime.heading(mut ui, site, value, level, style)
+}
+/// Announce status changes through a live region.
+export fn Status(mut ui: Ui, site: Nat, value: String, style: Style = default_style) { runtime.status(mut ui, site, value, style) }
+/// Show progress from zero to one with an accessible name.
+export fn Progress(mut ui: Ui, site: Nat, value: Float, label: String, style: Style = default_style) {
+  runtime.progress(mut ui, site, value, label, style)
+}
+/// Display label. Supply name when the accessible name needs more context.
+export fn Button(mut ui: Ui, site: Nat, label: String, on_click: Action = no_action, style: Style = default_style,
+  disabled: Bool = false, name: String = "") {
+  runtime.button(mut ui, site, label, on_click.id, style, disabled, name)
+}
+/// Edit text. The label names the field even when it is empty.
+export fn Input(mut ui: Ui, site: Nat, mut value: String, label: String, hint: String = "", style: Style = default_style,
+  password: Bool = false, multiline: Bool = false, on_submit: Action = no_action) {
+  runtime.input(mut ui, site, mut value, label, hint, style, password, multiline, on_submit.id)
+}
+/// Toggle a named boolean choice.
+export fn Checkbox(mut ui: Ui, site: Nat, mut value: Bool, label: String, style: Style = default_style) {
+  runtime.checkbox(mut ui, site, mut value, label, style)
+}
+/// Switch a named setting on or off.
+export fn Switch(mut ui: Ui, site: Nat, mut value: Bool, label: String, style: Style = default_style) {
+  runtime.switch_control(mut ui, site, mut value, label, style)
+}
+/// Adjust a value in the given range with a pointer or arrow keys.
+export fn Slider(mut ui: Ui, site: Nat, mut value: Float, label: String, minimum: Float = 0.0, maximum: Float = 1.0,
+  step: Float = 0.01, style: Style = default_style) {
+  runtime.slider(mut ui, site, mut value, label, minimum, maximum, step, style)
+}
+
+export class Painter {
+  construct(id: Nat) {}
+  fn rect(x: Float, y: Float, width: Float, height: Float, color: Color, radius: Float = 0.0, stroke: Float = 0.0) {
+    runtime.rect(id, x, y, width, height, color.code, radius, stroke)
+  }
+  fn circle(x: Float, y: Float, radius: Float, color: Color, stroke: Float = 0.0) {
+    runtime.circle(id, x, y, radius, color.code, stroke)
+  }
+  fn line(x: Float, y: Float, x2: Float, y2: Float, color: Color, width: Float = 1.0) {
+    runtime.line(id, x, y, x2, y2, color.code, width)
+  }
+  fn text(x: Float, y: Float, value: String, color: Color, size: Float = 16.0) {
+    runtime.paint_text(id, x, y, value, color.code, size)
+  }
+}
+export fn begin_canvas(mut ui: Ui, site: Nat, width: Float, height: Float, label: String,
+  decorative: Bool = false, style: Style = default_style) -> Nat {
+  runtime.canvas(mut ui, site, width, height, label, decorative, style)
+}
+export fn end_canvas(mut ui: Ui, id: Nat) { runtime.end_canvas(mut ui, id) }
+
+/// Draw into a retained canvas. Name it or explicitly mark it decorative.
+export fn Canvas(mut ui: Ui, site: Nat, width: Float, height: Float, label: String, draw: fn(mut Painter) -> Unit,
+  decorative: Bool = false, style: Style = default_style) {
+  let id = begin_canvas(mut ui, site, width, height, label, decorative, style)
+  if id != 0 {
+    var p = Painter(id)
+    draw(mut p)
+    end_canvas(mut ui, id)
+  }
+}
+
+/// Open a window. Headless windows accept test input without a display.
+export fn open(title: String, width: Nat = 640, height: Nat = 480, headless: Bool = false) -> Ui fails UiError {
+  try runtime.open(title, width, height, headless)
+}
+/// Wait for a frame or the window to close.
+export fn next(mut ui: Ui) -> Bool fails UiError { try runtime.next(mut ui) }
+/// Release the host and any component state immediately.
+export fn close(mut ui: Ui) { runtime.close(mut ui) }
+/// Run a window until closed. Supply a view block as its content.
+export fn run(title: String, content: View) fails UiError { runtime.root_required() }
+/// Rebuild the window from the supplied root view.
+export fn draw(mut ui: Ui, content: View) { runtime.root_required() }
+/// Build a headless window for a test.
+export fn test(content: View) -> Ui fails UiError { runtime.root_required()
+  try open("Test", headless: true) }
+
+export class Signal[T] {
+  construct(value: T, version: Nat) {}
+  fn get() -> T { runtime.read_signal(value) }
+}
+export fn signal_version[T](s: Signal[T]) -> Nat { s.version }
+/// Create a versioned value for cached views.
+export fn signal[T](value: T) -> Signal[T] { runtime.signal(value) }
+/// Replace a signal and advance its version; callers must lend it exclusively.
+export fn set[T](mut target: Signal[T], value: T) { target = signal(value) }
+
+export class Accessible {
+  construct(id: Nat, depth: Nat, role: String, flags: Nat, level: Nat, focused: Bool, name: String,
+    description: String, value: String, x: Float, y: Float, width: Float, height: Float) {}
+}
+export class Issue { construct(id: Nat, code: String, message: String, name: String) {} }
+/// Read the last committed accessibility tree in reading order. `value` is the text of an input,
+/// or the number of a slider or a progress bar.
+export fn tree(window: Ui) -> List[Accessible] { runtime.tree(window) }
+/// Read accessibility findings for the last committed tree.
+export fn audit(window: Ui) -> List[Issue] { runtime.audit(window) }
+/// Look up a node by accessible role and name. Zero means not found.
+export fn find(window: Ui, role: String, name: String) -> Nat { runtime.find(window, role, name) }
+/// Activate an accessible node; draw again to process its action.
+export fn click(mut window: Ui, id: Nat) { runtime.click(mut window, id) }
+/// Focus a text field and insert text.
+export fn type_text(mut window: Ui, id: Nat, value: String) { runtime.type_text(mut window, id, value) }
+/// Deliver a named key, such as Tab or Enter.
+export fn press_key(mut window: Ui, key: String) { runtime.press_key(mut window, key) }
+/// Write the last committed frame to a PNG.
+export fn screenshot(window: Ui, path: String) fails UiError { try runtime.screenshot(window, path) }

@@ -26,9 +26,7 @@ pub(crate) fn format(source: &str, tokens: &[Token], layout: &Layout) -> String 
                 newline(&mut output);
             }
             append(&mut output, &token.text, depth, inline);
-            if token.text.starts_with("//") || token.text.contains('\n') {
-                newline(&mut output);
-            } else if pending_break {
+            if token.text.starts_with("//") || token.text.contains('\n') || pending_break {
                 newline(&mut output);
             }
             previous = Some(token);
@@ -83,6 +81,9 @@ fn needs_space(previous: &Token, token: &Token, layout: &Layout) -> bool {
     let left = previous.text.as_str();
     let right = token.text.as_str();
     if previous.kind == Kind::Comment {
+        return true;
+    }
+    if layout.space_after.contains(&previous.span.end.offset) {
         return true;
     }
     if matches!(right, ")" | "]" | "," | ":" | ".") || matches!(left, "(" | "[" | "." | "#" | "@") {

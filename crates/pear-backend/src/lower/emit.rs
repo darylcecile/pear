@@ -45,7 +45,11 @@ enum Called {
 /// Only checked private operations with owned returns. Fallible entries
 /// must produce a fresh Result, never a view into an argument.
 fn direct_primitive(name: &str) -> Option<(&'static str, &'static str)> {
-    Some(match name.strip_prefix("pear.runtime.")? {
+    let name = name.strip_prefix("pear.runtime.")?;
+    if let Some((_, operation)) = pear_runtime::ui_primitive(name) {
+        return Some(("pear_ui_op", operation));
+    }
+    Some(match name {
         "json.doc_field" => ("pear_json_lookup", "PEAR_JSON_FIELD"),
         "json.doc_item" => ("pear_json_lookup", "PEAR_JSON_ITEM"),
         "json.doc_root" => ("pear_json_lookup", "PEAR_JSON_ROOT"),
@@ -67,6 +71,7 @@ fn direct_primitive(name: &str) -> Option<(&'static str, &'static str)> {
         "data.put" => ("pear_data_op", "PEAR_DATA_PUT"),
         "data.contains" => ("pear_data_op", "PEAR_DATA_CONTAINS"),
         "data.append" => ("pear_data_op", "PEAR_DATA_APPEND"),
+        "data.remove" => ("pear_data_op", "PEAR_DATA_REMOVE"),
         "data.text" => ("pear_data_op", "PEAR_DATA_TEXT"),
         "data.slice_bytes" => ("pear_data_op", "PEAR_DATA_SLICE_BYTES"),
         "data.packed_ints_get" => ("pear_data_op", "PEAR_DATA_PACKED_INT"),
@@ -291,7 +296,7 @@ fn free_expr(expression: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSet<St
                 free.insert(name.clone());
             }
         }
-        ExprKind::Literal(_) => {}
+        ExprKind::Literal(_) | ExprKind::ViewBlock(_) => {}
         ExprKind::Tuple(items)
         | ExprKind::List(items)
         | ExprKind::Set(items)
@@ -513,7 +518,12 @@ pub(super) fn emit(
             emitter.line("}else{");
             if let Some(default) = &parameter.default {
                 let value = emitter.expr(default)?;
-                if matches!(value.owner, Owner::Borrow | Owner::Global(_)) {
+                // UI widget defaults are frozen prototypes. Borrow them for the
+                // call instead of duplicating the entire style tree per widget.
+                let ui_prototype = definition.module == "std.ui"
+                    && mode == Ownership::Ref
+                    && matches!(&value.owner, Owner::Global(_));
+                if !ui_prototype && matches!(value.owner, Owner::Borrow | Owner::Global(_)) {
                     let frame = emitter.frame();
                     emitter.line(format!(
                         "{local}=pear_frame_track({frame},pear_clone(ctx,{}));",
@@ -1455,6 +1465,9 @@ impl Emitter<'_, '_> {
             return Ok(self.owned(format!("pear_box({})", value.code)));
         }
         match &expression.kind {
+            ExprKind::ViewBlock(_) => Err(error(
+                "internal error: view block reached the backend before lowering",
+            )),
             ExprKind::Literal(literal) => {
                 let ty = self.catalog.checked.types.get(&expression.id).cloned();
                 Ok(self.literal(literal, ty.as_ref()))
@@ -1744,6 +1757,18 @@ impl Emitter<'_, '_> {
         output_type: Option<Type>,
     ) -> Result<Called> {
         let canonical = self.call_name(callee);
+        if !spawn
+            && let Some((_, op)) = canonical
+                .as_deref()
+                .and_then(|name| name.strip_prefix("pear.runtime."))
+                .and_then(pear_runtime::ui_primitive)
+            && arguments.iter().all(|arg| arg.mode != Ownership::Take)
+            && arguments
+                .iter()
+                .any(|arg| self.raw_local(&arg.value).is_some())
+        {
+            return self.ui_call(op, arguments);
+        }
         if let Some(name) = canonical
             .as_deref()
             .filter(|name| *name == "Ok" || *name == "Err")
@@ -1911,6 +1936,26 @@ impl Emitter<'_, '_> {
             }
         };
         Ok(Called::Owned(call))
+    }
+
+    // Preserve the unboxed site and style scalars across the last call into C.
+    // Mut arguments must still refer to the original Pear storage.
+    fn ui_call(&mut self, op: &str, arguments: &[Argument]) -> Result<Called> {
+        let name = self.fresh("ui_args");
+        let count = arguments.len();
+        writeln!(self.declarations, "PearUiArg {name}[{count}];").unwrap();
+        for (i, arg) in arguments.iter().enumerate() {
+            let field = if arg.mode == Ownership::Ref && self.catalog.scalar_expression(&arg.value)
+            {
+                format!(".scalar={}", self.scalar(&arg.value)?.code)
+            } else {
+                format!(".value={}", self.expr(&arg.value)?.code)
+            };
+            self.line(format!("{name}[{i}]=(PearUiArg){{{field}}};"));
+        }
+        Ok(Called::Owned(format!(
+            "pear_ui_args(ctx,{op},{count},{name})"
+        )))
     }
 
     /// Calls a compiled function without the name lookup of `pear_call`. The
@@ -2333,6 +2378,11 @@ impl Emitter<'_, '_> {
 
     fn statement(&mut self, statement: &Stmt, global: bool) -> Result<()> {
         match &statement.kind {
+            StmtKind::View(_) | StmtKind::Widget { .. } | StmtKind::ViewFor { .. } => {
+                return Err(error(
+                    "internal error: view statement reached the backend before lowering",
+                ));
+            }
             StmtKind::Expression(expression) => {
                 if is_place(expression) {
                     self.expr(expression)?;

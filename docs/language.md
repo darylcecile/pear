@@ -15,6 +15,7 @@ Add a stronger rule when you need to prevent a specific error.
 | Handle failure or replace live I/O | [05. Effects and errors](#05-effects-and-typed-errors), [Replay](#replay) |
 | Run independent operations together | [06. Tasks](#06-concurrent-tasks) |
 | Limit a value or the order of operations | [07. Refinements](#07-refinement-types-and-results), [08. State transitions](#08-state-transitions) |
+| Show a window with buttons, text and lists | [Views](#views), [Build a user interface](ui.md) |
 | Check a rule for every reachable state | [09. Finite models](#09-finite-models) |
 | Fix, run and check a program | [10. Diagnostics](#10-diagnostics), [11. Targets](#11-run-and-compile), [12. After an edit](#12-checks-after-an-edit) |
 
@@ -811,6 +812,34 @@ String but adds only the label. Pear and the editor report this as warning
 `P602`, because the program may have meant `token.use()`. The warning does not
 stop the build. See [Environment and secrets](standard-library.md#environment-and-secrets).
 
+## Views
+
+A `view` declares a part of a window. This section gives the syntax.
+Start with [Build a user interface](ui.md) for examples and rules.
+
+```pear
+view Names(names: List[String]) {
+  Column(gap: 8) {
+    for name at i in names by name {
+      Text((i + 1).to_string() + ". " + name)
+    }
+  }
+}
+```
+
+| Form | Meaning |
+| --- | --- |
+| `view Name(...) { }` | Declare a component. Omit the return type. |
+| `export view`, `cached view` | Share a view, or reuse its result while its inputs stay the same. |
+| `Name(...) { }` in a view | Call a component and give it a child block. |
+| `view { }` as an argument | Pass a block to a `View` parameter. |
+| `fn() { }` as an `Action` argument | Pass code that runs on an event. |
+| `view Name() uses Files { }` | Let the actions of the view use an effect. The build part cannot use it. |
+| `for x at i in mut xs by key { }` in a view | Repeat rows. `at`, `mut` and `by` are optional. |
+
+`view`, `cached`, `at` and `by` are not keywords. They have a special meaning
+only in these forms. You can still use them as names.
+
 ## Required standard-library coverage
 
 Choose the module for the operation. See the [standard library](standard-library.md)
@@ -821,6 +850,8 @@ for signatures, failure types, ownership and target limits.
 | Read arguments, stream stdin or set the exit code | [`std.cli`](cli-programs.md) |
 | Call a host-enabled C adapter | [`std.native`](cli-programs.md#call-a-native-library) |
 | Run an executable or a shell command | [`std.process`](cli-programs.md#run-a-child-process) |
+| Show a window with your own components | [`std.ui`](ui.md) |
+| Use native GTK or AppKit controls | [`std.desktop`](standard-library.md#desktop) |
 | Check an assertion in a test | [`std.testing`](testing.md) |
 | Read or write text, list paths, create directories | [`std.files`](standard-library.md#filesystem) |
 | Compare numbers, round or calculate a square root | [`std.maths`](standard-library.md#maths) |

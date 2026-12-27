@@ -72,6 +72,7 @@ fn check_entry(
     search_paths.extend(options.search_paths.iter().cloned());
     let mut modules = pear_checker::load_modules(&entry, &search_paths)?;
     pear_checker::expand_macros(&mut entry, &mut modules)?;
+    pear_checker::lower_views(&mut entry, &mut modules)?;
     let mut cache = options
         .cache_dir
         .as_ref()

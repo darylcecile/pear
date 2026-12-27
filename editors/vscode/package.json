@@ -56,6 +56,12 @@
         "path": "./syntaxes/pear.tmLanguage.json"
       }
     ],
+    "snippets": [
+      {
+        "language": "pear",
+        "path": "./snippets.json"
+      }
+    ],
     "configuration": {
       "title": "Pear",
       "properties": {

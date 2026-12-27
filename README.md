@@ -27,6 +27,7 @@ target/debug/pear run examples/fibonacci.pr
 - [Write a command-line tool](docs/cli-programs.md)
 - [Match text with regular expressions](docs/regex.md)
 - [Build a service and an HTTP router](docs/services.md)
+- [Build a user interface](docs/ui.md)
 - [Write tests in Pear](docs/testing.md)
 - [Write and check Pear with an agent](docs/agents.md)
 - [Measure and improve performance](docs/performance.md)

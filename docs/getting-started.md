@@ -127,14 +127,19 @@ and sets a meeting time. See [DateTime](datetime.md) for the date rules.
 Run each example separately:
 
 ```sh
+pear run examples/ui/todos.pr
 pear run examples/ui/terminal.pr
 pear run examples/ui/desktop.pr
 ```
 
+The todo window starts with three to-dos. Type a name and select **Add**.
+Select a box to mark a to-do as done. Select **Remove** to delete it.
+Read [Build a user interface](ui.md) to write your own window.
+
 In the terminal, press **a** twice. Check for `Count: 2`. Press **q** to exit.
-In the window, select **Add** twice. Select **Quit** to exit.
-Both examples use [the same counter functions](../examples/ui/counter.pr).
-The window requires a display and [native tools](backends.md#tools).
+In the desktop window, select **Add** twice. Select **Quit** to exit.
+These two examples use [the same counter functions](../examples/ui/counter.pr).
+A window requires a display. See the [tools for each module](backends.md#tools).
 
 ## Next steps
 

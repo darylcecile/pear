@@ -1,4 +1,5 @@
 //! Typed native runtime contracts. This crate does not evaluate Pear programs.
+mod ui;
 use pear_core::{
     ast::Ownership,
     types::{FunctionType, ParameterType, Type},
@@ -7,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
 };
+pub use ui::ui_primitive;
 
 /// Requirements imposed by native operations on inferred generic arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -21,6 +23,7 @@ pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
     &[
         ("std.prelude", include_str!("../../../stdlib/prelude.pr")),
         ("std.cli", include_str!("../../../stdlib/std/cli.pr")),
+        ("std.ui", include_str!("../../../stdlib/std/ui.pr")),
         ("std.native", include_str!("../../../stdlib/std/native.pr")),
         (
             "std.terminal",
@@ -66,6 +69,9 @@ pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
 /// Only this reserved namespace reaches native dispatch. Public names are source.
 pub fn primitive_target(name: &str) -> Option<&'static str> {
     let name = name.strip_prefix("pear.runtime.")?;
+    if let Some((target, _)) = ui_primitive(name) {
+        return Some(target);
+    }
     macro_rules! targets {
         ($($target:literal),* $(,)?) => {
             match name {
@@ -151,6 +157,7 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "data.iterator",
         "data.next",
         "data.append",
+        "data.remove",
         "data.text",
         "data.slice_bytes",
         "regex.compile",
@@ -250,6 +257,7 @@ fn primitive_name(target: &str) -> String {
 pub fn primitive_type(name: &str) -> Option<(usize, Type)> {
     Some(match name {
         "pear.runtime.desktop.Window" => (0, Type::named("std.desktop.Window")),
+        "pear.runtime.ui.Ui" => (0, Type::named("std.ui.Ui")),
         "pear.runtime.net.Socket" => (0, Type::named("std.net.Socket")),
         "pear.runtime.regex.Regex" => (0, Type::named("std.regex.Regex")),
         "pear.runtime.secret.Secret" => (0, Type::named("std.secret.Secret")),
@@ -291,6 +299,8 @@ pub fn builtin_bounds() -> BTreeMap<String, BTreeMap<String, BTreeSet<BuiltinBou
         ("std.data.append", &[("T", &[Copyable])]),
         ("std.data.iterator", &[("T", &[Copyable])]),
         ("std.data.next", &[("T", &[Copyable])]),
+        ("std.ui.signal", &[("T", &[Copyable])]),
+        ("std.ui.reuse", &[("T", &[Copyable])]),
     ];
     entries
         .iter()
@@ -729,6 +739,13 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
     );
     add("std.terminal.read_key", vec![], String, terminal_error);
     let window = Type::named("std.desktop.Window");
+    ui::register(|name, args, ret, err| add(name, args, ret, err));
+    add(
+        "std.data.remove",
+        vec![("items", list(t.clone()), Mut), ("index", Nat, Ref)],
+        Unit,
+        None,
+    );
     let desktop_error = Some("std.desktop.DesktopError");
     add(
         "std.desktop.open",

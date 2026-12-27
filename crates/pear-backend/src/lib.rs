@@ -170,6 +170,13 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     if options.target == Target::Jit {
         return Err(error("use run for the JIT target"));
     }
+    let ui = result.program.modules.contains_key("std.ui");
+    if ui && options.target == Target::Wasm {
+        return Err(error(
+            "std.ui requires a native target; WebAssembly is not supported",
+        ));
+    }
+    let ui_host = ui.then(|| toolchain::ui_host(false)).transpose()?;
     let tools = discover_toolchain(options.target == Target::Wasm)?;
     let mut program = lower::lower(&result.program, false)?;
     let families = program.prune();
@@ -178,7 +185,7 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     let ir_path = work.path.join("program.ll");
     let desktop =
         options.target == Target::Native && result.program.modules.contains_key("std.desktop");
-    let cache = cache::Cache::new(&tools, options, desktop)?;
+    let cache = cache::Cache::new(&tools, options, desktop)?.with_ui_host(ui_host.as_deref())?;
     let source = program.native_source();
     io(fs::write(&c_path, &source))?;
     let (ir, _) = cache.artifact(&source, "ll", &work.path)?;
@@ -225,13 +232,16 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         );
     }
     objects.push(cache.artifact(&program.entry_source(), "o", &work.path)?.0);
-    let runtime = runtime_source(desktop, &families);
+    let runtime = runtime_source(desktop, ui, &families);
     objects.push(cache.artifact(&runtime, "o", &work.path)?.0);
     if options.target == Target::Wasm {
         toolchain::compile_wasm(&tools, &objects, &executable)?;
     } else {
         let mut command = toolchain::clang(&tools, options);
         command.args(&objects);
+        if let Some(host) = ui_host {
+            toolchain::link_ui(&mut command, &host);
+        }
         toolchain::link_flags(&mut command);
         if desktop {
             toolchain::desktop(&mut command)?;
@@ -254,14 +264,15 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     })
 }
 
-fn runtime_source(desktop: bool, families: &str) -> String {
+fn runtime_source(desktop: bool, ui: bool, families: &str) -> String {
     let flags = if desktop {
         "#define PEAR_DESKTOP 1\n"
     } else {
         ""
     };
+    let ui = if ui { "#define PEAR_UI 1\n" } else { "" };
     format!(
-        "{flags}#define PEAR_FAMILIES ({families})\n#include {}\n",
+        "{flags}{ui}#define PEAR_FAMILIES ({families})\n#include {}\n",
         lower::quoted(&runtime_dir().join("pear_runtime.c").to_string_lossy())
     )
 }

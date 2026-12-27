@@ -73,6 +73,9 @@ includes the same date journey.
 
 Use LLVM20/Clang20 and native curl/OpenSSL development libraries. Set
 `PEAR_WASI_SYSROOT`, `PEAR_WASI_BUILTINS` when needed, and `PEAR_WASM_HOST`.
+The headless `std.ui` execution tests also build `pear-ui-host` with Cargo.
+Use Rust 1.96 or newer. On Ubuntu, install `libfontconfig-dev` and
+`fonts-dejavu-core`. No display or GPU is required.
 The provisioned SDK is WASI SDK 27.0; the provisioned host is Wasmtime 52.0.1.
 These release archives were obtained from their authoritative GitHub releases:
 

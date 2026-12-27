@@ -142,7 +142,9 @@ function main() {
     try {
       result = spawnSync(command, args, {
         cwd: root, env, encoding: binary ? null : "utf8",
-        stdio: ["ignore", out ?? "pipe", err], maxBuffer: 64 * 1024 * 1024,
+        stdio: ["ignore", out ?? "pipe", err],
+        // Must hold one instrumented object file from `ar p`.
+        maxBuffer: 512 * 1024 * 1024,
       });
     } finally {
       if (out !== undefined) closeSync(out);

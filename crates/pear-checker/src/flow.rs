@@ -78,7 +78,7 @@ pub(crate) fn visit_expression(expression: &Expr, visitor: &mut impl FnMut(&Expr
                 visit_block(body, visitor);
             }
         }
-        ExprKind::Lambda { body, .. } => visit_block(body, visitor),
+        ExprKind::Lambda { body, .. } | ExprKind::ViewBlock(body) => visit_block(body, visitor),
         ExprKind::Literal(_) | ExprKind::Name(_) => {}
     }
 }
@@ -122,12 +122,29 @@ pub(crate) fn visit_statement(statement: &Stmt, visitor: &mut impl FnMut(&Expr))
             visit_expression(iterable, visitor);
             visit_block(body, visitor);
         }
+        StmtKind::ViewFor {
+            iterable,
+            key,
+            body,
+            ..
+        } => {
+            visit_expression(iterable, visitor);
+            if let Some(key) = key {
+                visit_expression(key, visitor);
+            }
+            visit_block(body, visitor);
+        }
+        StmtKind::Widget { call, children } => {
+            visit_expression(call, visitor);
+            visit_block(children, visitor);
+        }
         StmtKind::Provide { provider, body, .. } => {
             visit_expression(provider, visitor);
             visit_block(body, visitor);
         }
         StmtKind::Scope(body) => visit_block(body, visitor),
         StmtKind::Function(_)
+        | StmtKind::View(_)
         | StmtKind::Class(_)
         | StmtKind::TypePrototype { .. }
         | StmtKind::Effect(_) => {}
@@ -180,6 +197,8 @@ pub(crate) fn writes_receiver(block: &Block, fields: &BTreeSet<String>) -> bool 
             StmtKind::Repeat { body, .. }
             | StmtKind::While { body, .. }
             | StmtKind::For { body, .. }
+            | StmtKind::ViewFor { body, .. }
+            | StmtKind::Widget { children: body, .. }
             | StmtKind::Scope(body)
             | StmtKind::Provide { body, .. } => writes_receiver(body, fields),
             _ => false,

@@ -51,6 +51,22 @@ For example, keep the controller and the listener outside the accept loop.
 Keep request data inside the loop so that each iteration releases it.
 See the [service example](../examples/web/main.pr).
 
+## User interface targets
+
+These are design targets for [`std.ui`](ui.md), not measured results.
+
+| Situation | Target |
+| --- | --- |
+| 1,000 widgets, one change | At most 4 ms of CPU time for each frame in a release build |
+| `LazyColumn` | The cost depends on the visible rows, not on the length of the list |
+| No events | No frames and no Pear code |
+| Hover, press, focus, scroll, text cursor and animation | No Pear code, unless a `LazyColumn` needs new rows |
+
+A change runs your view again, but the host keeps the previous result.
+It repeats layout and drawing only for a changed result.
+Keep views small. For a long list, use `LazyColumn` before you use `cached view`.
+See [when to use each tool](ui.md#performance).
+
 ## Use concurrency for independent work
 
 Start independent operations before you wait for their results.

@@ -1,0 +1,39 @@
+{
+  "Pear view": {
+    "prefix": "view",
+    "body": [
+      "view ${1:Greeting}(${2:name}: String) {",
+      "  Text(\"Hello, \" + $2)$0",
+      "}"
+    ],
+    "description": "Show a greeting in a reusable view."
+  },
+  "Pear window": {
+    "prefix": "window",
+    "body": [
+      "import std.ui as ui",
+      "",
+      "view ${1:Counter}() {",
+      "  var count = 0",
+      "  Column(gap: 12) {",
+      "    Text(\"Count: \" + count.to_string())",
+      "    Button(\"${2:Add}\", on_click: fn() { count += 1 })$0",
+      "  }",
+      "}",
+      "",
+      "try ui.run(\"$1\", view { $1() })"
+    ],
+    "description": "Open a window with a counter and a button."
+  },
+  "Pear keyed row": {
+    "prefix": "keyedrow",
+    "body": [
+      "for ${1:todo} at ${2:i} in mut ${3:todos} by $1.${4:id} {",
+      "  Row(gap: 8) {",
+      "    Text($1.${5:name})$0",
+      "  }",
+      "}"
+    ],
+    "description": "Show a row for each item in a list. Use a unique ID as the key."
+  }
+}

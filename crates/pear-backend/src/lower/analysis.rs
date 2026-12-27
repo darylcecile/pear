@@ -137,7 +137,10 @@ fn walk_expression(expression: &Expr, visit: &mut Visitor<'_>) {
             }
         }
         ExprKind::Lambda { body, .. } => walk_block(body, true, visit),
-        ExprKind::Name(_) | ExprKind::Literal(_) | ExprKind::If { .. } | ExprKind::Match { .. } => {
-        }
+        ExprKind::Name(_)
+        | ExprKind::Literal(_)
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::ViewBlock(_) => {}
     }
 }

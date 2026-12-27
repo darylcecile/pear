@@ -10,7 +10,7 @@ use llvm_sys::{
     error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage},
     ir_reader::LLVMParseIRInContext,
     orc2::{lljit::*, *},
-    support::LLVMLoadLibraryPermanently,
+    support::{LLVMLoadLibraryPermanently, LLVMSearchForAddressOfSymbol},
     target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget},
 };
 use pear_core::contracts::{BuildOptions, CheckResult, RunResult, Target, Toolchain};
@@ -308,11 +308,27 @@ pub(crate) fn run(
     let work = WorkDir::new(options)?;
     let directory = work.path.clone();
     let desktop = result.program.modules.contains_key("std.desktop");
+    let ui = result.program.modules.contains_key("std.ui");
+    let ui_host = ui.then(|| toolchain::ui_host(true)).transpose()?;
     let options = BuildOptions {
         target: Target::Jit,
         ..options.clone()
     };
-    let cache = Cache::new(&tools, &options, desktop)?;
+    let cache = Cache::new(&tools, &options, desktop)?.with_ui_host(ui_host.as_deref())?;
+    if let Some(host) = ui_host {
+        let path = toolchain::path_cstring(&host)?;
+        if unsafe { LLVMLoadLibraryPermanently(path.as_ptr()) } != 0 {
+            return Err(error(format!("cannot load std.ui host {}", host.display())));
+        }
+        let address = unsafe { LLVMSearchForAddressOfSymbol(c"pear_ui_abi".as_ptr()) };
+        if address.is_null() {
+            return Err(error("std.ui host does not export pear_ui_abi"));
+        }
+        let abi: unsafe extern "C" fn() -> u32 = unsafe { std::mem::transmute(address) };
+        if unsafe { abi() } != 1 {
+            return Err(error("incompatible std.ui host ABI (expected 1)"));
+        }
+    }
     // ORC keeps dynamic libraries loaded. Register the native classes only
     // once per process, even when an embedding runs multiple Pear programs.
     static DESKTOP_LOADED: OnceLock<()> = OnceLock::new();
@@ -353,7 +369,7 @@ pub(crate) fn run(
          const char *recording,size_t count,const char *const *args){{\
          PearContext *ctx=pear_context_new_with_args(count,args);if(!ctx)return NULL;pear_set_output(ctx,output,error);{}\
          pear_set_resolver(ctx,resolver,user);if(recording)pear_record_begin(ctx,recording);return ctx;}}\n{}",
-        runtime_source(desktop, "~0"),
+        runtime_source(desktop, ui, "~0"),
         compiler.program.registrations(true),
         lower::finish_source()
     );

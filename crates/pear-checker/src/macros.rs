@@ -337,7 +337,9 @@ fn expand_unit(unit: &mut ModuleUnit, declarations: &Declarations) -> Result<()>
     let program = &mut unit.program;
     let mut imports = BTreeMap::new();
     let mut classes = BTreeMap::new();
-    let mut functions = BTreeMap::new();
+    // Function-target macros also apply to views, but a view takes an
+    // implicit UI builder after lowering and cannot be a standalone @test.
+    let mut test_targets = BTreeMap::new();
     for (index, statement) in program.statements.iter().enumerate() {
         match &statement.kind {
             StmtKind::Import(import) if !import.runtime_binding => {
@@ -376,7 +378,10 @@ fn expand_unit(unit: &mut ModuleUnit, declarations: &Declarations) -> Result<()>
                 classes.insert(class.name.clone(), index);
             }
             StmtKind::Function(f) => {
-                functions.insert(&f.name, f);
+                test_targets.insert(&f.name, Some(f));
+            }
+            StmtKind::View(view) => {
+                test_targets.insert(&view.function.name, None);
             }
             _ => {}
         }
@@ -412,7 +417,13 @@ fn expand_unit(unit: &mut ModuleUnit, declarations: &Declarations) -> Result<()>
         }
         let values = arguments(site, decl, &mut argument_budget)?;
         if key.0 == "std.testing" && key.1 == "test" {
-            check_test(functions.get(&site.target).copied(), site)?;
+            if matches!(test_targets.get(&site.target), Some(None)) {
+                return Err(error(
+                    &site.span,
+                    "Put @test on a function, not a view. Call ui.test(view { ... }) inside the function.",
+                ));
+            }
+            check_test(test_targets.get(&site.target).copied().flatten(), site)?;
         }
         resolved.push(Binding {
             site,
@@ -446,8 +457,10 @@ fn expand_unit(unit: &mut ModuleUnit, declarations: &Declarations) -> Result<()>
         let statements = if source.is_empty() {
             vec![]
         } else {
-            pear_parser::parse_expansion(&source, &site.span)
-                .map_err(|mut errors| errors.remove(0))?
+            let expanded = pear_parser::parse_expansion_program(&source, &site.span)
+                .map_err(|mut errors| errors.remove(0))?;
+            program.has_views |= expanded.has_views;
+            expanded.statements
         };
         let qualified_name = format!("{}.{}", binding.module, decl.name);
         additions.push((

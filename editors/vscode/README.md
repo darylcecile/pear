@@ -4,6 +4,30 @@ This extension adds Pear (`.pr`) syntax highlighting and editor language feature
 
 Completion after a dot uses the checked type of the receiver: `fib(10).` lists `Nat` methods such as `to_string`, a class value lists its fields and methods, and `Bool.` lists the `Bool` prototype. Import `std.desktop as desk`, then type `desk.` to list the public controls and layouts. Use `import std.terminal as term` and type `term.` for terminal operations. Hover and signature help show callback types such as `fn(Nat) -> Nat`, ownership modes, effects and failures. Install the matching server when you update the extension.
 
+## Build a window
+
+In a new `.pr` file, type `window` and select **Pear window**. The snippet adds a counter:
+
+```pear
+import std.ui as ui
+
+view Counter() {
+  var count = 0
+  Column(gap: 12) {
+    Text("Count: " + count.to_string())
+    Button("Add", on_click: fn() { count += 1 })
+  }
+}
+
+try ui.run("Counter", view { Counter() })
+```
+
+Type `ui.` to see the module members. Inside `Column`, type `Bu` to find `Button`.
+Hover over `Button` to see its arguments. Rename `count` to update the text and the action.
+
+Use the `view` snippet for a greeting. Use `keyedrow` in a view with a mutable list of items.
+Each item needs a unique key. See [Build a user interface](https://github.com/darylcecile/pear/blob/main/docs/ui.md).
+
 ## Install
 
 With the Pear toolkit on your `PATH`, run:

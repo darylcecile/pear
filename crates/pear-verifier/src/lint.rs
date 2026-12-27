@@ -129,7 +129,9 @@ impl Linter {
         self.scopes.push(BTreeMap::new());
         for statement in statements {
             let name = match &statement.kind {
-                StmtKind::Function(function) => Some(&function.name),
+                StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
+                    Some(&function.name)
+                }
                 StmtKind::Class(class) => Some(&class.name),
                 StmtKind::Type(declaration) => Some(&declaration.name),
                 StmtKind::Effect(effect) => Some(&effect.name),
@@ -219,6 +221,30 @@ impl Linter {
                     self.statements(&body.statements);
                     self.scopes.pop();
                 }
+                StmtKind::ViewFor {
+                    item,
+                    index,
+                    iterable,
+                    key,
+                    body,
+                    ..
+                } => {
+                    self.expression(iterable);
+                    self.scopes.push(BTreeMap::new());
+                    self.bind(item);
+                    if let Some(index) = index {
+                        self.bind(index);
+                    }
+                    if let Some(key) = key {
+                        self.expression(key);
+                    }
+                    self.statements(&body.statements);
+                    self.scopes.pop();
+                }
+                StmtKind::Widget { call, children } => {
+                    self.expression(call);
+                    self.statements(&children.statements);
+                }
                 StmtKind::Provide {
                     effect,
                     provider,
@@ -229,7 +255,9 @@ impl Linter {
                     self.statements(&body.statements);
                 }
                 StmtKind::Scope(body) => self.statements(&body.statements),
-                StmtKind::Function(function) => self.function(function),
+                StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
+                    self.function(function)
+                }
                 StmtKind::Type(declaration) => {
                     self.scopes.push(BTreeMap::new());
                     declaration
@@ -417,6 +445,7 @@ impl Linter {
                 self.statements(&body.statements);
                 self.scopes.pop();
             }
+            ExprKind::ViewBlock(body) => self.statements(&body.statements),
             ExprKind::Literal(_) => {}
         }
     }

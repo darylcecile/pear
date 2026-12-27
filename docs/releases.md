@@ -25,7 +25,8 @@ brew test --HEAD darylcecile/pear/pear
 ```
 
 The [formula](https://github.com/darylcecile/pear/blob/main/Formula/pear.rb)
-installs LLVM 20 and OpenSSL 3.
+installs LLVM 20 and OpenSSL 3. It also builds the `std.ui` host library,
+so `pear run` and `pear compile` work with UI programs.
 It needs Rust only for the build. To update, run
 `brew upgrade --fetch-HEAD darylcecile/pear/pear`.
 
@@ -68,6 +69,7 @@ sudo apt-get install --no-install-recommends -y \
 ```
 
 For `std.desktop` only, also install `pkg-config` and `libgtk-3-dev`.
+`std.ui` does not need them. It needs a display and a graphics driver to show a window.
 
 In the download directory, set `archive` to the downloaded filename:
 
@@ -109,6 +111,9 @@ The bundle contains:
 - `lib/libpear_runtime.a`: the compiled native C runtime.
 - `share/pear/runtime/`: runtime C and header files. Pear compiles these for
   each target and caches the result; it does not use a build-machine path.
+- `share/pear/runtime/ui/`: the UI host as a static and a shared library.
+  Pear links the static library into a compiled program that imports
+  [`std.ui`](ui.md). `pear run` loads the shared library.
 - `share/pear/stdlib/`: readable copies of the embedded standard modules.
 - `share/pear/examples/` and `share/pear/docs/`: examples and reference docs.
 - `BUILD-INFO.txt`: compiler version, source commit and snapshot tag.
@@ -122,6 +127,10 @@ Palette, select the downloaded file, and reload the window if prompted.
 Set **Pear: Server Path** (`pear.serverPath`) to the extracted `bin/pear-lsp`'s
 absolute path if it isn't on VS Code's `PATH`, then open a `.pr` file. The same
 VSIX works with either toolkit, and neither installation needs a checkout.
+
+To try the [UI tools](ui.md), type `window` in a new `.pr` file.
+Select **Pear window**. Hover over `Button` to see its arguments.
+Use `view` to add a component or `keyedrow` to add a list row.
 
 ## Test the installation
 

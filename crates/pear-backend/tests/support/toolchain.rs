@@ -6,6 +6,15 @@ use std::{fs, os::unix::ffi::OsStringExt};
 fn discovery_checks_environment_and_wasi_link_inputs() {
     if let Ok(case) = env::var("PEAR_TOOLCHAIN_TEST") {
         match case.as_str() {
+            "fallback" => {
+                let path = find("PEAR_TEST_TOOL", &["missing-tool", "true"]).unwrap();
+                assert_eq!(path, Path::new("/usr/bin/true"));
+                let errors = find("PEAR_TEST_TOOL", &["missing-tool", "also-missing"]).unwrap_err();
+                assert_eq!(
+                    errors[0].message,
+                    "cannot find missing-tool or also-missing; set PEAR_TEST_TOOL"
+                );
+            }
             "path" | "automatic" => {
                 let tools = discover_toolchain(false).unwrap();
                 assert!(tools.clang.is_file());
@@ -83,6 +92,7 @@ fn discovery_checks_environment_and_wasi_link_inputs() {
     let tools = discover_toolchain(false).unwrap();
     let parent = tools.clang.parent().unwrap();
     for case in [
+        "fallback",
         "path",
         "automatic",
         "incompatible",
@@ -100,6 +110,11 @@ fn discovery_checks_environment_and_wasi_link_inputs() {
             .env("PEAR_TOOLCHAIN_TEST", case)
             .env_remove("PEAR_WASI_BUILTINS");
         match case {
+            "fallback" => {
+                child
+                    .env_remove("PEAR_TEST_TOOL")
+                    .env("PATH", "/nonexistent:/usr/bin");
+            }
             "path" => {
                 child
                     .env("PEAR_CLANG", tools.clang.file_name().unwrap())

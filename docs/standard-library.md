@@ -12,6 +12,7 @@ You can use the methods in the prelude without an import.
 | Program arguments, standard input and exit status | [cli.pr](../stdlib/std/cli.pr) |
 | Native library calls | [native.pr](../stdlib/std/native.pr) |
 | Terminal input and output | [terminal.pr](../stdlib/std/terminal.pr) |
+| Windows from declarative views | [ui.pr](../stdlib/std/ui.pr) |
 | Native windows and controls | [desktop.pr](../stdlib/std/desktop.pr) |
 | Child processes | [process.pr](../stdlib/std/process.pr) |
 | Test assertions | [testing.pr](../stdlib/std/testing.pr) |
@@ -108,6 +109,24 @@ an input error. An arrow key can send more than one character.
 Input requires a terminal. Unknown dimensions and invalid UTF-8 cause errors.
 `write` sends control characters unchanged. Filter untrusted text before display.
 See [the terminal counter](../examples/ui/terminal.pr).
+
+## User interface
+
+Use `std.ui` for most windows. You describe the window in a `view`,
+and Pear updates it when your data changes. Pear draws the widgets itself.
+
+```pear
+import std.ui as ui
+
+view Hello() { Heading("Hello") }
+
+try ui.run("Hello", view { Hello() })
+```
+
+Use [`std.desktop`](#desktop) if you need GTK or AppKit controls. There, your
+code creates each control and changes it after each event.
+
+See [Build a user interface](ui.md) for widgets, state, styles, accessibility and tests.
 
 ## Desktop
 
@@ -523,6 +542,7 @@ An explicit second close returns an error.
 | `std.data.get` | `(items: Map[K,V], key: K) -> V` | `std.data.DataError` |
 | `std.data.put` | `(mut items: Map[K,V], key: K, value: V) -> Unit` | — |
 | `std.data.append` | `(mut items: List[T], value: T) -> Unit` | — |
+| `std.data.remove` | `(mut items: List[T], index: Nat) -> Unit` | Context failure for an index out of range |
 | `std.data.keys` | `(items: Map[K,V]) -> List[K]` | — |
 | `std.data.values` | `(items: Map[K,V]) -> List[V]` | — |
 | `std.data.iterator` | `(items: List[T]) -> std.data.Iterator[T]` | — |
@@ -540,6 +560,7 @@ It orders numbers, strings, or bytes.
 It does not change the input.
 `range` excludes `end`. An empty or descending range returns an empty list.
 A `for` loop directly over `range` counts without creating the list.
+`remove` releases one item. The other items keep their order.
 `iterator` owns an independent snapshot of the list.
 `next` returns `Err(EndOfIteration)` after the last item.
 Linear elements require an explicit move. Copying operations reject them.
@@ -927,6 +948,8 @@ Console and clock operations require host support.
 The current wasm runtime returns explicit capability errors for live filesystem, file stream,
 network, process, thread, lock, recording capture, terminal input and size,
 native windows, and cryptographic operations.
+A WebAssembly build that imports `std.ui` stops at compile time with
+`std.ui requires a native target`.
 Replay can load a saved recording from a directory preopened by the WASI host.
 That access does not enable live `Files` operations or recording capture.
 It does not substitute fake success or sequential tasks.

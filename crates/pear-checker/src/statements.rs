@@ -68,6 +68,15 @@ impl Checker {
                 self.environment.insert(field, binding);
             }
         }
+        if self.has_views
+            && self.emit
+            && function
+                .parameters
+                .first()
+                .is_some_and(|p| p.name == "$ui$")
+        {
+            views::protect_inputs(self);
+        }
         for parameter in &function.parameters {
             if let Some(default) = &parameter.default {
                 let actual = self.expression(default);
@@ -292,8 +301,12 @@ impl Checker {
                 value,
                 operator,
             } => {
+                if self.environment.row_changes.is_some() && operator != "=" {
+                    // Compound assignment evaluates the target to read it, then again to store.
+                    self.place_type(target);
+                }
                 let actual = self.result_expression(value);
-                self.assign(target, value, &actual, operator);
+                self.assign(target, value, &actual, operator, operator == "=");
             }
             StmtKind::Return(expression) => {
                 if let Some(expression) = expression {
@@ -330,15 +343,16 @@ impl Checker {
                     Some(refinement::Constant::Integer(n)) => Some(n),
                     _ => None,
                 };
-                self.check_loop(body, None, count);
+                self.check_loop(body, None, count, None);
                 if count == Some(0) {
                     self.environment = before;
                 }
             }
             StmtKind::While { condition, body } => {
-                let ty = self.expression(condition);
-                self.expect(&Type::Bool, &ty, condition);
-                self.check_loop(body, None, None);
+                if self.has_views && self.emit {
+                    views::record_root(self, condition, body);
+                }
+                self.check_loop(body, None, None, Some(condition));
             }
             StmtKind::For {
                 pattern,
@@ -368,7 +382,7 @@ impl Checker {
                         Type::Unknown
                     }
                 };
-                self.check_loop(body, Some((pattern, &element)), None);
+                self.check_loop(body, Some((pattern, &element)), None, None);
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_depth == 0 {
@@ -448,6 +462,13 @@ impl Checker {
             StmtKind::Class(class) => self.check_class(class, &statement.span),
             StmtKind::State(state) => self.check_state(state, &statement.span),
             StmtKind::Model(model) => self.check_model(model, &statement.span),
+            StmtKind::Widget { .. } | StmtKind::ViewFor { .. } | StmtKind::View(_) => {
+                self.error(
+                    "P699",
+                    "Internal error: view statement reached checking before lowering.",
+                    &statement.span,
+                );
+            }
             StmtKind::Import(_)
             | StmtKind::Function(_)
             | StmtKind::TypePrototype { .. }
@@ -569,7 +590,18 @@ impl Checker {
         let ty = self.expression(condition);
         self.expect(&Type::Bool, &ty, condition);
         let before = self.environment.clone();
+        let action = self
+            .has_views
+            .then(|| views::action_row_changes(self, condition))
+            .flatten();
+        let checks_rows = action.is_some();
+        if let Some(changes) = action {
+            self.environment.row_changes = Some(changes);
+        }
         let a = self.check_block(then_block, true, use_tail);
+        if checks_rows {
+            self.view_calls.row_uses.clear();
+        }
         let after_a = self.environment.clone();
         self.environment = before.clone();
         let b = else_block
@@ -600,7 +632,13 @@ impl Checker {
         body: &Block,
         binding: Option<(&Pattern, &Type)>,
         count: Option<i128>,
+        condition: Option<&Expr>,
     ) {
+        let first_row_use = self.view_calls.row_uses.len();
+        if let Some(condition) = condition {
+            let ty = self.expression(condition);
+            self.expect(&Type::Bool, &ty, condition);
+        }
         let before = self.environment.clone();
         self.loop_depth += 1;
         self.loop_frames.push(LoopFrame::default());
@@ -619,6 +657,9 @@ impl Checker {
             continuing.push(after);
         }
         if !matches!(count, Some(0 | 1)) {
+            if before.row_changes.is_some() {
+                views::check_row_back_edge(self, first_row_use, &continuing);
+            }
             for edge in &continuing {
                 for (id, span) in &edge.pending_assertions {
                     if !before.pending_assertions.contains_key(id)
@@ -692,7 +733,14 @@ impl Checker {
         self.loop_depth -= 1;
     }
 
-    fn assign(&mut self, target: &Expr, value: &Expr, actual: &Type, operator: &str) {
+    fn assign(
+        &mut self,
+        target: &Expr,
+        value: &Expr,
+        actual: &Type,
+        operator: &str,
+        deferred_rhs: bool,
+    ) {
         if let ExprKind::Tuple(targets) = &target.kind {
             if let Type::Tuple(types) = actual {
                 if targets.len() != types.len() {
@@ -703,7 +751,8 @@ impl Checker {
                         ExprKind::Tuple(items) => items.get(index).unwrap_or(value),
                         _ => value,
                     };
-                    self.assign(target, component, ty, operator);
+                    // Tuple unpacking copies the components before it evaluates any target.
+                    self.assign(target, component, ty, operator, false);
                 }
             } else {
                 self.error(
@@ -715,6 +764,9 @@ impl Checker {
             return;
         }
         let expected = self.place_type(target);
+        if deferred_rhs {
+            views::recheck_row_place(self, value);
+        }
         let Some((place, binding)) = self.place(target) else {
             self.error(
                 "P200",
@@ -949,7 +1001,16 @@ impl Checker {
         }
         if let Some(constructor) = &class.constructor {
             self.environment.scopes.push(BTreeMap::new());
-            for parameter in &self.result.functions[&canonical].parameters.clone() {
+            for (parameter, declaration) in self.result.functions[&canonical]
+                .parameters
+                .clone()
+                .iter()
+                .zip(&constructor.parameters)
+            {
+                if let Some(default) = &declaration.default {
+                    let actual = self.expression(default);
+                    self.expect(&parameter.ty, &actual, default);
+                }
                 if self.linear_type(&parameter.ty)
                     && parameter.mode != Ownership::Take
                     && !contains_type_variable(&parameter.ty)
@@ -1000,7 +1061,10 @@ impl Checker {
             );
         }
         self.environment = before;
-        if let Some(context) = self.context.take() {
+        if let Some(mut context) = self.context.take() {
+            if self.has_views {
+                views::record_capture_dependencies(self, &mut context);
+            }
             if !class.exported {
                 let signature = self
                     .result

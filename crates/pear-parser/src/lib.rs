@@ -11,15 +11,26 @@ use pear_core::{
 
 /// Parse a complete UTF-8 source file. An error never returns a partial program.
 pub fn parse(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
+    parse_with_view_keywords(source).map(|(program, _)| program)
+}
+
+/// Also return the offsets where contextual words act as UI keywords.
+pub fn parse_with_view_keywords(
+    source: &SourceFile,
+) -> Result<(Program, std::collections::BTreeSet<usize>), Vec<Diagnostic>> {
     let tokens = lexer::lex(source)?;
     parser::Parser::new(&tokens, &source.text)
         .program()
-        .map(|(program, _)| program)
+        .map(|(program, layout)| (program, layout.view_keywords))
 }
 
 /// Generated code has fresh node IDs. Its diagnostics point at the annotation,
 /// never at synthetic byte offsets in the user's source file.
 pub fn parse_expansion(text: &str, site: &Span) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
+    parse_expansion_program(text, site).map(|program| program.statements)
+}
+
+pub fn parse_expansion_program(text: &str, site: &Span) -> Result<Program, Vec<Diagnostic>> {
     let source = SourceFile::new(&site.file, text);
     let mut tokens = lexer::lex(&source).map_err(|mut errors| {
         for error in &mut errors {
@@ -46,7 +57,7 @@ pub fn parse_expansion(text: &str, site: &Span) -> Result<Vec<Stmt>, Vec<Diagnos
             site.clone(),
         )]);
     }
-    Ok(program.statements)
+    Ok(program)
 }
 
 /// Format valid source without changing comments, literal spelling, or syntax.

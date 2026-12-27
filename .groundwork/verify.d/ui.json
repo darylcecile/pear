@@ -1,0 +1,39 @@
+{
+  "checks": {
+    "ui-views": {
+      "command": "cargo test -p pear-parser -p pear-checker",
+      "expect": "View syntax parses and formats stably. Lowering accepts valid views and rejects impure builds, unsafe state, invalid slots and invalid lists with P610 to P619.",
+      "paths": ["crates/pear-parser/**", "crates/pear-checker/**", "stdlib/std/ui.pr", "examples/ui/**"],
+      "covers": ["ui-components"],
+      "kind": "constraint"
+    },
+    "ui-host": {
+      "command": "cargo test --locked -p pear-ui-host",
+      "expect": "The host validates its C boundary, keeps identity across passes, and handles layout, input, drawing and accessibility.",
+      "paths": ["crates/pear-ui-host/**", "runtime/ui/**"],
+      "covers": ["ui-host-session"],
+      "kind": "constraint"
+    },
+    "ui-headless-example": {
+      "command": "cargo build --locked -p pear-ui-host && cargo run --locked -p pear-cli -- test examples/ui/accessibility.pr",
+      "expect": "Two headless tests pass without a display: the audit finds no issue, and a click on Save changes the status text.",
+      "paths": ["stdlib/std/ui.pr", "runtime/ui/**", "crates/pear-ui-host/**", "crates/pear-checker/**", "crates/pear-backend/**", "examples/ui/accessibility.pr"],
+      "covers": ["ui-components", "ui-host-session"],
+      "kind": "constraint"
+    }
+  },
+  "behaviours": {
+    "ui-components": {
+      "description": "Declarative views, child blocks, actions, saved state and keyed lists lower to checked Pear functions. Building a view cannot change data or use effects.",
+      "paths": ["crates/pear-checker/src/views.rs", "stdlib/std/ui.pr", "examples/ui/**"],
+      "entry": "pear_checker::views::lower_views and std.ui",
+      "guide": ".groundwork/guides/ui.md#passes"
+    },
+    "ui-host-session": {
+      "description": "The native host keeps widgets and state between passes, and gives input, drawing, accessibility and headless tests to Pear programs.",
+      "paths": ["crates/pear-ui-host/**", "runtime/ui/**"],
+      "entry": "runtime/ui/pear_ui.h",
+      "guide": ".groundwork/guides/ui.md#boundary-rules"
+    }
+  }
+}

@@ -44,7 +44,7 @@ fn function_annotations_preserve_the_call_contract() {
 
 #[test]
 fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
-    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.native\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nimport std.env\nimport std.secret\nimport std.json\nimport std.builder\nimport std.stream\nlog(\"pear\".replace(\"p\", \"b\"))";
+    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.native\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nimport std.ui\nimport std.env\nimport std.secret\nimport std.json\nimport std.builder\nimport std.stream\nlog(\"pear\".replace(\"p\", \"b\"))";
     let entry = unit(text);
     let modules = load_modules(&entry, &[]).unwrap();
     assert_eq!(modules.len(), pear_runtime::standard_sources().len());
@@ -599,6 +599,30 @@ fn rejects(text: &str, code: &str) {
 }
 
 const IMAGE: &str = "class Image { construct(width: Nat) {} }\nfn read(ref image: Image) -> Nat { image.width }\nfn write(mut image: Image) { image.width = 5 }\nfn consume(take image: Image) {}\n";
+
+#[test]
+fn list_removal_requires_the_element_loan_to_end() {
+    let start = "import std.data as data\nvar items = [\"one\", \"two\"]\nlet loan = items[1]";
+    accepts(&format!("{start}\nlog(loan)\ndata.remove(mut items, 1)"));
+    rejects(
+        &format!("{start}\ndata.remove(mut items, 1)\nlog(loan)"),
+        "P204",
+    );
+}
+
+#[test]
+fn named_defaults_cannot_replace_required_arguments() {
+    let signature =
+        "fn greet(name: String, prefix: String = \"Hello\") -> String { prefix + name }\n";
+    accepts(&format!("{signature}greet(name: \"Ada\")"));
+    let result = checked(&format!("{signature}greet(prefix: \"Hi\")"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "P101" && d.message == "Missing required parameter `name`.")
+    );
+}
 
 #[test]
 fn proposal_conformance_sources() {

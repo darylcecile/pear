@@ -60,6 +60,94 @@ fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &
 }
 
 #[test]
+fn binary_comparisons_handle_literals_on_either_side_and_boxed_values() {
+    use pear_core::ast::{ExprKind, StmtKind};
+
+    let mut entry = unit(
+        "comparisons.pr",
+        r#"
+let word = "po" + "iré"
+let other = "plum"
+log(word == "poiré")
+log("poiré" != word)
+log(word == other)
+log(other < word)
+log(word in [other, word])
+"#,
+    );
+    // The parser emits chains, but generated expressions also use binary comparisons.
+    for statement in &mut entry.program.statements {
+        let StmtKind::Expression(call) = &mut statement.kind else {
+            continue;
+        };
+        let ExprKind::Call { arguments, .. } = &mut call.kind else {
+            unreachable!()
+        };
+        let comparison = &mut arguments[0].value;
+        let ExprKind::CompareChain {
+            operands,
+            operators,
+        } = &comparison.kind
+        else {
+            unreachable!()
+        };
+        comparison.kind = ExprKind::Binary {
+            left: Box::new(operands[0].clone()),
+            operator: operators[0].clone(),
+            right: Box::new(operands[1].clone()),
+        };
+    }
+    execute(entry, BTreeMap::new(), "true\nfalse\nfalse\ntrue\ntrue\n");
+}
+
+#[test]
+fn loops_preserve_borrowed_pairs_and_evaluate_named_bounds_in_source_order() {
+    execute(
+        unit(
+            "pairs.pr",
+            r#"
+import std.data
+fn bound(i: Int) -> Int { log(i); i }
+let pairs = [(1, "one"), (2, "two")]
+fn show() {
+  var (n, text) = (0, "")
+  for pair in pairs {
+    (n, text) = pair
+    log(text)
+    log(pair)
+  }
+  for (_, name) in pairs { prototype label = name; log(label) }
+  for _ in data.range(end: bound(3), begin: bound(1)) { log(n) }
+}
+show()
+"#,
+        ),
+        BTreeMap::new(),
+        "one\n(1, one)\ntwo\n(2, two)\none\ntwo\n3\n1\n2\n2\n",
+    );
+}
+
+#[test]
+fn taking_a_map_entry_from_a_branch_preserves_the_global_source() {
+    execute(
+        unit(
+            "map-entry.pr",
+            r#"
+let stock = {"pear": 3, "plum": 5}
+let count = stock["pear"]
+var selected = if count > 0 { stock } else { {"pear": 0} }
+let result = Ok(take selected["pear"])
+match result { Ok(n) => log(n); Err(_) => log("missing") }
+log(selected["plum"])
+log(stock["pear"])
+"#,
+        ),
+        BTreeMap::new(),
+        "3\n5\n3\n",
+    );
+}
+
+#[test]
 fn immediately_matched_scalar_results_do_not_allocate_wrappers() {
     let generated = execute(
         unit(

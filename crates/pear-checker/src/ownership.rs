@@ -53,6 +53,8 @@ pub(crate) struct Loan {
 pub(crate) struct Environment {
     pub scopes: Vec<BTreeMap<String, Binding>>,
     pub moved: BTreeSet<Place>,
+    // Present only in a fired view handler. Reassignment cannot revive a row index.
+    pub row_changes: Option<views::RowChanges>,
     pub loans: Vec<Loan>,
     pub pending_assertions: BTreeMap<u64, Span>,
 }
@@ -62,6 +64,7 @@ impl Default for Environment {
         Self {
             scopes: vec![BTreeMap::new()],
             moved: BTreeSet::new(),
+            row_changes: None,
             loans: vec![],
             pending_assertions: BTreeMap::new(),
         }
@@ -98,6 +101,12 @@ impl Environment {
     }
 
     pub fn join(&mut self, branches: &[Environment]) {
+        if let Some(changes) = &mut self.row_changes {
+            changes.clear();
+            for branch in branches {
+                changes.extend(branch.row_changes.iter().flatten().cloned());
+            }
+        }
         self.moved.clear();
         self.loans.clear();
         self.pending_assertions.clear();
@@ -197,6 +206,11 @@ impl Checker {
                 .entry(global.clone())
                 .and_modify(|old| *old = (*old).max(mode))
                 .or_insert(mode);
+        }
+        if mode != Ownership::Ref
+            && let Some(changes) = &mut self.environment.row_changes
+        {
+            changes.insert(place.clone());
         }
         if self
             .environment
@@ -304,6 +318,10 @@ impl Checker {
     }
 
     pub(crate) fn borrow_binding(&mut self, expression: &Expr, binding: &mut Binding) {
+        if self.has_views && !binding.mutable && matches!(binding.ty, Type::Function(_)) {
+            let target = views::call_target(self, expression);
+            self.view_calls.aliases.insert(binding.identity, target);
+        }
         if is_copy(&binding.ty, &self.result.refinements) {
             return;
         }

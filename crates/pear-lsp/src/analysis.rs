@@ -1,13 +1,17 @@
 //! Checker-backed facts for editor features: expression types, resolved
 //! symbols, member tables, and declaration sites across loaded modules.
 
-use crate::{COMMENT, lexical_spans};
+use crate::{COMMENT, Declaration, declaration_signature, lexical_spans};
 use pear_core::{
-    ast::{Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Stmt, StmtKind},
+    SourceFile,
+    ast::{
+        Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Program, Stmt, StmtKind,
+        ViewDecl,
+    },
     contracts::{CheckedProgram, ModuleUnit},
     types::{FunctionType, Type},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Identifier substituted after a dot so an incomplete member access parses.
 pub(crate) const PROBE: &str = "__pear_lsp_probe__";
@@ -16,7 +20,9 @@ pub(crate) const PROBE: &str = "__pear_lsp_probe__";
 pub(crate) struct ArgumentNode {
     pub label: Option<String>,
     pub start: usize,
+    pub end: usize,
     pub literal: bool,
+    pub view_block: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -57,18 +63,35 @@ pub(crate) struct BindingNode {
     pub value: NodeId,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Site {
     pub path: String,
     pub start: usize,
     pub end: usize,
 }
 
+impl Site {
+    fn new(path: &str, start: usize, name: &str) -> Self {
+        Self {
+            path: path.into(),
+            start,
+            end: start + name.len(),
+        }
+    }
+}
+
+type ViewParameters = BTreeMap<String, BTreeMap<String, (Site, Type)>>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Analysis {
     pub types: BTreeMap<NodeId, Type>,
     pub symbols: BTreeMap<NodeId, String>,
     pub functions: BTreeMap<String, FunctionType>,
+    pub view_signatures: BTreeMap<String, String>,
+    /// Source offsets, including named argument labels, mapped to their declarations.
+    pub view_sites: BTreeMap<usize, Site>,
+    pub view_types: BTreeMap<usize, Type>,
+    pub view_blocks: Vec<(std::ops::Range<usize>, bool)>,
     pub fields: BTreeMap<String, BTreeMap<String, Type>>,
     pub nodes: Vec<Node>,
     pub bindings: Vec<BindingNode>,
@@ -81,7 +104,7 @@ pub(crate) struct Analysis {
 }
 
 impl Analysis {
-    pub fn new(checked: &CheckedProgram) -> Self {
+    pub fn new(checked: &CheckedProgram, original: &Program) -> Self {
         let mut analysis = Self {
             types: checked.types.clone(),
             symbols: checked.symbols.clone(),
@@ -94,14 +117,20 @@ impl Analysis {
             path: &entry_path,
             nodes: &mut analysis.nodes,
             bindings: &mut analysis.bindings,
+            view_blocks: &mut analysis.view_blocks,
         };
-        collector.statements(&checked.entry.program.statements);
+        let entry = if original.has_views || checked.entry.program.statements.iter().any(|s|
+            matches!(&s.kind, StmtKind::Import(i) if i.alias.as_deref() == Some("$widgets$"))) {
+            original
+        } else { &checked.entry.program };
+        collector.statements(&entry.statements);
         analysis.index = analysis
             .nodes
             .iter()
             .enumerate()
             .map(|(index, node)| (node.id, index))
             .collect();
+        let mut parameters = ViewParameters::new();
         for (module, unit) in std::iter::once(("__main__".to_owned(), &checked.entry)).chain(
             checked
                 .modules
@@ -116,8 +145,196 @@ impl Analysis {
                 .sources
                 .insert(unit.source.path.clone(), unit.source.text.clone());
             collect_sites(&module, unit, &checked.symbols, &mut analysis.sites);
+            if !checked.modules.contains_key("std.ui") {
+                continue;
+            }
+            for s in &unit.program.statements {
+                if let StmtKind::TypePrototype { target, .. } = &s.kind
+                    && module == "std.prelude"
+                    && original.has_views
+                {
+                    analysis.sites.insert(
+                        target.name.clone(),
+                        Site::new(&unit.source.path, target.span.start.offset, &target.name),
+                    );
+                }
+                let StmtKind::Function(f) = &s.kind else {
+                    continue;
+                };
+                let canonical = format!("{module}.{}", f.name);
+                if module == "std.ui" && (!f.exported || pear_checker::hidden_ui_operation(&f.name))
+                {
+                    analysis.functions.remove(&canonical);
+                    analysis.sites.remove(&canonical);
+                    continue;
+                }
+                let keyword = if module == "std.ui" && pear_checker::is_widget_function(f) {
+                    "view"
+                } else if let Some(keyword) = pear_checker::lowered_view_keyword(f) {
+                    keyword
+                } else {
+                    continue;
+                };
+                let detail =
+                    declaration_signature(f, &unit.source, keyword, 2).replace("$widgets$.", "");
+                analysis.view_signatures.insert(canonical.clone(), detail);
+                let Some(signature) = analysis.functions.get_mut(&canonical) else {
+                    continue;
+                };
+                signature.parameters.drain(..2);
+                if module != "std.ui" {
+                    let sites = view_parameters(
+                        &unit.source,
+                        f,
+                        signature,
+                        (unit.source.path == entry_path).then_some(&mut analysis.view_types),
+                    );
+                    parameters.insert(canonical, sites);
+                }
+            }
+        }
+        if !checked.modules.contains_key("std.ui") {
+            return analysis;
+        }
+        for name in ["View", "Action", "Painter", "Signal"] {
+            let ty = format!("std.ui.{name}");
+            analysis.functions.remove(&ty);
+            if let Some(fields) = analysis.fields.get_mut(&ty) {
+                for field in fields.keys() {
+                    analysis.sites.remove(&format!("{ty}.{field}"));
+                }
+                fields.clear();
+            }
+        }
+        analysis.symbols.retain(|id, symbol| {
+            if symbol == "std.ui.begin_canvas" {
+                *symbol = "std.ui.Canvas".into();
+            } else if matches!(
+                symbol.as_str(),
+                "std.ui.View" | "std.ui.Action" | "std.ui.Painter" | "std.ui.Signal"
+            ) {
+                analysis.types.remove(id);
+            } else if symbol
+                .strip_prefix("std.ui.")
+                .is_some_and(pear_checker::hidden_ui_operation)
+            {
+                analysis.types.remove(id);
+                return false;
+            }
+            true
+        });
+        if original.has_views {
+            analysis.resolve_view_calls(&checked.entry.source, &parameters);
         }
         analysis
+    }
+
+    fn resolve_view_calls(&mut self, source: &SourceFile, parameters: &ViewParameters) {
+        for node in &self.nodes {
+            let NodeKind::Call { callee, arguments } = &node.kind else {
+                continue;
+            };
+            let Some(&index) = self.index.get(callee) else {
+                continue;
+            };
+            let callee = &self.nodes[index];
+            let Some((start, end)) = callee.name_range() else {
+                continue;
+            };
+            // Only the three UI roots discard their callee when lowering a view block.
+            if let Some(name @ ("run" | "draw" | "test")) = source.text.get(start..end)
+                && !self.symbols.contains_key(&callee.id)
+                && arguments.last().is_some_and(|arg| arg.view_block)
+            {
+                self.symbols.insert(callee.id, format!("std.ui.{name}"));
+            }
+            let Some(symbol) = self
+                .symbols
+                .get(&callee.id)
+                .filter(|s| self.view_signatures.contains_key(*s))
+            else {
+                continue;
+            };
+            if let Some(site) = self.sites.get(symbol) {
+                self.view_sites.insert(start, site.clone());
+            }
+            let Some(params) = parameters.get(symbol) else {
+                continue;
+            };
+            let mut from = callee.end;
+            for arg in arguments {
+                if let Some(label) = &arg.label
+                    && let Some((site, ty)) = params.get(label)
+                    && let Some(prefix) = source.text.get(from..arg.start)
+                    && let Some((offset, _, _)) = lexical_spans(prefix)
+                        .into_iter()
+                        .find(|&(start, end, _)| &prefix[start..end] == label)
+                {
+                    self.view_sites.insert(from + offset, site.clone());
+                    self.view_types.insert(from + offset, ty.clone());
+                }
+                from = arg.end;
+            }
+        }
+    }
+
+    pub(super) fn resolve_view_locals(
+        &mut self,
+        source: &SourceFile,
+        declarations: &[Declaration],
+    ) {
+        let views = declarations
+            .iter()
+            .filter(|d| d.is_view())
+            .map(|d| &d.name)
+            .collect::<HashSet<_>>();
+        let mut locals: HashMap<&str, Vec<&Declaration>> = HashMap::new();
+        for decl in declarations {
+            if decl.is_view()
+                || decl.scope.is_some()
+                    && decl.container.as_ref().is_some_and(|n| views.contains(n))
+            {
+                self.view_sites.insert(
+                    decl.offset,
+                    Site::new(&source.path, decl.offset, &decl.name),
+                );
+                if decl.scope.is_some() {
+                    locals.entry(&decl.name).or_default().push(decl);
+                }
+            }
+        }
+        for node in &self.nodes {
+            let NodeKind::Name(name) = &node.kind else {
+                continue;
+            };
+            let Some(candidates) = locals.get(name.as_str()) else {
+                continue;
+            };
+            if let Some(local) = candidates.iter().rev().find(|d| {
+                d.offset < node.start
+                    && d.scope
+                        .as_ref()
+                        .is_some_and(|s| (s.start.offset..s.end.offset).contains(&node.start))
+            }) {
+                self.view_sites
+                    .insert(node.start, self.view_sites[&local.offset].clone());
+                if let Some(ty) = self.types.get(&node.id) {
+                    self.view_types
+                        .entry(local.offset)
+                        .or_insert_with(|| ty.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn view_type(&self, path: &str, offset: usize) -> Option<&Type> {
+        self.view_types.get(&offset).or_else(|| {
+            let site = self
+                .view_sites
+                .get(&offset)
+                .filter(|site| site.path == path)?;
+            self.view_types.get(&site.start)
+        })
     }
 
     pub fn node(&self, id: NodeId) -> Option<&Node> {
@@ -177,7 +394,10 @@ impl Analysis {
         let mut lines = vec![];
         for line in text[..line_start].lines().rev() {
             let trimmed = line.trim();
-            if let Some(comment) = trimmed.strip_prefix("//") {
+            if let Some(comment) = trimmed
+                .strip_prefix("///")
+                .or_else(|| trimmed.strip_prefix("//"))
+            {
                 lines.push(comment.strip_prefix(' ').unwrap_or(comment).to_owned());
             } else if trimmed.starts_with('@') {
                 continue;
@@ -189,6 +409,40 @@ impl Analysis {
         let docs = lines.join("\n").trim().to_owned();
         (!docs.is_empty()).then_some(docs)
     }
+}
+
+fn view_parameters(
+    source: &SourceFile,
+    f: &FunctionDecl,
+    signature: &FunctionType,
+    mut local_types: Option<&mut BTreeMap<usize, Type>>,
+) -> BTreeMap<String, (Site, Type)> {
+    let mut sites = BTreeMap::new();
+    for (param, ty) in f.parameters.iter().skip(2).zip(&signature.parameters) {
+        let Some(span) = crate::find_name_range(source, &param.span, &param.name) else {
+            continue;
+        };
+        sites.insert(
+            param.name.clone(),
+            (
+                Site::new(&source.path, span.start.offset, &param.name),
+                ty.ty.clone(),
+            ),
+        );
+        let Some(types) = &mut local_types else {
+            continue;
+        };
+        types.insert(span.start.offset, ty.ty.clone());
+        if let Some(annotation) = &param.annotation
+            && let Type::Named(name, _) = &ty.ty
+            && matches!(name.as_str(), "std.ui.View" | "std.ui.Action")
+            && let Some(span) =
+                crate::find_name_range(source, &annotation.span, &display_type(&ty.ty))
+        {
+            types.insert(span.start.offset, ty.ty.clone());
+        }
+    }
+    sites
 }
 
 /// The checker's member namespace for a value type.
@@ -323,6 +577,7 @@ struct Collector<'a> {
     path: &'a str,
     nodes: &'a mut Vec<Node>,
     bindings: &'a mut Vec<BindingNode>,
+    view_blocks: &'a mut Vec<(std::ops::Range<usize>, bool)>,
 }
 
 impl Collector<'_> {
@@ -387,6 +642,10 @@ impl Collector<'_> {
                 }
             }
             StmtKind::Repeat { count: value, body }
+            | StmtKind::Widget {
+                call: value,
+                children: body,
+            }
             | StmtKind::While {
                 condition: value,
                 body,
@@ -406,6 +665,24 @@ impl Collector<'_> {
             }
             StmtKind::Scope(body) => self.block(body),
             StmtKind::Function(function) => self.function(function),
+            StmtKind::View(view) => {
+                let span = &view.function.span;
+                self.view_blocks
+                    .push((span.start.offset..span.end.offset, true));
+                self.function(&view.function)
+            }
+            StmtKind::ViewFor {
+                iterable,
+                key,
+                body,
+                ..
+            } => {
+                self.expression(iterable);
+                if let Some(key) = key {
+                    self.expression(key);
+                }
+                self.block(body);
+            }
             StmtKind::Class(class) => {
                 for field in &class.fields {
                     if let Some(default) = &field.default {
@@ -494,6 +771,8 @@ impl Collector<'_> {
                             .map(|argument| ArgumentNode {
                                 label: argument.label.clone(),
                                 start: argument.value.span.start.offset,
+                                end: argument.value.span.end.offset,
+                                view_block: matches!(argument.value.kind, ExprKind::ViewBlock(_)),
                                 literal: matches!(
                                     argument.value.kind,
                                     ExprKind::Literal(
@@ -575,6 +854,15 @@ impl Collector<'_> {
                         self.expression(default);
                     }
                 }
+                if !self.view_blocks.is_empty() {
+                    self.view_blocks
+                        .push((body.span.start.offset..body.span.end.offset, false));
+                }
+                self.block(body);
+            }
+            ExprKind::ViewBlock(body) => {
+                self.view_blocks
+                    .push((body.span.start.offset..body.span.end.offset, true));
                 self.block(body);
             }
             ExprKind::Literal(_) => {}
@@ -595,7 +883,9 @@ fn inferred_clauses(
     };
     for statement in &unit.program.statements {
         match &statement.kind {
-            StmtKind::Function(function) => add(format!("{module}.{}", function.name), function),
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
+                add(format!("{module}.{}", function.name), function)
+            }
             StmtKind::Class(class) => {
                 if let Some(constructor) = &class.constructor {
                     add(format!("{module}.{}", class.name), constructor);
@@ -678,7 +968,7 @@ fn collect_sites(
     };
     for statement in &unit.program.statements {
         match &statement.kind {
-            StmtKind::Function(function) => {
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
                 add(
                     format!("{module}.{}", function.name),
                     &function.span,
@@ -761,7 +1051,7 @@ fn collect_sites(
 }
 
 /// Finds `name` as a whole identifier within `text`.
-fn find_identifier(text: &str, name: &str) -> Option<usize> {
+pub(super) fn find_identifier(text: &str, name: &str) -> Option<usize> {
     let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
     text.match_indices(name)
         .map(|(index, _)| index)

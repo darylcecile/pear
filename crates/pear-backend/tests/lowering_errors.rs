@@ -117,6 +117,14 @@ fn stale_call_and_control_flow_shapes_return_diagnostics() {
         operators: vec![],
     };
     fails(&invalid, "empty comparison");
+    for source in ["1<2", r#""a"<"b""#] {
+        let mut invalid = checked(source);
+        let ExprKind::CompareChain { operators, .. } = &mut expression(&mut invalid).kind else {
+            unreachable!()
+        };
+        operators[0] = "??".into();
+        fails(&invalid, "unknown checked operator ??");
+    }
     let mut invalid = checked("1");
     let original = expression(&mut invalid).clone();
     expression(&mut invalid).kind = ExprKind::Spawn(Box::new(original));
@@ -128,6 +136,22 @@ fn stale_call_and_control_flow_shapes_return_diagnostics() {
     let mut invalid = checked("1");
     invalid.entry.program.statements[0].kind = StmtKind::Break;
     fails(&invalid, "outside a loop");
+}
+
+#[test]
+fn unlowered_views_in_stale_checked_programs_return_diagnostics() {
+    let mut invalid = checked("log(1)");
+    let call = expression(&mut invalid).clone();
+    expression(&mut invalid).kind = ExprKind::ViewBlock(Block::default());
+    fails(&invalid, "view block reached the backend before lowering");
+    invalid.entry.program.statements[0].kind = StmtKind::Widget {
+        call,
+        children: Block::default(),
+    };
+    fails(
+        &invalid,
+        "view statement reached the backend before lowering",
+    );
 }
 
 #[test]
@@ -147,6 +171,9 @@ fn stale_binding_and_ownership_shapes_cannot_lower_unsafe_writes() {
     let mut invalid = checked("fn f(mut x:Int) {x=2}");
     invalid.functions.get_mut("__main__.f").unwrap().parameters[0].mode = Ownership::Ref;
     fails(&invalid, "borrowed local");
+    let mut invalid = checked("fn f(mut x:String) {x=\"changed\"}");
+    invalid.functions.get_mut("__main__.f").unwrap().parameters[0].mode = Ownership::Ref;
+    fails(&invalid, "cannot assign borrowed local x");
 }
 
 #[test]
@@ -155,25 +182,49 @@ fn nested_lowering_propagates_missing_metadata_without_partial_code() {
         "let x=[marker()]",
         "let x={marker():1}",
         "let x={1:marker()}",
+        "let x=[marker().to_string()]",
+        "let x=[marker().to_string().bytes()[0]]",
+        "let x=[\"a\".bytes()[len([marker()])]]",
+        "let x=[try Ok(marker())]",
         "log(-marker())",
         "log(marker()+1)",
         "log(1+marker())",
+        "log(marker().to_string()+\"!\")",
+        "log(\"!\"+marker().to_string())",
+        "log((marker()>0) and true)",
         "log(true and (marker()>0))",
         "log(marker()<2<3)",
         "log(0<marker()<3)",
+        "log(marker().to_string()==\"a\")",
+        "log(\"a\"==marker().to_string())",
         "class Box {construct(value:Int) {}}\nlog(Box(marker()).value)",
+        "class Box {construct(value:Int) {}\nfn read()->Int {value}}\nBox(marker()).read()",
         "log([marker()][0])",
         "log([1][marker()])",
+        "log({\"x\":1}[marker().to_string()])",
+        "[marker()][0]",
         "class Box {construct(value:Int) {}}\nlet x=Box(marker()) with {value:2}",
         "class Box {construct(value:Int) {}}\nlet x=Box(1) with {value:marker()}",
         "log(try Ok(marker()))",
         "let x=if marker()>0 {1}else{2}",
         "let x=if true {marker()}else{-2}",
         "let x=if true {-1}else{marker()}",
+        "let x=if marker()>0 {\"a\"}else{\"b\"}",
+        "let x=if true {marker().to_string()}else{\"b\"}",
+        "let x=if true {\"a\"}else{marker().to_string()}",
+        "if true {let x=marker()}",
+        "var items={\"a\":1}\nlet x=Ok(take items[marker().to_string()])",
+        "var items=[1]\nfn consume(take n:Nat) {}\nconsume(take items[len([marker()])])",
         "let x=marker()",
         "prototype x=marker()",
         "var x:Int=1\nx=marker()",
         "var x:Int=1\nx+=marker()",
+        "fn f() {var x:Int=1\nx=marker()}",
+        "var x=\"\"\nx+=marker().to_string()",
+        "var x=[1]\nx[len([marker()])]=2",
+        "var x={\"a\":1}\nx[marker().to_string()]=2",
+        "var x=[1]\nx[len([marker()])]+=2",
+        "var x={\"a\":\"\"}\nx[marker().to_string()]+=\"b\"",
         "fn caller()->Int {return marker()}\ncaller()",
         "fn caller()->Int {marker()}\ncaller()",
         "if marker()>0 {log(1)}",
@@ -185,12 +236,19 @@ fn nested_lowering_propagates_missing_metadata_without_partial_code() {
         "while true {log(marker())\nbreak}",
         "for x in [marker()] {log(x)}",
         "for x in [1] {log(marker())}",
+        "import std.data\nfor x in data.range(0,marker()) {log(x)}",
         "scope {log(marker())}",
+        "effect E {fn read()->Int}\nclass P {construct(i:Int) {}\nfn read()->Int {i}}\nprovide E=P(marker()) {log(E.read())}",
         "effect E {fn read()->Int}\nclass P {fn read()->Int {1}}\nprovide E=P() {log(marker())}",
         "log(match marker() {1=>2;_=>3})",
         "log(match 1 {x if marker()>0=>2;_=>3})",
         "log(match 1 {x=>marker()})",
+        "log(match marker().to_string() {_=>1})",
+        "log(match 1 {_=>marker().to_string()})",
+        "log(match Ok(marker()) {Ok(x)=>x;Err(_)=>-1})",
+        "fn f()->Nat {let x=if marker()>0 {Ok(1)}else{Err(2)}\nmatch x {Ok(n)=>n;Err(n)=>n}}",
         "fn choose(x:Int=marker())->Int {x}\nlog(choose())",
+        "fn choose(x:String=marker().to_string()) {log(x)}\nchoose()",
         "class Box {var x:Int=marker()}\nBox()",
         "class Box {construct() {log(marker())}}\nBox()",
         "type Positive=Int{self>marker()}\nlog(Positive.check(2))",

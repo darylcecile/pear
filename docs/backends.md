@@ -96,6 +96,17 @@ Use LLVM 20 tools and the `llvm-sys` 201 build configuration. Set
 `LLVM_SYS_201_PREFIX` before building the Rust compiler when LLVM is not on
 `PATH`. A dynamic LLVM installation must also be visible to the host loader.
 
+Native and JIT programs that import `std.ui` link the UI host library.
+The release bundle includes it. In a source checkout, build it once:
+
+```sh
+cargo build --release -p pear-ui-host --locked
+```
+
+`std.ui` does not use GTK. A window needs a display and a graphics driver.
+A headless window needs no display. `ui.screenshot` still needs a graphics
+adapter. `std.ui` has no WebAssembly version.
+
 Only native and JIT programs that import `std.desktop` need desktop tools.
 On Linux, install `pkg-config` and the GTK 3 development files
 (`libgtk-3-dev` on Ubuntu). On macOS, use AppKit from the system SDK.

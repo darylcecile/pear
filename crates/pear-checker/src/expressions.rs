@@ -27,6 +27,14 @@ impl Checker {
 
     fn check_expression(&mut self, expression: &Expr) -> Type {
         let ty = match &expression.kind {
+            ExprKind::ViewBlock(_) => {
+                self.error(
+                    "P699",
+                    "Internal error: view block reached checking before lowering.",
+                    &expression.span,
+                );
+                Type::Unknown
+            }
             ExprKind::Literal(literal) => match literal {
                 Literal::Unit => Type::Unit,
                 Literal::Bool(_) => Type::Bool,
@@ -41,38 +49,45 @@ impl Checker {
                 Literal::String(_) => Type::String,
             },
             ExprKind::Name(name) => self.name(expression, name),
-            ExprKind::Tuple(items) => Type::Tuple(
-                items
+            ExprKind::Tuple(items) => {
+                let types = items
                     .iter()
                     .map(|item| {
                         let ty = self.expression(item);
                         self.check_owned_input(item, &ty);
                         ty
                     })
-                    .collect(),
-            ),
+                    .collect();
+                views::recheck_row_operands(self, items.iter());
+                Type::Tuple(types)
+            }
             ExprKind::List(items) | ExprKind::Set(items) => {
                 let name = if matches!(expression.kind, ExprKind::List(_)) {
                     "List"
                 } else {
                     "Set"
                 };
-                let ty = self.collection_element(items, expression.id);
+                let ty = self.collection_element(items.iter(), expression.id);
+                views::recheck_row_operands(self, items.iter());
                 Type::Named(name.into(), vec![ty])
             }
             ExprKind::Map(items) => {
-                let keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
-                let values = items
-                    .iter()
-                    .map(|(_, value)| value.clone())
-                    .collect::<Vec<_>>();
-                Type::Named(
-                    "Map".into(),
-                    vec![
-                        self.collection_element(&keys, expression.id),
-                        self.collection_element(&values, expression.id),
-                    ],
-                )
+                let (keys, values) = if self.environment.row_changes.is_some() {
+                    // Each value runs before the next key. Check row uses in that order.
+                    let (mut keys, mut values) = (Type::Never, Type::Never);
+                    for (k, v) in items {
+                        keys = self.collection_item(k, keys, expression.id);
+                        values = self.collection_item(v, values, expression.id);
+                    }
+                    views::recheck_row_operands(self, items.iter().flat_map(|(k, v)| [k, v]));
+                    (keys, values)
+                } else {
+                    (
+                        self.collection_element(items.iter().map(|(k, _)| k), expression.id),
+                        self.collection_element(items.iter().map(|(_, v)| v), expression.id),
+                    )
+                };
+                Type::Named("Map".into(), vec![keys, values])
             }
             ExprKind::Unary { operator, operand } => self.unary(expression, operator, operand),
             ExprKind::Binary {
@@ -87,6 +102,8 @@ impl Checker {
                     let after = self.environment.clone();
                     self.environment = before.clone();
                     self.environment.join(&[before, after]);
+                } else {
+                    views::recheck_row_place(self, left);
                 }
                 self.binary(expression, left, &left_ty, operator, right, &right_ty)
             }
@@ -99,7 +116,14 @@ impl Checker {
                 }
                 let types = operands
                     .iter()
-                    .map(|operand| self.expression(operand))
+                    .enumerate()
+                    .map(|(i, operand)| {
+                        let ty = self.expression(operand);
+                        if i > 0 {
+                            views::recheck_row_place(self, &operands[i - 1]);
+                        }
+                        ty
+                    })
                     .collect::<Vec<_>>();
                 for (index, operator) in operators.iter().enumerate() {
                     if let (Some(left), Some(right)) =
@@ -126,6 +150,16 @@ impl Checker {
             ExprKind::Index { value, index } => self.index(expression, value, index, true),
             ExprKind::With { value, fields } => {
                 let ty = self.expression(value);
+                if self.has_ui
+                    && self.module != "std.ui"
+                    && views::opaque_ui_type(&type_name(&self.base_type(&ty)))
+                {
+                    self.error(
+                        "P618",
+                        "This UI value has private fields. Use `ui.set` to change a signal.",
+                        &expression.span,
+                    );
+                }
                 if self.ownership_type(&ty, false) {
                     self.error(
                         "P203",
@@ -156,6 +190,10 @@ impl Checker {
                 if known.is_none() {
                     self.error("P101", "With requires a class object.", &expression.span);
                 }
+                views::recheck_row_operands(
+                    self,
+                    std::iter::once(value.as_ref()).chain(fields.iter().map(|(_, v)| v)),
+                );
                 ty
             }
             ExprKind::Try(value) => {
@@ -294,21 +332,28 @@ impl Checker {
         Type::Unknown
     }
 
-    fn collection_element(&mut self, items: &[Expr], literal: NodeId) -> Type {
-        let mut element = Type::Never;
-        for item in items {
-            let ty = self.expression(item);
-            self.check_owned_input(item, &ty);
-            let diagnostics = self.result.diagnostics.len();
-            element = self.join_types(&element, &ty, &item.span);
-            // A later expected type can validate fresh literal members individually.
-            let errors = self.result.diagnostics.split_off(diagnostics);
-            if !errors.is_empty() {
-                self.literal_inference_errors
-                    .entry(literal)
-                    .or_default()
-                    .extend(errors);
-            }
+    fn collection_element<'a>(
+        &mut self,
+        items: impl Iterator<Item = &'a Expr>,
+        literal: NodeId,
+    ) -> Type {
+        items.fold(Type::Never, |element, item| {
+            self.collection_item(item, element, literal)
+        })
+    }
+
+    fn collection_item(&mut self, item: &Expr, element: Type, literal: NodeId) -> Type {
+        let ty = self.expression(item);
+        self.check_owned_input(item, &ty);
+        let diagnostics = self.result.diagnostics.len();
+        let element = self.join_types(&element, &ty, &item.span);
+        // A later expected type can validate fresh literal members individually.
+        let errors = self.result.diagnostics.split_off(diagnostics);
+        if !errors.is_empty() {
+            self.literal_inference_errors
+                .entry(literal)
+                .or_default()
+                .extend(errors);
         }
         element
     }
@@ -652,6 +697,10 @@ impl Checker {
     fn index(&mut self, expression: &Expr, value: &Expr, index: &Expr, read: bool) -> Type {
         let ty = self.place_type(value);
         let index_ty = self.expression(index);
+        if self.environment.row_changes.is_some() {
+            views::recheck_row_place(self, value);
+            views::record_row_index(self, value, index, &expression.span);
+        }
         if read {
             self.access(expression, Ownership::Ref);
         }
@@ -747,6 +796,14 @@ impl Checker {
             return Type::Unknown;
         };
         let mut function = *function;
+        if self.has_views {
+            views::record_call(self, callee, arguments);
+            if matches!(&callee.kind, ExprKind::Name(n) if n == "$mut_list_len$")
+                && let Some(list) = arguments.first()
+            {
+                self.access(&list.value, Ownership::Mut);
+            }
+        }
         let starts_thread = function.call_contracts.contains(call_contracts::THREAD);
         let joins_thread = function.call_contracts.contains(call_contracts::JOIN);
         let forwarding_lifecycle = self
@@ -869,36 +926,14 @@ impl Checker {
             })
         {
             let receiver = parameters.remove(0);
+            if self.has_views && self.emit {
+                views::record_receiver(self, callee, value, receiver.mode);
+            }
             let actual = self.place_type(value);
             self.infer_arguments(&receiver.ty, &actual, &mut substitutions);
             self.borrow_argument(value, receiver.mode, call_identity);
         }
-        let defaults = canonical
-            .as_ref()
-            .and_then(|name| self.definitions.get(name))
-            .map(|definition| match &definition.kind {
-                DefinitionKind::Function(function) => function
-                    .parameters
-                    .iter()
-                    .filter(|parameter| parameter.default.is_some())
-                    .count(),
-                DefinitionKind::Class(class) => class
-                    .constructor
-                    .as_ref()
-                    .map(|constructor| {
-                        constructor
-                            .parameters
-                            .iter()
-                            .filter(|parameter| parameter.default.is_some())
-                            .count()
-                    })
-                    .unwrap_or(0),
-                _ => 0,
-            })
-            .unwrap_or(0);
-        if arguments.len() > parameters.len()
-            || arguments.len() < parameters.len().saturating_sub(defaults)
-        {
+        if arguments.len() > parameters.len() {
             self.error(
                 "P101",
                 format!(
@@ -990,6 +1025,47 @@ impl Checker {
                 );
             }
         }
+        if !arguments.is_empty() {
+            views::recheck_row_operands(
+                self,
+                std::iter::once(callee).chain(
+                    arguments
+                        .iter()
+                        .filter(|a| a.mode != Ownership::Take)
+                        .map(|a| &a.value),
+                ),
+            );
+        }
+        if assigned.len() < parameters.len() {
+            let declaration = canonical
+                .as_ref()
+                .and_then(|name| self.definitions.get(name))
+                .and_then(|d| match &d.kind {
+                    DefinitionKind::Function(f) => Some(f),
+                    DefinitionKind::Class(c) => c.constructor.as_ref(),
+                    _ => None,
+                });
+            let missing = parameters
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| {
+                    !assigned.contains(i)
+                        && !declaration.is_some_and(|f| {
+                            f.parameters
+                                .iter()
+                                .any(|formal| formal.name == p.name && formal.default.is_some())
+                        })
+                })
+                .map(|(_, p)| p.name.clone())
+                .collect::<Vec<_>>();
+            for name in missing {
+                self.error(
+                    "P101",
+                    format!("Missing required parameter `{name}`."),
+                    &expression.span,
+                );
+            }
+        }
         for parameter in &function.type_parameters {
             if !substitutions.contains_key(parameter) {
                 self.error(
@@ -998,6 +1074,16 @@ impl Checker {
                     &expression.span,
                 );
             }
+        }
+        if self.has_views {
+            views::check_storage_contracts(self, callee, &function, &substitutions, arguments);
+            views::record_widget_borrows(
+                self,
+                callee,
+                canonical.as_deref(),
+                &function,
+                call_identity,
+            );
         }
         for contract in &function.call_contracts {
             self.check_builtin_bounds(
@@ -1124,6 +1210,11 @@ impl Checker {
                     .and_then(|environment| environment.get(local))
                     .cloned()
             {
+                if mode != Ownership::Ref
+                    && let Some(changes) = &mut self.environment.row_changes
+                {
+                    changes.insert(binding.place.clone());
+                }
                 if self.environment.loans.iter().any(|loan| {
                     loan.place.overlaps(&binding.place)
                         && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
@@ -1230,6 +1321,12 @@ impl Checker {
         };
         context.observed_uses.extend(effects.iter().cloned());
         let exported = context.exported;
+        let view = self.has_views
+            && context
+                .signature
+                .parameters
+                .first()
+                .is_some_and(|p| p.name == "$ui$");
         let forbidden = if exported || !context.signature.uses.is_empty() {
             effects
                 .difference(&context.signature.uses)
@@ -1239,6 +1336,14 @@ impl Checker {
             vec![]
         };
         for effect in forbidden {
+            if view {
+                self.error(
+                    "P619",
+                    format!("This action needs `{effect}`. Add `uses {effect}` to the view."),
+                    span,
+                );
+                continue;
+            }
             let message = if exported {
                 format!("Exported function must declare `uses {effect}`.")
             } else {
@@ -1283,8 +1388,13 @@ impl Checker {
         let mut result = Type::Never;
         let mut covered = BTreeSet::new();
         let mut wildcard = false;
+        let mut guards = views::GuardWrites::default();
         for arm in arms {
             self.environment = before.clone();
+            guards.enter(&arm.pattern.kind, &mut self.environment.row_changes);
+            if !matches!(arm.pattern.kind, PatternKind::Wildcard) {
+                views::recheck_row_place(self, value);
+            }
             self.environment.scopes.push(BTreeMap::new());
             self.bind_pattern(
                 &arm.pattern,
@@ -1302,6 +1412,14 @@ impl Checker {
             if let Some(guard) = &arm.guard {
                 let guard_ty = self.expression(guard);
                 self.expect(&Type::Bool, &guard_ty, guard);
+                guards.record(&arm.pattern.kind, &self.environment.row_changes);
+                // A successful guard runs before the arm copies its pattern bindings.
+                if !matches!(
+                    arm.pattern.kind,
+                    PatternKind::Wildcard | PatternKind::Literal(_)
+                ) {
+                    views::recheck_row_place(self, value);
+                }
             } else {
                 match &arm.pattern.kind {
                     PatternKind::Variant { name, .. } => {
@@ -1410,7 +1528,14 @@ impl Checker {
         {
             self.check_return(value, &outcome.ty);
         }
-        let context = self.context.take().unwrap();
+        let mut context = self.context.take().unwrap();
+        if self.has_views {
+            views::record_capture_dependencies(self, &mut context);
+            self.result.dependencies.insert(
+                format!("body:$lambda:{}", expression.id.0),
+                std::mem::take(&mut context.dependencies),
+            );
+        }
         if function.returns == Type::Unknown {
             function.returns = context.inferred_return.unwrap_or(outcome.ty);
         }

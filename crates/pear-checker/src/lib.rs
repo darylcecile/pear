@@ -9,9 +9,13 @@ mod ownership;
 mod refinement;
 mod resolver;
 mod statements;
+mod views;
 
 pub use macros::{expand_macros, is_test};
 pub use resolver::{load_modules, standard_module, standard_module_names};
+pub use views::{
+    internal as hidden_ui_operation, is_widget_function, lower_views, lowered_view_keyword,
+};
 
 use pear_core::{
     Diagnostic, Severity, Span,
@@ -100,6 +104,9 @@ struct Checker {
     contextual_literals: BTreeSet<NodeId>,
     trusted_modules: BTreeSet<String>,
     prelude_exports: BTreeMap<String, String>,
+    has_ui: bool,
+    has_views: bool,
+    view_calls: views::Calls,
 }
 
 pub fn check(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>) -> CheckedProgram {
@@ -150,9 +157,12 @@ impl Checker {
         let mut reused = BTreeSet::new();
         let mut previous_functions = BTreeMap::new();
         let builtin_bounds = pear_runtime::builtin_bounds();
-        let policy = BTreeSet::from([format!(
+        let mut policy = BTreeSet::from([format!(
             "source-stdlib-call-contracts-v4:{builtin_bounds:?}"
         )]);
+        if result.entry.program.has_views || result.modules.contains_key("std.ui") {
+            policy.insert("view-build-contracts-v1".into());
+        }
         if let Some((previous, keys)) = reuse.filter(|(previous, _)| {
             previous.is_ok() && previous.dependencies.get("checker:contracts") == Some(&policy)
         }) {
@@ -218,13 +228,37 @@ impl Checker {
             contextual_literals: BTreeSet::new(),
             trusted_modules,
             prelude_exports: BTreeMap::new(),
+            has_ui: false,
+            has_views: false,
+            view_calls: Default::default(),
         }
     }
 
     fn run(mut self) -> CheckedProgram {
-        if let Err(diagnostics) = expand_macros(&mut self.result.entry, &mut self.result.modules) {
+        if let Err(diagnostics) = expand_macros(&mut self.result.entry, &mut self.result.modules)
+            .and_then(|()| lower_views(&mut self.result.entry, &mut self.result.modules))
+        {
             self.result.diagnostics = diagnostics;
             return self.result;
+        }
+        self.has_ui = self.result.modules.contains_key("std.ui");
+        self.has_views = self.has_ui
+            && std::iter::once(&self.result.entry)
+                .chain(self.result.modules.values())
+                .any(views::uses_builders);
+        // Call-site provenance includes lexical binding identities, not reusable NodeIds.
+        if self.has_views {
+            self.reused.clear();
+            self.result.dependencies.remove("cache:reused");
+        }
+        if self.has_ui && !self.trusted_modules.contains("std.ui") {
+            self.trusted_modules.extend(
+                self.result
+                    .modules
+                    .iter()
+                    .filter(|(_, unit)| resolver::trusted_standard(unit))
+                    .map(|(name, _)| name.clone()),
+            );
         }
         let mut units = self.result.modules.clone();
         let entry_name = module_name(&self.result.entry);
@@ -300,6 +334,9 @@ impl Checker {
         }
         self.emit = true;
         self.check_units(&units);
+        if self.has_views {
+            views::check_purity(&mut self, &units);
+        }
         self.populate_linear_types();
         self.result.state_fields = self.state_fields.clone();
         self.result.fields = self
@@ -389,6 +426,9 @@ impl Checker {
     }
 
     fn symbol(&mut self, expression: &Expr, name: String) {
+        if self.has_ui && self.emit {
+            views::check_access(self, expression, &name);
+        }
         self.result.symbols.insert(expression.id, name);
     }
 
@@ -399,6 +439,9 @@ impl Checker {
     }
 
     fn canonical(&self, name: &str) -> Option<String> {
+        if matches!(name, "$list_len$" | "$mut_list_len$") {
+            return Some("len".into());
+        }
         let namespace = self.namespaces.get(&self.module);
         if let Some(resolved) = namespace.and_then(|namespace| namespace.names.get(name)) {
             return Some(resolved.clone());

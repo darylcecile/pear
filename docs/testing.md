@@ -54,17 +54,21 @@ Pear infers `fails` for private functions.
 For an exported test, import `AssertionError` and declare `fails AssertionError`.
 Other errors that leave the test also cause a failure.
 
+To test a window without a display, see [test a window](ui.md#test-a-window).
+
 ## Run the examples
 
 ```sh
 pear test examples/testing
 pear test examples/failing-tests/threshold.pr
 pear test examples/testing examples/failing-tests --json
+pear test examples/ui/accessibility.pr
 ```
 
 The [first example](../examples/testing/pass.pr) has two passing tests.
 The [second example](../examples/failing-tests/threshold.pr) fails on purpose.
-The last command reports two passes and one failure. It exits with code 4.
+The third command reports two passes and one failure. It exits with code 4.
+The last command tests a [headless window](../examples/ui/accessibility.pr).
 
 With no path, `pear test` uses the current directory.
 It selects `.pr` files in each specified directory, not its subdirectories.

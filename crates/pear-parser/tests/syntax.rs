@@ -44,6 +44,139 @@ fn round_trip(text: &str) -> String {
 }
 
 #[test]
+fn view_declarations_widget_calls_and_keyed_loops() {
+    let ast = program(
+        r#"
+export cached view Panel[T](mut items: List[T], content: View) uses IO, files.Read {
+  Column(gap: 12) {
+    for item at i in mut items by item.id { Row() { Text(item.name) } }
+    for by in items { content() }
+    if ready() { Text("ready") }
+  }
+}
+ui.draw(mut window, view { Panel(mut items) })
+"#,
+    );
+    let StmtKind::View(view) = &ast.statements[0].kind else {
+        panic!()
+    };
+    assert!(view.cached && view.function.exported);
+    assert_eq!(view.function.type_parameters, ["T"]);
+    assert_eq!(view.function.uses, ["IO", "files.Read"]);
+    let StmtKind::Widget { call, children } =
+        &view.function.body.as_ref().unwrap().statements[0].kind
+    else {
+        panic!()
+    };
+    assert!(matches!(&call.kind, ExprKind::Call { .. }));
+    let StmtKind::ViewFor {
+        item,
+        index,
+        mutable,
+        key,
+        body,
+        ..
+    } = &children.statements[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(item, "item");
+    assert_eq!(index.as_deref(), Some("i"));
+    assert!(*mutable && key.is_some());
+    assert!(matches!(body.statements[0].kind, StmtKind::Widget { .. }));
+    assert!(matches!(children.statements[1].kind, StmtKind::For { .. }));
+    assert!(matches!(children.statements[2].kind, StmtKind::If { .. }));
+    let StmtKind::Expression(Expr {
+        kind: ExprKind::Call { arguments, .. },
+        ..
+    }) = &ast.statements[1].kind
+    else {
+        panic!()
+    };
+    assert!(matches!(arguments[1].value.kind, ExprKind::ViewBlock(_)));
+}
+
+#[test]
+fn view_words_remain_identifiers_at_old_grammar_boundaries() {
+    let source = r#"
+fn view(at: Bool, by: Bool, cached: Bool) { return by }
+var view = true
+view = by(at: view, by: cached)
+cached.view = view(cached: at, view: by)
+if cached and not view { by() }
+while view { break }
+repeat view { log(at) }
+for by in view { log(by) }
+match view { _ => cached }
+provide E = view { at() }
+cached
+view
+{"existing": 1}
+view()
+{}
+"#;
+    let printed = round_trip(source);
+    assert!(printed.contains("if cached and not view {"));
+    assert!(printed.contains("view = by(at: view, by: cached)"));
+    assert!(printed.contains("view()\n{}"));
+}
+
+#[test]
+fn view_formatting_preserves_comments_boundaries_and_contextual_spacing() {
+    let printed = round_trip(
+        r#"export cached view Rows[T](mut view:List[T]) uses IO {
+        kit.Column(style: Style() with {gap:2}) { // heading
+            for by at at in mut view by (by.id,at) { Row() { Text(by) } }
+            for at in view by [at] { /* row */ Text(at) }
+            if ready()
+              { match view { _ => Row() { Text("ready") } } }
+            Button("click",on_click:fn(){ let by = style[at]; log(by) })
+        }
+        Row()
+        {"independent map":1}
+    }
+    ui.draw(mut window,view { Rows(mut view) })
+    by(1)
+    by[at]"#,
+    );
+    assert!(printed.contains("for by at at in mut view by (by.id, at) {"));
+    assert!(printed.contains("for at in view by [at] {"));
+    assert!(printed.contains("// heading"));
+    assert!(printed.contains("/* row */"));
+    assert!(printed.contains("Row()\n  { \"independent map\": 1 }"));
+    assert!(printed.ends_with("by(1)\nby[at]\n"));
+}
+
+#[test]
+fn misplaced_widget_blocks_explain_where_to_put_them() {
+    for text in [
+        "Row() { Text(1) }",
+        "view X() { let x = Row() { Text(1) } }",
+        "view X() { wrap(Row() { Text(1) }) }",
+        "view X() { if (Row() { Text(1) }) { Text(2) } }",
+        "view X() { if ready() { Text(1) } { Text(2) } }",
+        "view X() { if ready(view { Row() { Text(1) } }) { } }",
+        "view X() { Button(on_click: fn() { Row() { Text(1) } }) }",
+        "view X() { Button(on_click: fn() { ui.draw(mut w, view { Row() {} }) }) }",
+        "view X() { Row()\n{ Text(1) } }",
+    ] {
+        let err = parse(&SourceFile::new("bad.pr", text)).unwrap_err();
+        assert!(err[0].message.contains("child block"), "{text}: {err:?}");
+    }
+    for text in [
+        "view X() -> Unit {}",
+        "view X()",
+        "view X() fails Error {}",
+        "for x in mut xs {}",
+        "view X() { for (first, second) at i in pairs {} }",
+        "view X() { for obj.field in mut xs {} }",
+    ] {
+        assert!(parse(&SourceFile::new("bad.pr", text)).is_err(), "{text}");
+    }
+    round_trip("view V() { if ready() {} {\"map\":1}\nText(\"ok\") }");
+}
+
+#[test]
 fn function_types_preserve_nested_signatures_and_ownership() {
     round_trip(
         "type Transform[T,R]=fn(T)->R\nfn apply(f:fn(mut Int,take String)->Nat uses IO fails Problem,n:Nat) {}",
