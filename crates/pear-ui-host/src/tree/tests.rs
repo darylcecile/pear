@@ -520,6 +520,28 @@ fn the_deepest_tree_fits_a_small_stack() {
 
 /// Prints the median and the 95th percentile of each kind of frame:
 /// `cargo test --release -p pear-ui-host --lib measures -- --ignored --nocapture`
+/// The system font of macOS has one design for text and one for display.
+#[test]
+#[cfg(target_os = "macos")]
+fn small_text_uses_the_text_design_at_every_scale() {
+    let coords = |size: f32, scale: f32| {
+        let style = Style {
+            text_size: Some(size),
+            ..Style::default()
+        };
+        let mut tree = Tree::new(400.0, 300.0, scale);
+        tree.commit(frame(text(1, "Text").style(style)));
+        let scene = tree.tick(Duration::ZERO).scene.expect("a first scene");
+        let run = scene.items.iter().find_map(|item| match &item.shape {
+            Shape::Glyphs(run) => Some(run.coords.clone()),
+            _ => None,
+        });
+        run.expect("glyphs")
+    };
+    assert_eq!(coords(14.0, 1.0), coords(14.0, 2.0));
+    assert_ne!(coords(14.0, 2.0), coords(28.0, 1.0));
+}
+
 #[test]
 #[ignore = "a measurement, for a release build"]
 fn measures_frames() {

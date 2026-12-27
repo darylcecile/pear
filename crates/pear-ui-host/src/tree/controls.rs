@@ -7,6 +7,8 @@ use crate::model::Token;
 use crate::scene::{Rect, Rgba};
 
 pub(super) const KNOB: f32 = 16.0;
+/// Space between the slider knob and its rail in the dark theme.
+const KNOB_GAP: f32 = 2.0;
 const RAIL: f32 = 4.0;
 /// Space between the switch and its knob.
 const INSET: f32 = 2.0;
@@ -81,31 +83,40 @@ fn switch(brush: &mut Brush, node: &Node, rect: Rect) {
 fn slider(brush: &mut Brush, node: &Node, focus: bool) {
     let area = node.inner();
     let middle = area.y + area.h / 2.0;
-    let travel = (area.w - KNOB).max(0.0) * node.level();
-    let rail = Rect {
-        x: area.x,
-        y: middle - RAIL / 2.0,
-        w: area.w,
-        h: RAIL,
-    };
-    let filled = Rect {
-        w: travel + KNOB / 2.0,
-        ..rail
-    };
-    brush.fill(rail, RAIL / 2.0, brush.theme.token(Token::Track));
-    brush.fill(filled, RAIL / 2.0, brush.theme.token(Token::Accent));
+    let hover = node.shown.now.hover;
     let knob = Rect {
-        x: area.x + travel,
+        x: area.x + (area.w - KNOB).max(0.0) * node.level(),
         y: middle - KNOB / 2.0,
         w: KNOB,
         h: KNOB,
     };
+    // A light knob is hard to see on the light accent of the dark theme, so the rail stops
+    // before it. In the light theme the knob has an outline and covers the rail.
+    let theme = brush.theme;
+    let (face, edge, gap) = if theme.dark {
+        let light = theme.token(Token::Text);
+        (light, light, KNOB_GAP)
+    } else {
+        let edge = mix(theme.outline(), theme.token(Token::Accent), hover);
+        (theme.token(Token::Raised), edge, -KNOB / 2.0)
+    };
+    let filled = Rect {
+        x: area.x,
+        y: middle - RAIL / 2.0,
+        w: knob.x - gap - area.x,
+        h: RAIL,
+    };
+    let after = knob.x + KNOB + gap;
+    let rest = Rect {
+        x: after,
+        w: area.x + area.w - after,
+        ..filled
+    };
+    brush.fill(rest, RAIL / 2.0, brush.theme.token(Token::Track));
+    brush.fill(filled, RAIL / 2.0, accent(brush, hover));
     if focus {
         brush.ring(knob, KNOB / 2.0);
     }
-    let accent = brush.theme.token(Token::Accent);
-    let edge = mix(brush.theme.outline(), accent, node.shown.now.hover);
-    let face = brush.theme.token(Token::Raised);
     brush.frame(knob, KNOB / 2.0, face, 1.0, edge);
 }
 
