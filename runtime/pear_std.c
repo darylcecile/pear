@@ -3,7 +3,13 @@
 enum { JSON_MAX_DEPTH = 128 };
 
 typedef struct Buffer { char *bytes; size_t size, capacity; } Buffer;
+typedef struct Builder { Text *storage; size_t size, capacity; } Builder;
 typedef struct Secret { size_t size, label_size; char text[]; } Secret;
+typedef struct StdoutWriter {
+    char *bytes;
+    size_t size, capacity;
+    int finished, failed;
+} StdoutWriter;
 
 static int buffer_append(PearContext *c, Buffer *b, const char *data, size_t n) {
     if (n > b->capacity - b->size) {
@@ -206,7 +212,7 @@ static PearValue *env_call(PearContext *c, const char *op, size_t count, PearVal
 static PearValue *builder_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     if (!strcmp(op, "create")) {
         if (!arity(c, count, 0)) return NULL;
-        Buffer *buffer = allocate(c, 1, sizeof(*buffer));
+        Builder *buffer = allocate(c, 1, sizeof(*buffer));
         PearValue *value = buffer ? resource_value(c, RESOURCE_BUILDER) : NULL;
         if (!value) { free(buffer); return NULL; }
         value->as.resource->state = buffer;
@@ -216,15 +222,64 @@ static PearValue *builder_call(PearContext *c, const char *op, size_t count, Pea
     if (!arity(c, count, append ? 2 : 1)) return NULL;
     Resource *resource = get_resource(c, args[0], RESOURCE_BUILDER);
     if (!resource) return NULL;
-    Buffer *buffer = resource->state;
+    Builder *buffer = resource->state;
     if (append) {
-        if (!mutable(c, args[0]) || !require(c, args[1], text ? PEAR_STRING : PEAR_BYTES) ||
-            !buffer_append(c, buffer, args[1]->as.text.bytes, args[1]->as.text.size)) return NULL;
+        if (!mutable(c, args[0]) || !require(c, args[1], text ? PEAR_STRING : PEAR_BYTES)) return NULL;
+        size_t size = args[1]->as.text.size;
+        if (buffer->size == SIZE_MAX || size > SIZE_MAX - buffer->size - 1) {
+            pear_fail(c, "buffer too large");
+            return NULL;
+        }
+        size_t needed = buffer->size + size;
+        if (needed > buffer->capacity) {
+            size_t capacity = buffer->capacity ? buffer->capacity : 64;
+            while (capacity < needed) {
+                if (capacity > SIZE_MAX / 2) { capacity = needed; break; }
+                capacity *= 2;
+            }
+            if (capacity > SIZE_MAX - sizeof(Text) - 1) { pear_fail(c, "buffer too large"); return NULL; }
+            Text *storage = malloc(sizeof(Text) + capacity + 1);
+            if (!storage) { pear_fail(c, "out of memory"); return NULL; }
+            atomic_init(&storage->references, 1);
+            atomic_init(&storage->characters, NULL);
+            if (buffer->storage) {
+                memcpy(storage->bytes, buffer->storage->bytes, buffer->size + 1);
+                free(buffer->storage);
+            } else storage->bytes[0] = 0;
+            buffer->storage = storage;
+            buffer->capacity = capacity;
+        }
+        if (size) memcpy(buffer->storage->bytes + buffer->size, args[1]->as.text.bytes, size);
+        buffer->size = needed;
+        if (buffer->storage) buffer->storage->bytes[buffer->size] = 0;
         return primitive_value(c, pear_unit());
     }
-    if (!strcmp(op, "to_bytes")) return primitive_value(c, pear_bytes((const uint8_t *)buffer->bytes, buffer->size));
+    if (!strcmp(op, "to_bytes"))
+        return primitive_value(c, pear_bytes((const uint8_t *)(buffer->storage ? buffer->storage->bytes : NULL), buffer->size));
+    if (!strcmp(op, "drain_bytes")) {
+        if (!mutable(c, args[0])) return NULL;
+        if (buffer->size <= 1) {
+            PearValue *bytes = pear_bytes((const uint8_t *)(buffer->storage ? buffer->storage->bytes : NULL), buffer->size);
+            if (!bytes) return primitive_value(c, NULL);
+            buffer->size = 0;
+            if (buffer->storage) buffer->storage->bytes[0] = 0;
+            return primitive_value(c, bytes);
+        }
+        PearValue *bytes = value_new(PEAR_BYTES);
+        if (!bytes) return primitive_value(c, NULL);
+        bytes->as.text.bytes = buffer->storage->bytes;
+        bytes->as.text.storage = buffer->storage;
+        bytes->as.text.size = buffer->size;
+        bytes->as.text.count = buffer->size;
+        bytes->as.text.partial = 0;
+        buffer->storage = NULL;
+        buffer->size = 0;
+        buffer->capacity = 0;
+        return primitive_value(c, bytes);
+    }
     if (strcmp(op, "to_text")) { pear_fail(c, "unknown Builder operation"); return NULL; }
-    return text_result(c, buffer->bytes, buffer->size, "std.data.DataError", "bytes are not valid UTF-8");
+    return text_result(c, buffer->storage ? buffer->storage->bytes : NULL, buffer->size,
+        "std.data.DataError", "bytes are not valid UTF-8");
 }
 
 /* A std.json Value is the ordinary Pear value tree. Its opaque type guarantees the shape. */
@@ -295,7 +350,10 @@ static const char *json_kind(const PearValue *v) {
         default: return "map";
     }
 }
+#include "pear_document.c"
 static PearValue *json_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    if (!strncmp(op, "doc_", 4) || !strncmp(op, "parser_", 7))
+        return document_call(c, op, count, args);
     const char *type = "std.json.JsonError";
     int member = !strcmp(op, "field") || !strcmp(op, "item");
     if (!strcmp(op, "null")) return arity(c, count, 0) ? primitive_value(c, pear_unit()) : NULL;
@@ -362,6 +420,91 @@ static PearValue *json_call(PearContext *c, const char *op, size_t count, PearVa
     pear_fail(c, "unknown JSON operation"); return NULL;
 }
 
+static int stdout_writer_flush_locked(PearContext *c, StdoutWriter *writer) {
+    Shared *shared = c->shared;
+    errno = 0;
+    int descriptor = fileno(shared->output);
+    int failed = fflush(shared->output) || descriptor < 0;
+    int code = errno;
+    size_t offset = 0;
+    while (!failed && offset < writer->size) {
+        ssize_t wrote = write(descriptor, writer->bytes + offset, writer->size - offset);
+        if (wrote > 0) offset += (size_t)wrote;
+        else if (wrote < 0 && errno == EINTR) continue;
+        else { failed = 1; code = errno; }
+    }
+    if (!failed && fflush(shared->output)) { failed = 1; code = errno; }
+    if (failed) {
+        clearerr(shared->output);
+        writer->failed = 1;
+        writer->size = 0;
+        errno = code;
+        return 0;
+    }
+    writer->size = 0;
+    return 1;
+}
+
+static PearValue *stdout_writer_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    const char *type = "std.cli.CliError";
+    if (!strcmp(op, "stdout_writer")) {
+        if (!arity(c, count, 1)) return NULL;
+        uint64_t limit = pear_as_nat(c, args[0]);
+        if (pear_context_failed(c)) return NULL;
+        if (!limit || limit > STD_MAX_CHUNK)
+            return error_result(c, type, "stdout buffer limit must be from 1 through 16777216");
+        StdoutWriter *writer = allocate(c, 1, sizeof(*writer));
+        if (!writer) return NULL;
+        writer->bytes = allocate(c, (size_t)limit, 1);
+        if (!writer->bytes) { free(writer); return NULL; }
+        writer->capacity = (size_t)limit;
+        PearValue *value = resource_value(c, RESOURCE_STDOUT_WRITER);
+        if (!value) { free(writer->bytes); free(writer); return NULL; }
+        value->as.resource->state = writer;
+        return primitive_result(c, 1, value);
+    }
+
+    int writing = !strcmp(op, "write_all");
+    if (!arity(c, count, writing ? 2 : 1) || !mutable(c, args[0])) return NULL;
+    Resource *resource = get_resource(c, args[0], RESOURCE_STDOUT_WRITER);
+    if (!resource) return NULL;
+    StdoutWriter *writer = resource->state;
+    if (!writer) return error_result(c, type, "stdout writer is unavailable");
+    if (writer->failed) return error_result(c, type, "stdout writer failed after a partial output");
+    if (writer->finished) return error_result(c, type, "stdout writer is finished");
+    if (writing && !require(c, args[1], PEAR_BYTES)) return NULL;
+
+    Shared *shared = c->shared;
+    mutex_lock(&shared->mutex);
+    if (writing) {
+        const char *data = args[1]->as.text.bytes;
+        size_t remaining = args[1]->as.text.size;
+        while (remaining) {
+            size_t available = writer->capacity - writer->size;
+            size_t chunk = remaining < available ? remaining : available;
+            memcpy(writer->bytes + writer->size, data, chunk);
+            writer->size += chunk;
+            data += chunk;
+            remaining -= chunk;
+            if (writer->size == writer->capacity && !stdout_writer_flush_locked(c, writer)) {
+                int code = errno;
+                mutex_unlock(&shared->mutex);
+                return error_result(c, type, code ? strerror(code) : "stdout write failed");
+            }
+        }
+        mutex_unlock(&shared->mutex);
+        return primitive_result(c, 1, pear_unit());
+    }
+
+    int success = stdout_writer_flush_locked(c, writer);
+    int code = errno;
+    mutex_unlock(&shared->mutex);
+    if (!success) return error_result(c, type, code ? strerror(code) : "stdout write failed");
+    if (!strcmp(op, "finish")) writer->finished = 1;
+    else if (strcmp(op, "flush")) return error_result(c, type, "unknown stdout writer operation");
+    return primitive_result(c, 1, pear_unit());
+}
+
 #if !defined(__wasm__)
 /* Streams bypass effect dispatch, so they must not open while Files is replaced or recorded. */
 static int native_files(PearContext *c) {
@@ -406,9 +549,13 @@ static PearValue *stream_read_line(PearContext *c, FILE *file, const char *type)
 }
 #endif
 static PearValue *stream_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
-    const char *type = "std.files.FileError";
-    int pair = !strcmp(op, "read") || !strcmp(op, "write");
-    if (!arity(c, count, pair ? 2 : 1)) return NULL;
+    int stdout_operation = !strcmp(op, "stdout_writer") || !strcmp(op, "write_all") ||
+        !strcmp(op, "flush") || !strcmp(op, "finish");
+    const char *type = stdout_operation ? "std.cli.CliError" : "std.files.FileError";
+    int pair = !strcmp(op, "read") || !strcmp(op, "write") || !strcmp(op, "write_all");
+    size_t expected = !strcmp(op, "stdout_writer") ? 1 : pair ? 2 : 1;
+    if (!arity(c, count, expected)) return NULL;
+    if (stdout_operation) return stdout_writer_call(c, op, count, args);
 #if defined(__wasm__)
     (void)args;
     return error_result(c, type, "capability unavailable: WebAssembly filesystem");
@@ -449,10 +596,13 @@ static PearValue *stream_call(PearContext *c, const char *op, size_t count, Pear
 }
 static void std_resource_drop(Resource *resource) {
     if (!resource->state) return;
+    if (resource->kind == RESOURCE_DOCUMENT) { document_free(resource->state); return; }
+    if (resource->kind == RESOURCE_JSON_PARSER) { document_parser_free(resource->state); return; }
 #if !defined(__wasm__)
     if (resource->kind == RESOURCE_READER || resource->kind == RESOURCE_WRITER) { fclose(resource->state); return; }
 #endif
     if (resource->kind == RESOURCE_SECRET) secret_wipe(resource->state);
-    if (resource->kind == RESOURCE_BUILDER) free(((Buffer *)resource->state)->bytes);
+    if (resource->kind == RESOURCE_BUILDER) free(((Builder *)resource->state)->storage);
+    if (resource->kind == RESOURCE_STDOUT_WRITER) free(((StdoutWriter *)resource->state)->bytes);
     free(resource->state);
 }

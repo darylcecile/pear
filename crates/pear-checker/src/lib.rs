@@ -519,7 +519,10 @@ impl Checker {
                     } else {
                         name.starts_with("std.")
                             && !name.ends_with("Error")
-                            && !matches!(name.as_str(), "std.secret.Secret" | "std.json.Value")
+                            && !matches!(
+                                name.as_str(),
+                                "std.secret.Secret" | "std.json.Value" | "std.json.Cursor"
+                            )
                             || arguments
                                 .iter()
                                 .any(|argument| visit(checker, argument, destructors, visiting))

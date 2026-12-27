@@ -110,7 +110,7 @@ struct PearValue {
         double floating;
         /* storage is NULL for static text of at most one byte, and for the
            characters pear_index lends out, whose bytes are in scalar. */
-        struct { char *bytes; size_t size, count; Text *storage; char scalar[8]; } text;
+        struct { char *bytes; size_t size, count; Text *storage; char scalar[8]; unsigned partial; } text;
         struct { PearValue **items, **keys; size_t count, capacity; Index *index; } sequence;
         struct {
             char *name;
@@ -121,6 +121,7 @@ struct PearValue {
             Shared *owner_shared;
         } object;
         struct { int ok; PearValue *value; } result;
+        struct { uint64_t identity, generation; size_t node; } cursor;
         struct { char *name; PearValue **captures; unsigned char *borrowed; size_t count; } function;
         Resource *resource;
         Task *task;
@@ -173,6 +174,9 @@ struct PearContext {
     PearProviderScope *providers;
     PearTaskGroup *groups;
     PearTaskGroup *parent_group;
+    PearContext *batch_parent;
+    atomic_int *batch_cancel;
+    unsigned batch_isolated;
     unsigned explicit_copy;
     unsigned cleanup_depth;
     unsigned cancellation_fault;
@@ -180,6 +184,7 @@ struct PearContext {
     int exit_code;
     char *input;
     size_t input_start, input_end, input_capacity;
+    PearFrame *spare_frame;
 #if !defined(__wasm__)
     NativeLibrary *libraries;
 #endif
@@ -190,8 +195,9 @@ struct PearFrame {
     size_t count, capacity;
     PearValue *local[8];
 };
-enum ResourceKind { RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX, RESOURCE_WINDOW,
-    RESOURCE_SECRET, RESOURCE_BUILDER, RESOURCE_READER, RESOURCE_WRITER };
+enum ResourceKind { RESOURCE_BATCH_POOL, RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX, RESOURCE_WINDOW,
+    RESOURCE_PACKED_INTS, RESOURCE_PACKED_NATS,
+    RESOURCE_SECRET, RESOURCE_STDOUT_WRITER, RESOURCE_BUILDER, RESOURCE_READER, RESOURCE_WRITER, RESOURCE_DOCUMENT, RESOURCE_JSON_PARSER };
 struct Resource {
     atomic_size_t references;
     enum ResourceKind kind;
@@ -240,6 +246,7 @@ struct PearTaskGroup {
 static int secret_equal(const Resource *a, const Resource *b);
 static const char *secret_label(const Resource *resource, size_t *size);
 static void std_resource_drop(Resource *resource);
+static void batch_pool_drop(Resource *resource);
 
 static char *copy_string(const char *data, size_t n) {
     if (n == SIZE_MAX || (!data && n)) return NULL;
@@ -366,11 +373,14 @@ static PearValue *text_copy(PearTag tag, const char *data, size_t size, size_t c
 }
 static PearValue *text_share(PearTag tag, const PearValue *from, size_t count) {
     Text *storage = from->as.text.storage;
-    if (!storage) return text_copy(tag, from->as.text.bytes, from->as.text.size, count);
+    /* A String needs its own NUL terminator and character cache for this exact range. */
+    if (!storage || (tag == PEAR_STRING && from->as.text.partial))
+        return text_copy(tag, from->as.text.bytes, from->as.text.size, count);
     PearValue *v = value_new(tag);
     if (!v) return NULL;
     atomic_fetch_add_explicit(&storage->references, 1, memory_order_relaxed);
-    v->as.text.bytes = storage->bytes; v->as.text.storage = storage;
+    v->as.text.bytes = from->as.text.bytes; v->as.text.storage = storage;
+    v->as.text.partial = from->as.text.partial;
     v->as.text.size = from->as.text.size; v->as.text.count = count;
     return v;
 }
@@ -521,6 +531,7 @@ void pear_context_free(PearContext *c) {
         mutex_free(&s->mutex); free(s);
     }
     free(c->input);
+    free(c->spare_frame);
 #if !defined(__wasm__)
     while (c->libraries) {
         NativeLibrary *library = c->libraries;
@@ -532,7 +543,9 @@ void pear_context_free(PearContext *c) {
     free(c);
 }
 PearFrame *pear_frame_new(PearContext *c) {
-    PearFrame *f = malloc(sizeof(*f));
+    PearFrame *f = c ? c->spare_frame : NULL;
+    if (f) c->spare_frame = NULL;
+    else f = malloc(sizeof(*f));
     if (!f) { pear_fail(c, "out of memory"); return NULL; }
     f->context = c; f->values = f->local; f->count = 0; f->capacity = sizeof(f->local) / sizeof(*f->local);
     return f;
@@ -566,7 +579,9 @@ void pear_frame_free(PearFrame *f) {
     if (!f) return;
     while (f->count) pear_drop(f->context, f->values[--f->count]);
     if (f->values != f->local) free(f->values);
-    free(f);
+    /* Only recycle empty metadata, never owners or an oversized spill array. */
+    if (f->context && !f->context->spare_frame) f->context->spare_frame = f;
+    else free(f);
 }
 static void shape_drop(Shape *shape) { if (shape && release(&shape->references)) free(shape); }
 static Shape *shape_of(const PearValue *v) {
@@ -594,6 +609,7 @@ void pear_drop(PearContext *c, PearValue *v) {
                 unsigned saved_cancellation = cleanup ? cleanup->cancellation_fault : 0;
                 if (cleanup) { memcpy(saved, cleanup->error, sizeof(saved)); cleanup->error[0] = 0; ++cleanup->cleanup_depth; }
                 v->as.object.destructor(cleanup, v);
+                free(fallback.spare_frame);
                 if (cleanup) {
                     --cleanup->cleanup_depth;
                     if (saved[0]) { memcpy(cleanup->error, saved, sizeof(saved)); cleanup->cancellation_fault = saved_cancellation; }
@@ -672,6 +688,9 @@ static void hash_value(uint64_t s[4], const PearValue *v) {
             for (size_t i = 0; i < v->as.object.count; ++i) hash_value(s, v->as.object.fields[i]);
             break;
         case PEAR_RESULT: hash_word(s, (uint64_t)v->as.result.ok); hash_value(s, v->as.result.value); break;
+        case PEAR_JSON_CURSOR:
+            hash_word(s, v->as.cursor.identity); hash_word(s, v->as.cursor.generation);
+            hash_word(s, v->as.cursor.node); break;
         default: break;
     }
 }
@@ -951,7 +970,7 @@ static PearValue *clone_value(PearContext *c, const PearValue *v, unsigned froze
     PearValue *copy = NULL;
     frozen |= v->frozen;
     switch (v->tag) {
-        case PEAR_UNIT: case PEAR_BOOL: case PEAR_INT: case PEAR_NAT: case PEAR_FLOAT:
+        case PEAR_UNIT: case PEAR_BOOL: case PEAR_INT: case PEAR_NAT: case PEAR_FLOAT: case PEAR_JSON_CURSOR:
             copy = value_new(v->tag);
             if (copy) copy->as = v->as;
             break;
@@ -1249,6 +1268,9 @@ int pear_equal(const PearValue *a, const PearValue *b) {
                 if (strcmp(a->as.object.names[i], b->as.object.names[i]) || !pear_equal(a->as.object.fields[i], b->as.object.fields[i])) return 0;
             return 1;
         case PEAR_RESULT: return a->as.result.ok == b->as.result.ok && pear_equal(a->as.result.value, b->as.result.value);
+        case PEAR_JSON_CURSOR:
+            return a->as.cursor.identity == b->as.cursor.identity &&
+                a->as.cursor.generation == b->as.cursor.generation && a->as.cursor.node == b->as.cursor.node;
         case PEAR_RESOURCE:
             if (a->as.resource->kind == RESOURCE_SECRET && b->as.resource->kind == RESOURCE_SECRET)
                 return secret_equal(a->as.resource, b->as.resource);
@@ -1489,6 +1511,11 @@ int pear_ready(PearContext *c) {
 }
 
 void pear_global_set(PearContext *c, const char *name, PearValue *owned) {
+    if (c->batch_isolated) {
+        pear_drop(c, owned);
+        pear_fail(c, "batch callbacks cannot access globals");
+        return;
+    }
     Shared *s = c->shared;
     mutex_lock(&s->mutex);
     Global *g = s->globals;
@@ -1508,6 +1535,7 @@ void pear_global_set(PearContext *c, const char *name, PearValue *owned) {
     if (old != owned || !g) pear_drop(c, old);
 }
 void pear_global_borrow(PearContext *c, const char *name, PearValue *borrowed) {
+    if (c->batch_isolated) { pear_fail(c, "batch callbacks cannot access globals"); return; }
     if (!borrowed) { pear_fail(c, "cannot bind a missing borrow"); return; }
     Shared *s = c->shared;
     mutex_lock(&s->mutex);
@@ -1530,6 +1558,7 @@ void pear_global_borrow(PearContext *c, const char *name, PearValue *borrowed) {
     mutex_unlock(&s->mutex); pear_drop(c, old);
 }
 static PearValue *global_get(PearContext *c, const char *name, int take) {
+    if (c->batch_isolated) { pear_fail(c, "batch callbacks cannot access globals"); return NULL; }
     Shared *s = c->shared;
     mutex_lock(&s->mutex);
     Global **link = &s->globals;
@@ -1753,8 +1782,10 @@ static PearValue *resource_value(PearContext *c, enum ResourceKind kind) {
     atomic_init(&r->references, 1); mutex_init(&r->mutex); r->kind = kind; r->descriptor = -1;
     v->as.resource = r; return v;
 }
+static void packed_drop(void *state);
 static void resource_drop(PearContext *c, Resource *r) {
     if (!r || atomic_fetch_sub(&r->references, 1) != 1) return;
+    if (r->kind == RESOURCE_BATCH_POOL) batch_pool_drop(r);
 #if !defined(__wasm__)
     if (r->kind == RESOURCE_SOCKET && r->descriptor >= 0) close(r->descriptor);
 #endif
@@ -1772,7 +1803,8 @@ static void resource_drop(PearContext *c, Resource *r) {
         }
     }
 #endif
-    std_resource_drop(r);
+    if (r->kind == RESOURCE_PACKED_INTS || r->kind == RESOURCE_PACKED_NATS) packed_drop(r->state);
+    else std_resource_drop(r);
     pear_drop(c, r->value); free(r->used); free(r->regex); mutex_free(&r->mutex); free(r);
 }
 static Resource *get_resource(PearContext *c, const PearValue *v, enum ResourceKind kind) {
@@ -2063,19 +2095,25 @@ static int typed_accepts(PearContext *c, const PearValue *v, const PearType *t, 
     if (t->kind == PEAR_TYPE_RESOURCE) {
         if (!t->name) return 0;
         switch (v->as.resource->kind) {
+            case RESOURCE_BATCH_POOL: return !strcmp(t->name, "std.concurrency.Pool");
             case RESOURCE_REPLAY: return !strcmp(t->name, "Replay");
             case RESOURCE_ITERATOR: return !strcmp(t->name, "std.data.Iterator");
+            case RESOURCE_PACKED_INTS: return !strcmp(t->name, "std.data.PackedInts");
+            case RESOURCE_PACKED_NATS: return !strcmp(t->name, "std.data.PackedNats");
             case RESOURCE_LOCK: return !strcmp(t->name, "std.concurrency.Lock");
             case RESOURCE_SOCKET: return !strcmp(t->name, "std.net.Socket");
             case RESOURCE_WINDOW: return !strcmp(t->name, "std.desktop.Window");
             case RESOURCE_REGEX: return !strcmp(t->name, "std.regex.Regex");
             case RESOURCE_SECRET: return !strcmp(t->name, "std.secret.Secret");
+            case RESOURCE_STDOUT_WRITER: return !strcmp(t->name, "std.stream.StdoutWriter");
             case RESOURCE_BUILDER: return !strcmp(t->name, "std.builder.Builder");
             case RESOURCE_READER: return !strcmp(t->name, "std.stream.Reader");
             case RESOURCE_WRITER: return !strcmp(t->name, "std.stream.Writer");
+            case RESOURCE_DOCUMENT: return !strcmp(t->name, "std.json.Document");
+            case RESOURCE_JSON_PARSER: return !strcmp(t->name, "std.json.Parser");
         }
     }
-    return t->kind == PEAR_TYPE_FUNCTION || t->kind == PEAR_TYPE_TASK;
+    return t->kind == PEAR_TYPE_FUNCTION || t->kind == PEAR_TYPE_TASK || t->kind == PEAR_TYPE_JSON_CURSOR;
 }
 /* Shape validation precedes construction. No destructor is attached to an
  * unvalidated object; refinement probes never attach user destructors. */
@@ -2455,6 +2493,9 @@ static PearContext *child_context(PearContext *parent, PearTaskGroup *group) {
     PearContext *c = allocate(parent, 1, sizeof(*c));
     if (!c) return NULL;
     c->shared = parent->shared; atomic_fetch_add(&c->shared->references, 1); c->parent_group = group;
+    c->batch_parent = parent->batch_parent;
+    c->batch_cancel = parent->batch_cancel;
+    c->batch_isolated = parent->batch_isolated;
     size_t count = 0;
     for (PearProviderScope *s = parent->providers; s; s = s->previous) ++count;
     PearProviderScope **scopes = allocate(parent, count, sizeof(*scopes));
@@ -2475,6 +2516,8 @@ PearTaskGroup *pear_scope_enter(PearContext *c) {
 }
 int pear_cancelled(PearContext *c) {
     if (!c || c->cleanup_depth) return 0;
+    if (c->batch_cancel && atomic_load(c->batch_cancel)) return 1;
+    if (c->batch_parent && pear_cancelled(c->batch_parent)) return 1;
     if (c->parent_group && atomic_load(&c->parent_group->cancelled)) return 1;
     for (PearTaskGroup *g = c->groups; g; g = g->previous) if (atomic_load(&g->cancelled)) return 1;
     return 0;
@@ -2550,6 +2593,10 @@ PearValue *pear_spawn(PearContext *c, PearTaskGroup *g, const char *name, size_t
     char *modes = NULL;
     resolve(c, name, &modes);
     size_t mode_count = modes ? strlen(modes) : 0;
+    if (c->batch_isolated) {
+        for (size_t i = 0; modes && i < argc && i < mode_count; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
+        free(modes); pear_fail(c, "batch callbacks cannot spawn tasks"); return NULL;
+    }
     if (!g || g->owner != c || g != c->groups || mode_count != argc) {
         for (size_t i = 0; modes && i < argc && i < mode_count; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
         free(modes); pear_fail(c, "spawn requires an active scope and registered parameter modes"); return NULL;
@@ -2754,6 +2801,7 @@ static void print_value(FILE *stream, const PearValue *v) {
             } else fputs("<resource>", stream);
             break;
         case PEAR_TASK: fputs("<task>", stream); break;
+        case PEAR_JSON_CURSOR: fputs("<json cursor>", stream); break;
     }
 }
 void pear_report_error(PearContext *c, const PearValue *payload) {
@@ -2952,7 +3000,23 @@ static int sort_items(PearContext *c, PearValue **items, size_t count) {
     if (!valid) pear_fail(c, "sort requires ordered elements");
     return valid;
 }
+#include "pear_packed.c"
 static PearValue *data_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
+    if (!strncmp(op, "packed_", 7)) return packed_call(c, op + 7, count, args);
+    if (!strcmp(op, "slice_bytes")) {
+        if (!arity(c, count, 3) || !require(c, args[0], PEAR_BYTES)) return NULL;
+        uint64_t begin = pear_as_nat(c, args[1]), length = pear_as_nat(c, args[2]);
+        if (pear_context_failed(c)) return NULL;
+        size_t size = args[0]->as.text.size;
+        if (begin > size || length > size - begin) return primitive_data_error(c, "byte slice out of bounds");
+        if (!length) return primitive_result(c, 1, pear_bytes(NULL, 0));
+        PearValue *slice = text_share(PEAR_BYTES, args[0], (size_t)length);
+        if (!slice) return primitive_value(c, NULL);
+        slice->as.text.bytes += begin;
+        slice->as.text.size = (size_t)length;
+        slice->as.text.partial |= length != size;
+        return primitive_result(c, 1, slice);
+    }
     if (!strcmp(op, "list") || !strcmp(op, "map") || !strcmp(op, "set")) {
         if (!arity(c, count, 0)) return NULL;
         return !strcmp(op, "map") ? pear_map(c, 0, NULL, NULL) : pear_sequence(c, !strcmp(op, "list") ? PEAR_LIST : PEAR_SET, 0, NULL);
@@ -3444,8 +3508,12 @@ static PearValue *crypto_call(PearContext *c, const char *op, size_t count, Pear
     OPENSSL_cleanse(digest, sizeof(digest)); return result;
 #endif
 }
+#include "pear_batch.c"
+
 static PearValue *concurrency_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     const char *type = "std.concurrency.ConcurrencyError";
+    if (!strcmp(op, "pool") || !strcmp(op, "batch") || !strcmp(op, "batch_bytes"))
+        return batch_call(c, op, count, args);
     if (!arity(c, count, !strcmp(op, "lock") ? 0 : 1)) return NULL;
 #if defined(__wasm__)
     (void)args;

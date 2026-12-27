@@ -3,12 +3,14 @@
 ## Ownership and tasks
 
 The implementation is `runtime/pear_runtime.c`. It includes `pear_regex.c`,
-`pear_captures.c`, `pear_process.c`, `pear_cli.c` and `pear_std.c`.
+`pear_captures.c`, `pear_process.c`, `pear_cli.c`, `pear_batch.c`,
+`pear_packed.c` and `pear_std.c` (which includes `pear_document.c`).
 The public ABI is `runtime/pear_runtime.h`.
 The foundation owns ABI declarations.
 The compiler calls native functions. There is no source interpreter.
 
 Frames keep deterministic reverse-order owner lists. They do not trace values.
+Each context may cache one empty frame after releasing its owners and spill array.
 `pear_frame_take` detaches an owner before transfer.
 The consuming object, sequence, map, field, index, result, and assignment APIs
 preserve the moved value. Their error paths release transferred inputs.
@@ -54,6 +56,16 @@ Result extraction or a taken constructor argument as a deep copy.
 Internal identity reference counts are not a tracing collector.
 
 ## Libraries and platforms
+
+For data pipelines, run `runtime-native`, `runtime-wasm`, `runtime-metadata`
+and `backend-tests`. The native driver checks page sharing and detachment,
+stale cursors, allocation failures, partial output and synchronous worker
+cleanup. The stdlib suite exercises the compiled wrappers. Only scalar pages
+and immutable byte storage are shared by slices. A document cursor owns no
+pointer. Batch workers read a `List[Bytes]` only until the synchronous call
+joins the batch; they cannot capture owners or access globals. This is a
+separate contract from `spawn`. See `examples/price_pipeline.pr` for the
+native JSON-lines journey and `docs/performance.md` for expected output.
 
 `stdlib/std/*.pr` owns the public module declarations and function bodies.
 `stdlib/prelude.pr` owns the public String prototype methods.

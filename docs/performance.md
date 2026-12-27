@@ -59,6 +59,20 @@ Spawning a task takes time. Read-only task arguments can require copies.
 Limit the number of active tasks. Use a `scope` to join each group.
 Measure before replacing a short loop with tasks.
 
+For a bounded batch of byte records, see the native
+[price pipeline](../examples/price_pipeline.pr). It projects one numeric field
+per JSON line, preserves number spelling, and writes results in input order.
+Workers return owned bytes. Only the caller writes to the output stream.
+For small records, compare the same projection in a plain loop before using a pool.
+
+```sh
+pear compile examples/price_pipeline.pr -O 2 -o prices
+printf '%s\n' '{"price":-0}' '{"price":2.50}' | ./prices
+```
+
+Expect `-0` and `2.50` on separate lines. Invalid records produce a diagnostic
+on stderr and a nonzero status. The example reads up to 256 records per batch.
+
 ## Keep builds predictable
 
 Use `pear check` while editing. It skips backend compilation.

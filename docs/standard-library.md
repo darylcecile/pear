@@ -267,6 +267,7 @@ Bytes can contain any byte value. A byte index returns a `Nat` from 0 to 255.
 | `string_replace_first` | Same arguments and result as `String.replace` |
 | `String.bytes` | `(self: String) -> Bytes` |
 | `std.data.bytes` | `(text: String) -> Bytes` |
+| `std.data.slice_bytes` | `(bytes: Bytes, begin: Nat, length: Nat) -> Bytes fails std.data.DataError` |
 | `std.data.text` | `(bytes: Bytes) -> String fails std.data.DataError` |
 | `String.from_codepoint` | `(codepoint: Nat) -> String fails std.data.DataError` |
 | `String.from_codepoints` | `(codepoints: List[Nat]) -> String fails std.data.DataError` |
@@ -298,6 +299,12 @@ return `DataError`. An index past the end also returns `DataError`.
 `codepoint_at` takes constant time for ASCII text. Otherwise it scans from the
 start, so call `codepoints()` once to visit every character.
 Use `from_codepoints` instead of joining many one-character strings.
+
+`data.slice_bytes` returns an owned byte range that shares the original storage.
+Offsets and lengths are in bytes, so a range can split a UTF-8 character.
+`data.text` validates the selected range and copies partial ranges into
+independent, terminated strings. A small nonempty slice retains the input
+allocation until the last slice is released.
 
 `Bytes.from_list` builds binary data. Each value must be 0 through 255:
 
@@ -423,6 +430,10 @@ export fn count_lines(path: String) -> Int uses Files fails FileError {
 | `std.stream.read_line` | `(mut reader: Reader) -> String` |
 | `std.stream.write` | `(mut writer: Writer, data: Bytes) -> Unit` |
 | `std.stream.close` | `(mut writer: Writer) -> Unit` |
+| `std.stream.stdout_writer` | `(limit: Nat = 65536) -> StdoutWriter` |
+| `std.stream.write_all` | `(mut writer: StdoutWriter, data: Bytes) -> Unit` |
+| `std.stream.flush` | `(mut writer: StdoutWriter) -> Unit` |
+| `std.stream.finish` | `(mut writer: StdoutWriter) -> Unit` |
 
 Reads return an empty value at the end of the file. A line keeps its ending and
 must be UTF-8. Each read or line is limited to 16 MiB.
@@ -430,6 +441,18 @@ Dropping a stream closes it, but only `close` reports a failed final write.
 Close a writer before you rely on its file.
 Streams read the real filesystem, so they return `FileError` under Record, Replay
 or a custom `Files` provider.
+
+`stdout_writer` buffers at most its limit, from 1 byte through 16 MiB.
+`write_all` accepts binary bytes and drains full buffers synchronously.
+`flush` writes pending bytes and flushes standard output. `finish` does the same
+and marks this writer finished; it does not close standard output.
+Each drain is synchronized with `cli.write_stdout`, `cli.write_stderr`,
+`print`, and `log`. Do not mix buffered and direct output when their ordering
+matters; pending bytes appear only when a drain occurs.
+An output error can occur after a prefix was written. It makes the writer
+unusable, so later calls cannot accidentally repeat that prefix. A failed
+`write_all` does not report the committed byte count. Call `finish` to report
+delayed output errors. Dropping an unfinished writer discards its pending bytes.
 
 ## Maths
 
@@ -525,6 +548,30 @@ Linear elements require an explicit move. Copying operations reject them.
 `put` requires copyable keys and values.
 `iterator` and `next` require copyable elements.
 
+### Packed numbers and snapshots
+
+Use `std.data.packed_ints()` or `packed_nats()` for a growable sequence of
+64-bit integers or natural numbers. These are separate linear types, not
+implicit conversions from `List`. Use `push_int` / `push_nat` to append and
+`set_int` / `set_nat` to replace. Reads return numbers, never borrows.
+
+```pear
+import std.data as data
+var offsets = data.packed_nats()
+data.push_nat(mut offsets, 12)
+let before = try offsets.slice(0, offsets.size())
+try data.set_nat(mut offsets, 0, 30)
+log(try before.get(0))   // 12
+log(try offsets.get(0))  // 30
+```
+
+`size()` returns a `Nat`. `get(index)`, replacement and `slice(begin, length)`
+fail with `DataError` for out-of-bounds access. An empty slice at the end is
+valid. Each slice owns its page directory and can outlive the original.
+It shares only the pages that cover the slice, not individual element owners.
+Writing to either sequence copies a shared page (256 numbers) before changing
+it. Use an ordinary list for generic algorithms or nonnumeric elements.
+
 ## Environment and secrets
 
 `std.env` reads environment variables. Each value arrives as a `Secret`.
@@ -596,6 +643,55 @@ nested levels. A parse error gives a byte position. Maps keep their key order.
 Integers from −2⁶³ to 2⁶⁴ − 1 keep every digit. `as_int` fails above 2⁶³ − 1.
 `as_float` also accepts integers. Floats keep a fraction, so `2.0` stays `2.0`.
 
+### Indexed JSON documents
+
+`json.document(text)` creates a separate, owned `Document`. `root(document)`
+returns a `Cursor`; `field_at(document, cursor, name)` and
+`item_at(document, cursor, index)` return checked cursors. A cursor is an
+owned identifier, not a borrow: it must be used with the same live document.
+`kind_at`, `emit_at`, `number_text_at`, `bool_at`, `int_at`, `float_at`, and
+`string_at` return owned results or `JsonError`. Document kinds use `number`
+for both integer and floating number tokens.
+Field and index lookup scan siblings. For a linear walk of a large array,
+start with `item_at(document, array, 0)` and advance with
+`next_at(document, item)` until there is no next sibling (`JsonError`).
+
+The document retains validated source text and node spans. `emit_at` preserves
+the selected token's original JSON spelling, and `number_text_at` preserves
+the complete numeric lexeme even when it cannot fit a Pear number. Numeric
+conversions can fail when the existing JSON numeric representation cannot
+represent the value. Parsing rejects duplicate decoded keys, invalid UTF-8,
+trailing text, and values deeper than 128 levels, but accepts syntactically
+valid numbers outside the range of the original `parse` API.
+
+`document_with(text, depth, duplicates)` and `parser_with(depth, duplicates)`
+accept a maximum depth from 1 through 128 (root counts as 1, default 128).
+The duplicate policy is `"reject"` by default. `"first"` and `"last"`
+choose which occurrence `field_at` returns without discarding source text.
+Replacement uses the same options.
+
+`select_field(text, name, depth, duplicates)` returns the original JSON text
+of one top-level field, not a decoded string. The last two arguments have
+the same defaults. It validates the entire input without copying the source
+or building a node table. Validation still needs temporary storage for
+decoded strings and, under `"reject"`, the keys of open objects.
+
+`replace_at(mut document, cursor, text)` validates the replacement and the
+resulting document before changing the owner. Every successful replacement
+invalidates **all** earlier cursors; obtain a new root. Failure leaves the
+document and its cursors unchanged. The document owns its contents until drop;
+a cursor alone retains nothing. No function returns a borrow.
+
+For incremental framing, create `parser()`, then call
+`feed(mut parser, bytes, eof)` with bytes. The returned `Nat` is the number of
+bytes consumed from that call; retain any suffix for another parser.
+`parser_status` is `need_more`, `ready`, `eof`, or `error`.
+Once ready, `finish(mut parser)` transfers the owned document out. Empty input
+at EOF reports `eof`; a truncated or invalid value reports an error. A
+top-level number or literal needs a delimiter or EOF before it is complete.
+Chunks may split UTF-8 and escapes. Framing visits each supplied byte once,
+then validates the completed frame; it retains the entire frame in memory.
+
 `field` and `item` copy the value they return. Fetch a nested part once and
 keep it instead of repeating the full path in a loop.
 
@@ -620,9 +716,12 @@ log(try builder.to_text(page))  // green pear
 | `std.builder.append_bytes` | `(mut builder: Builder, data: Bytes) -> Unit` |
 | `std.builder.to_text` | `(builder: Builder) -> String fails std.data.DataError` |
 | `std.builder.to_bytes` | `(builder: Builder) -> Bytes` |
+| `std.builder.drain_bytes` | `(mut builder: Builder) -> Bytes` |
 
 A builder has one owner. `to_text` fails if the bytes are not UTF-8.
 Both `to_` calls copy the contents and leave the builder ready for more.
+`drain_bytes` transfers its accumulated storage into the returned `Bytes` and
+resets the builder. Append can reuse the builder after the drain.
 
 ## Temporal
 
@@ -666,6 +765,30 @@ Each operation can fail with `std.concurrency.ConcurrencyError`.
 | `std.concurrency.lock` | `() -> std.concurrency.Lock` |
 | `std.concurrency.acquire` | `(lock: std.concurrency.Lock) -> Unit` |
 | `std.concurrency.release` | `(lock: std.concurrency.Lock) -> Unit` |
+| `std.concurrency.pool` | `(workers: Nat) -> Pool` |
+| `std.concurrency.batch` | `(mut pool: Pool, input: List[Bytes], callback: fn(Bytes, Nat) -> Nat) -> List[Nat]` |
+| `std.concurrency.batch_bytes` | `(mut pool: Pool, input: List[Bytes], callback: fn(Bytes, Nat) -> Bytes) -> List[Bytes]` |
+
+`pool` creates a linear handle with 1 to 64 reusable native workers.
+Each synchronous batch lends its input until every worker finishes.
+It calls the pure, nonfailing callback once per input with its zero-based index.
+The output has the same order as the input, even if workers finish out of order.
+The bytes callback must return an owned value, not its borrowed input.
+Callbacks cannot capture values, access globals, spawn tasks, or create pools.
+Nested pools and tasks are rejected instead of waiting for worker capacity.
+The limit applies to each pool, not to all pools in a process.
+The batch allocates space for its results; it does not bound result size.
+Cancellation is cooperative and waits for active callbacks to finish.
+WebAssembly reports a concurrency capability error for pool creation.
+
+```pear
+import std.concurrency as tasks
+
+fn size(item: Bytes, index: Nat) -> Nat { len(item) }
+var workers = try tasks.pool(2)
+let input = ["a".bytes(), "pear".bytes()]
+log(try tasks.batch(mut workers, input, size))  // [1, 4]
+```
 
 `thread` requires an active `scope`.
 Its callback must be pure and must not declare failures.

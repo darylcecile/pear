@@ -452,7 +452,56 @@ static void destructor(PearContext *context, PearValue *object) {
 static PearValue *object(PearContext *context, PearValue *value) {
     const char *names[] = {"nested"}; return pear_object(context, "Box", 1, names, &value, destructor);
 }
+static void packed_values(void) {
+    start();
+    PearValue *base = O(pear_bytes((const uint8_t *)"a\xc3\xa9z", 4));
+    PearValue *window = O(pear_result_take(c, B("std.data.slice_bytes", base, N(1), N(2))));
+    CHECK(window->as.text.bytes == base->as.text.bytes + 1);
+    PearValue *retained = O(pear_clone(c, window));
+    pear_drop(c, pear_frame_take(f, base));
+    pear_drop(c, pear_frame_take(f, window));
+    text(ok(B("std.data.text", retained)), "\xc3\xa9");
+    err(B("std.data.slice_bytes", retained, N(1), N(UINT64_MAX)));
+    CHECK(pear_length(c, ok(B("std.data.slice_bytes", retained, N(2), N(0)))) == 0);
+    PearValue *items = B("std.data.packed_ints");
+    CHECK(!pear_is_copyable(items));
+    for (int i = 0; i < 600; ++i) {
+        PearValue *number = pear_int(i);
+        pear_drop(c, pear_builtin(c, "std.data.packed_ints_push", 2, (PearValue *[]){items, number}));
+        pear_drop(c, number);
+    }
+    CHECK(integer(B("std.data.packed_ints_size", items)) == 600);
+    PearValue *copy = O(pear_result_take(c, B("std.data.packed_ints_slice", items, N(253), N(300))));
+    Packed *src = items->as.resource->state, *dst = copy->as.resource->state;
+    CHECK(src->pages[1] == dst->pages[1]);
+    ok(B("std.data.packed_ints_set", copy, N(3), I(INT64_MIN)));
+    CHECK(src->pages[0] == dst->pages[0] && src->pages[1] != dst->pages[1]);
+    CHECK(integer(ok(B("std.data.packed_ints_get", items, N(256)))) == 256);
+    CHECK(integer(ok(B("std.data.packed_ints_get", copy, N(3)))) == INT64_MIN);
+    B("std.data.packed_ints_push", copy, I(-9));
+    CHECK(integer(ok(B("std.data.packed_ints_get", items, N(553)))) == 553);
+    PearValue *nested = O(pear_result_take(c, B("std.data.packed_ints_slice", copy, N(299), N(2))));
+    pear_drop(c, pear_frame_take(f, copy));
+    CHECK(integer(ok(B("std.data.packed_ints_get", nested, N(1)))) == -9);
+    err(B("std.data.packed_ints_set", nested, N(2), I(0)));
+    err(B("std.data.packed_ints_slice", nested, N(1), N(UINT64_MAX)));
+    PearValue *nats = B("std.data.packed_nats");
+    B("std.data.packed_nats_push", nats, N(UINT64_MAX));
+    CHECK(pear_as_nat(c, ok(B("std.data.packed_nats_get", nats, N(0)))) == UINT64_MAX);
+    PearValue *zero = N(0), *one = N(1);
+    for (long failure = 0; failure < 6; ++failure) {
+        fail_allocation = failure;
+        PearValue *value = pear_builtin(c, "std.data.packed_nats_slice", 3, (PearValue *[]){nats, zero, one});
+        fail_allocation = -1;
+        if (!value) clear_error();
+        pear_drop(c, value);
+    }
+    pear_freeze(nats);
+    CHECK(!B("std.data.packed_nats_set", nats, zero, one)); clear_error();
+    finish();
+}
 static void containers(void) {
+    packed_values();
     start(); destructors = 0;
     PearValue *items[] = {I(2), I(1), I(2)};
     PearValue *list = O(pear_sequence(c, PEAR_LIST, 3, items));
@@ -1006,6 +1055,152 @@ static PearValue *nested_exit(PearContext *context, size_t n, PearValue *const *
     PearTaskGroup *group = pear_scope_enter(context);
     pear_drop(context, pear_spawn(context, group, "fail", 0, NULL));
     return pear_unit();
+}
+static PearValue *batch_index(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n;
+    return pear_nat(pear_as_nat(context, args[1]) + args[0]->as.text.size);
+}
+static atomic_int batch_second_completed;
+static PearValue *batch_bytes_item(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n;
+    uint64_t index = pear_as_nat(context, args[1]);
+    if (index == 1) atomic_store(&batch_second_completed, 1);
+    if (index == 0) {
+        for (unsigned i = 0; i < 5000 && !atomic_load(&batch_second_completed); ++i) {
+            struct timespec delay = {0, 1000000}; nanosleep(&delay, NULL);
+        }
+        if (!atomic_load(&batch_second_completed)) { pear_fail(context, "batch overlap timed out"); return NULL; }
+    }
+    uint8_t bytes[] = {(uint8_t)args[0]->as.text.size, (uint8_t)index};
+    return pear_bytes(bytes, sizeof(bytes));
+}
+static PearValue *batch_borrowed_item(PearContext *context, size_t n, PearValue *const *args) {
+    (void)context; (void)n;
+    return args[0];
+}
+static PearValue *batch_global(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n; (void)args;
+    pear_global(context, "batch-global");
+    return NULL;
+}
+static PearValue *batch_global_write(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n; (void)args;
+    pear_global_set(context, "batch-global", pear_nat(2));
+    return NULL;
+}
+static PearValue *batch_spawn_global(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n; (void)args;
+    PearContext *child = child_context(context, NULL);
+    if (!child) return NULL;
+    pear_global(child, "batch-global");
+    if (pear_context_failed(child)) pear_fail(context, pear_context_error(child));
+    pear_context_free(child);
+    return NULL;
+}
+static PearValue *batch_nested_pool(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n; (void)args;
+    PearValue *size = pear_nat(2);
+    PearValue *result = pear_builtin(context, "std.concurrency.pool", 1, &size);
+    pear_drop(context, size);
+    int rejected = result && !pear_result_is_ok(context, result);
+    pear_drop(context, result);
+    return pear_nat((uint64_t)rejected);
+}
+static PearValue *batch_nested_spawn(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n; (void)args;
+    PearTaskGroup *group = pear_scope_enter(context);
+    pear_drop(context, pear_spawn(context, group, "batch_child", 0, NULL));
+    return NULL;
+}
+static PearValue *batch_failed_scope(PearContext *context, size_t n, PearValue *const *args) {
+    (void)n; (void)args;
+    PearTaskGroup *group = pear_scope_enter(context);
+    pear_scope_fail(context, group, error_result(context, "ChildError", "unfinished scope"));
+    return pear_nat(42);
+}
+static PearValue *batch_child(PearContext *context, size_t n, PearValue *const *args) {
+    (void)context; (void)n; (void)args;
+    return pear_unit();
+}
+static void batches(void) {
+    start();
+    pear_register(c, "batch_index", batch_index, "rr");
+    pear_register(c, "batch_bytes_item", batch_bytes_item, "rr");
+    pear_register(c, "batch_borrowed_item", batch_borrowed_item, "rr");
+    pear_register(c, "batch_global", batch_global, "rr");
+    pear_register(c, "batch_global_write", batch_global_write, "rr");
+    pear_register(c, "batch_spawn_global", batch_spawn_global, "rr");
+    pear_register(c, "batch_nested_pool", batch_nested_pool, "rr");
+    pear_register(c, "batch_nested_spawn", batch_nested_spawn, "rr");
+    pear_register(c, "batch_failed_scope", batch_failed_scope, "rr");
+    pear_register(c, "batch_child", batch_child, "");
+    pear_global_set(c, "batch-global", pear_nat(1));
+    err(B("std.concurrency.pool", N(0)));
+    PearValue *pool = (PearValue *)ok(B("std.concurrency.pool", N(2)));
+    BatchPool *implementation = pool->as.resource->state;
+    pthread_t first_worker = implementation->workers[0].thread;
+    PearValue *bytes = O(pear_bytes((const uint8_t *)"abc", 3));
+    PearValue *items[] = {bytes, bytes, bytes, bytes, bytes};
+    PearValue *input = O(pear_sequence(c, PEAR_LIST, 5, items));
+    PearValue *callback = O(pear_function(c, "batch_index", 0, NULL));
+    for (unsigned round = 0; round < 2; ++round) {
+        const PearValue *output = ok(B("std.concurrency.batch", pool, input, callback));
+        CHECK(pear_length(c, output) == 5);
+        for (size_t i = 0; i < 5; ++i) CHECK(pear_as_nat(c, pear_item(c, output, i)) == i + 3);
+    }
+    CHECK(pool->as.resource->state == implementation && pthread_equal(first_worker, implementation->workers[0].thread));
+    PearValue *bytes_callback = O(pear_function(c, "batch_bytes_item", 0, NULL));
+    const PearValue *byte_results = ok(B("std.concurrency.batch_bytes", pool, input, bytes_callback));
+    for (size_t i = 0; i < 5; ++i) {
+        const PearValue *value = pear_item(c, byte_results, i);
+        CHECK(value->tag == PEAR_BYTES && value->as.text.size == 2);
+        CHECK((unsigned char)value->as.text.bytes[0] == 3 && (unsigned char)value->as.text.bytes[1] == i);
+    }
+    PearValue *borrowed = O(pear_function(c, "batch_borrowed_item", 0, NULL));
+    CHECK(!B("std.concurrency.batch_bytes", pool, input, borrowed));
+    CHECK(strstr(pear_context_error(c), "batch callback returned a borrowed input"));
+    clear_error();
+    PearValue *empty_input = O(pear_sequence(c, PEAR_LIST, 0, NULL));
+    const PearValue *empty = ok(B("std.concurrency.batch", pool, empty_input, callback));
+    CHECK(pear_length(c, empty) == 0);
+    PearValue *captured[] = {pear_nat(1)};
+    PearValue *closure = O(pear_function(c, "batch_index", 1, captured));
+    err(B("std.concurrency.batch", pool, input, closure));
+    const char *names[] = {"batch_global", "batch_global_write", "batch_spawn_global"};
+    for (size_t i = 0; i < 3; ++i) {
+        PearValue *unsafe = O(pear_function(c, names[i], 0, NULL));
+        CHECK(!B("std.concurrency.batch", pool, input, unsafe));
+        CHECK(strstr(pear_context_error(c), "batch callbacks cannot access globals"));
+        clear_error();
+    }
+    CHECK(pear_as_nat(c, pear_global(c, "batch-global")) == 1);
+    PearValue *nested_pool = O(pear_function(c, "batch_nested_pool", 0, NULL));
+    const PearValue *nested = ok(B("std.concurrency.batch", pool, input, nested_pool));
+    CHECK(pear_as_nat(c, pear_item(c, nested, 0)) == 1);
+    PearValue *nested_spawn = O(pear_function(c, "batch_nested_spawn", 0, NULL));
+    CHECK(!B("std.concurrency.batch", pool, input, nested_spawn));
+    CHECK(strstr(pear_context_error(c), "batch callbacks cannot spawn tasks"));
+    clear_error();
+    PearValue *failed_scope = O(pear_function(c, "batch_failed_scope", 0, NULL));
+    CHECK(!B("std.concurrency.batch", pool, input, failed_scope));
+    CHECK(strstr(pear_context_error(c), "batch callback child failed"));
+    clear_error();
+    PearValue *arguments[] = {pool, input, callback};
+    fail_allocation = 2;
+    CHECK(!batch_run(c, arguments, 0));
+    fail_allocation = -1;
+    CHECK(strstr(pear_context_error(c), "out of memory"));
+    clear_error();
+    CHECK(pear_length(c, ok(B("std.concurrency.batch", pool, input, callback))) == 5);
+    PearTaskGroup *group = pear_scope_enter(c);
+    pear_scope_fail(c, group, error_result(c, "FirstCause", "first batch failure"));
+    CHECK(!B("std.concurrency.batch", pool, input, callback));
+    CHECK(c->cancellation_fault);
+    PearValue *failure = O(pear_scope_leave(c, group));
+    err(failure);
+    text(pear_field(c, pear_result_value(c, failure), "message"), "first batch failure");
+    CHECK(!pear_context_failed(c));
+    finish();
 }
 static void concurrency(void) {
     start(); atomic_store(&active, 0); atomic_store(&peak, 0); atomic_store(&completed, 0); atomic_store(&cancelled_seen, 0);
@@ -2157,6 +2352,27 @@ static void builders_and_codepoints(void) {
 
     PearValue *builder = B("std.builder.create");
     text(ok(B("std.builder.to_text", builder)), "");
+    PearValue *drain_builder = B("std.builder.create");
+    char exact_capacity[64];
+    memset(exact_capacity, 'p', sizeof(exact_capacity));
+    B("std.builder.append", drain_builder, O(pear_string(exact_capacity, sizeof(exact_capacity))));
+    Builder *builder_state = drain_builder->as.resource->state;
+    char *builder_bytes = builder_state->storage->bytes;
+    CHECK(builder_state->size == 64 && builder_state->capacity == 64);
+    fail_allocation = 0;
+    CHECK(!B("std.builder.drain_bytes", drain_builder));
+    fail_allocation = -1;
+    c->error[0] = 0;
+    CHECK(builder_state->storage && builder_state->size == 64);
+    PearValue *drained = B("std.builder.drain_bytes", drain_builder);
+    CHECK(pear_tag(drained) == PEAR_BYTES && drained->as.text.size == sizeof(exact_capacity));
+    CHECK(drained->as.text.bytes == builder_bytes &&
+        !memcmp(drained->as.text.bytes, exact_capacity, sizeof(exact_capacity)));
+    CHECK(!builder_state->storage && !builder_state->size && !builder_state->capacity);
+    CHECK(!pear_length(c, B("std.builder.to_bytes", drain_builder)));
+    B("std.builder.append", drain_builder, S("reuse"));
+    CHECK(!memcmp(drained->as.text.bytes, exact_capacity, sizeof(exact_capacity)));
+    text(ok(B("std.builder.to_text", drain_builder)), "reuse");
     for (int i = 0; i < 1000; ++i) B("std.builder.append", builder, S("\xf0\x9f\x8d\x90"));
     CHECK(pear_length(c, ok(B("std.builder.to_text", builder))) == 1000);
     B("std.builder.append_bytes", builder, O(pear_bytes((const uint8_t *)"\xff", 1)));
@@ -2169,6 +2385,42 @@ static void builders_and_codepoints(void) {
     CHECK(!buffer_append(c, &full, "xx", 2)); clear_error();
     EDGES("std.builder.create"); EDGES("std.builder.to_text", B("std.builder.create"));
     fail_allocation = 0; CHECK(!B("std.builder.append", B("std.builder.create"), S("x"))); fail_allocation = -1; c->error[0] = 0;
+    finish();
+}
+static void buffered_stdout_writers(void) {
+    start();
+    FILE *out = tmpfile(), *saved = c->shared->output;
+    CHECK(out);
+    c->shared->output = out;
+    err(B("std.stream.stdout_writer", N(0)));
+    err(B("std.stream.stdout_writer", N(STD_MAX_CHUNK + 1)));
+    PearValue *writer = O(pear_result_take(c, B("std.stream.stdout_writer", N(3))));
+    ok(B("std.stream.write_all", writer, O(pear_bytes((const uint8_t *)"abc", 3))));
+    CHECK(ftell(out) == 3);
+    ok(B("std.stream.write_all", writer, O(pear_bytes((const uint8_t *)"de", 2))));
+    CHECK(ftell(out) == 3);
+    ok(B("std.stream.flush", writer));
+    CHECK(ftell(out) == 5);
+    ok(B("std.stream.finish", writer));
+    err(B("std.stream.write_all", writer, O(pear_bytes((const uint8_t *)"f", 1))));
+    err(B("std.stream.flush", writer));
+    err(B("std.stream.finish", writer));
+    CHECK(!fseek(out, 0, SEEK_SET));
+    char result[6] = {0};
+    CHECK(fread(result, 1, 5, out) == 5 && !memcmp(result, "abcde", 5));
+    fclose(out);
+
+    FILE *full = fopen("/dev/full", "w");
+    if (full) {
+        c->shared->output = full;
+        writer = O(pear_result_take(c, B("std.stream.stdout_writer", N(4))));
+        ok(B("std.stream.write_all", writer, O(pear_bytes((const uint8_t *)"abc", 3))));
+        err(B("std.stream.flush", writer));
+        err(B("std.stream.write_all", writer, O(pear_bytes((const uint8_t *)"d", 1))));
+        err(B("std.stream.finish", writer));
+        fclose(full);
+    }
+    c->shared->output = saved;
     finish();
 }
 static void json_values(void) {
@@ -2211,6 +2463,130 @@ static void json_values(void) {
     CHECK(!B("std.json.missing", v)); clear_error();
     CHECK(!B("std.json.kind")); clear_error();
     EDGES("std.json.stringify", v); EDGES("std.json.field", v, S("a")); EDGES("std.json.parse", S("[1,{\"a\":\"b\"}]"));
+    finish();
+}
+static void json_documents(void) {
+    start();
+    PearValue *result = B("std.json.doc_parse", S("{\"a\":[123456789012345678901234567890,\"\\u00e9\"],\"b\":true}"));
+    PearValue *doc = O(pear_result_take(c, result));
+    PearValue *root = B("std.json.doc_root", doc);
+    PearValue *a = O(pear_clone(c, ok(B("std.json.doc_field", doc, root, S("a")))));
+    PearValue *number = O(pear_clone(c, ok(B("std.json.doc_item", doc, a, N(0)))));
+    text(ok(B("std.json.doc_number", doc, number)), "123456789012345678901234567890");
+    err(B("std.json.doc_int", doc, number));
+    PearValue *string = O(pear_clone(c, ok(B("std.json.doc_item", doc, a, N(1)))));
+    CHECK(pear_equal(string, ok(B("std.json.doc_next", doc, number))));
+    err(B("std.json.doc_next", doc, string));
+    text(ok(B("std.json.doc_kind", doc, a)), "list");
+    PearValue *flag = O(pear_clone(c, ok(B("std.json.doc_field", doc, root, S("b")))));
+    CHECK(ok(B("std.json.doc_bool", doc, flag))->as.boolean);
+    err(B("std.json.doc_bool", doc, a));
+    text(ok(B("std.json.doc_string", doc, string)), "é");
+    PearValue *other = O(pear_result_take(c, B("std.json.doc_parse", S("[]"))));
+    err(B("std.json.doc_emit", other, number));
+    err(B("std.json.doc_replace", doc, number, S("1,2")));
+    text(ok(B("std.json.doc_number", doc, number)), "123456789012345678901234567890");
+    ok(B("std.json.doc_replace", doc, number, S("2.50e+2")));
+    err(B("std.json.doc_emit", doc, number));
+    PearValue *fresh = B("std.json.doc_root", doc);
+    text(ok(B("std.json.doc_emit", doc, fresh)), "{\"a\":[2.50e+2,\"\\u00e9\"],\"b\":true}");
+    err(B("std.json.doc_parse", S("{\"a\":1,\"\\u0061\":2}")));
+    err(B("std.json.doc_parse", S("[1,]")));
+    PearValue *payload = S("{\"a\":-0,\"other\":[{},null,false],\"\\u0061\": 2.50}");
+    text(ok(B("std.json.doc_select", payload, S("a"), N(3), S("last"))), "2.50");
+    text(ok(B("std.json.doc_select", payload, S("a"), N(3), S("first"))), "-0");
+    err(B("std.json.doc_select", payload, S("a"), N(2), S("first")));
+    err(B("std.json.doc_select", payload, S("x"), N(3), S("last")));
+    err(B("std.json.doc_select", payload, S("a"), N(3), S("reject")));
+    err(B("std.json.doc_select", S("{\"a\":1,\"x\":{\"b\":0,\"b\":1}}"), S("a"), N(3), S("reject")));
+    err(B("std.json.doc_select", S("{\"a\":1,\"x\":\"\\ud800\"}"), S("a"), N(3), S("last")));
+    err(B("std.json.doc_options", payload, N(0), S("last")));
+    err(B("std.json.doc_options", payload, N(129), S("first")));
+    err(B("std.json.doc_options", payload, N(3), S("unknown")));
+    PearValue *last = O(pear_result_take(c, B("std.json.doc_options", payload, N(3), S("last"))));
+    PearValue *price = O(pear_clone(c, ok(B("std.json.doc_field", last, B("std.json.doc_root", last), S("a")))));
+    CHECK(ok(B("std.json.doc_float", last, price))->as.floating == 2.5);
+    err(B("std.json.doc_int", last, price));
+    err(B("std.json.doc_replace", last, price, S("[[0]]")));
+    text(ok(B("std.json.doc_number", last, price)), "2.50");
+    PearValue *empty = B("std.json.parser_new");
+    ok(B("std.json.parser_feed", empty, O(pear_bytes(NULL, 0)), O(pear_bool(1))));
+    text(B("std.json.parser_status", empty), "eof");
+    err(B("std.json.parser_finish", empty));
+    PearValue *limited = O(pear_result_take(c, B("std.json.parser_options", N(1), S("first"))));
+    err(B("std.json.parser_feed", limited, O(pear_bytes((const uint8_t *)"[[", 2)), O(pear_bool(0))));
+    PearValue *literal = B("std.json.parser_new");
+    CHECK(pear_as_nat(c, ok(B("std.json.parser_feed", literal, O(pear_bytes((const uint8_t *)"  -12 true", 10)), O(pear_bool(0))))) == 5);
+    PearValue *whole = O(pear_result_take(c, B("std.json.parser_finish", literal)));
+    CHECK(integer(ok(B("std.json.doc_int", whole, B("std.json.doc_root", whole)))) == -12);
+    const char *invalid[] = {"", "1e+", "0.", "2 3", "nul", "\"unterminated", "{\"x\" 1}", "[1", "[2eX]"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        err(B("std.json.doc_parse", S(invalid[i])));
+    PearValue *parser = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    text(B("std.json.parser_status", parser), "need_more");
+    CHECK(pear_as_nat(c, ok(B("std.json.parser_feed", parser, O(pear_bytes((const uint8_t *)"[1", 2)), O(pear_bool(0))))) == 2);
+    text(B("std.json.parser_status", parser), "need_more");
+    CHECK(pear_as_nat(c, ok(B("std.json.parser_feed", parser, O(pear_bytes((const uint8_t *)",2]tail", 7)), O(pear_bool(0))))) == 3);
+    text(B("std.json.parser_status", parser), "ready");
+    PearValue *parsed = O(pear_result_take(c, B("std.json.parser_finish", parser)));
+    text(ok(B("std.json.doc_emit", parsed, B("std.json.doc_root", parsed))), "[1,2]");
+    text(B("std.json.parser_status", parser), "eof");
+    const char split[] = "{\"é\":\"🍐\"}";
+    PearValue *chunks = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    for (size_t i = 0; i < sizeof(split) - 1; ++i) {
+        PearValue *byte = O(pear_bytes((const uint8_t *)split + i, 1));
+        CHECK(pear_as_nat(c, ok(B("std.json.parser_feed", chunks, byte, O(pear_bool(0))))) == 1);
+    }
+    PearValue *unicode = O(pear_result_take(c, B("std.json.parser_finish", chunks)));
+    PearValue *unicode_root = B("std.json.doc_root", unicode);
+    PearValue *fruit = O(pear_clone(c, ok(B("std.json.doc_field", unicode, unicode_root, S("é")))));
+    text(ok(B("std.json.doc_string", unicode, fruit)), "🍐");
+    const char duplicate[] = "{\"é\":1,\"\\u00e9\":2}";
+    PearValue *bad = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    err(B("std.json.parser_feed", bad, O(pear_bytes((const uint8_t *)duplicate, sizeof(duplicate) - 1)), O(pear_bool(1))));
+    text(B("std.json.parser_status", bad), "error");
+    const unsigned char invalid_utf8[] = {'"', 0xff, '"'};
+    bad = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    err(B("std.json.parser_feed", bad, O(pear_bytes(invalid_utf8, sizeof(invalid_utf8))), O(pear_bool(1))));
+    bad = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    err(B("std.json.parser_feed", bad, O(pear_bytes((const uint8_t *)"[", 1)), O(pear_bool(1))));
+    PearValue *scalar = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    ok(B("std.json.parser_feed", scalar, O(pear_bytes((const uint8_t *)"123", 3)), O(pear_bool(0))));
+    text(B("std.json.parser_status", scalar), "need_more");
+    CHECK(pear_as_nat(c, ok(B("std.json.parser_feed", scalar, O(pear_bytes(NULL, 0)), O(pear_bool(1))))) == 0);
+    PearValue *scalar_doc = O(pear_result_take(c, B("std.json.parser_finish", scalar)));
+    text(ok(B("std.json.doc_number", scalar_doc, B("std.json.doc_root", scalar_doc))), "123");
+    bad = O(pear_builtin(c, "std.json.parser_new", 0, NULL));
+    err(B("std.json.parser_feed", bad, O(pear_bytes((const uint8_t *)"01", 2)), O(pear_bool(1))));
+    char deep[260];
+    memset(deep, '[', 128); deep[128] = '0'; memset(deep + 129, ']', 128); deep[257] = 0;
+    err(B("std.json.doc_parse", S(deep)));
+    EDGES("std.json.doc_parse", S("{\"a\":[1,\"text\"]}"));
+    EDGES("std.json.doc_field", doc, fresh, S("a"));
+    PearValue *initial = S("[1]");
+    PearValue *replacement = S("[2]");
+    int completed = 0;
+    for (long i = 0; !completed; ++i) {
+        CHECK(i < 200);
+        PearValue *created = pear_builtin(c, "std.json.doc_parse", 1, &initial);
+        PearValue *owner = pear_result_take(c, created);
+        pear_drop(c, created);
+        PearValue *position = pear_builtin(c, "std.json.doc_root", 1, &owner);
+        PearValue *arguments[] = {owner, position, replacement};
+        fail_allocation = i;
+        PearValue *changed = pear_builtin(c, "std.json.doc_replace", 3, arguments);
+        completed = fail_allocation >= 0;
+        fail_allocation = -1;
+        if (!completed) {
+            CHECK(pear_context_failed(c));
+            clear_error();
+            PearValue *read_args[] = {owner, position};
+            PearValue *unchanged = pear_builtin(c, "std.json.doc_emit", 2, read_args);
+            text(ok(unchanged), "[1]");
+            pear_drop(c, unchanged);
+        }
+        pear_drop(c, changed); pear_drop(c, position); pear_drop(c, owner);
+    }
     finish();
 }
 static void file_streams(void) {
@@ -2522,6 +2898,13 @@ static void container_growth(void) {
     CHECK(pear_frame_track(frame, items[0]) == items[0] && frame->count == 40);
     pear_drop(c, pear_frame_take(frame, frame->values[3])); CHECK(frame->count == 39 && integer(frame->values[3]) == 4);
     pear_frame_free(frame);
+    /* Repeated empty loop scopes must not allocate, even after a spill. */
+    fail_allocation = 0;
+    frame = pear_frame_new(c);
+    CHECK(frame && frame->count == 0 && frame->values == frame->local);
+    CHECK(!pear_frame_new(c)); clear_error();
+    fail_allocation = -1;
+    pear_frame_free(frame);
     finish();
 }
 int main(int argc, char **argv) {
@@ -2542,6 +2925,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--prelude")) {
         primitive_values(); puts("runtime prelude: conversions, UTF-8 strings, domain errors and allocation cleanup passed"); return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--batch")) {
+        batches(); puts("runtime batch: reuse, isolation and cleanup passed"); return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--temporal-values")) {
         temporal_values(); puts("runtime temporal: UTC components, strict calendar bounds, round trips and allocation cleanup passed"); return 0;
     }
@@ -2553,9 +2939,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && !strcmp(argv[1], "--adapter")) native_adapter(argv[2]);
     cli_streams(); terminal_io(); program_arguments(); process_values(); scalars(); arithmetic(); containers(); globals_and_calls(); calls(); unboxed_scalars(); positional_access(); direct_calls(); strings_data_math(); primitive_values(); temporal_values();
-    regex_values(); capture_matches(); filesystem_replay(); temporal_crypto(); network(); network_server(); concurrency(); allocation_cleanup();
+    regex_values(); capture_matches(); filesystem_replay(); temporal_crypto(); network(); network_server(); concurrency(); batches(); allocation_cleanup();
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
-    secrets_and_environment(); builders_and_codepoints(); json_values(); file_streams();
+    secrets_and_environment(); builders_and_codepoints(); buffered_stdout_writers(); json_values(); json_documents(); file_streams();
     map_index(); shared_text(); shared_across_threads(); sorting(); container_growth();
     printf("runtime: %u behavioral groups passed\n", cases);
     return 0;
