@@ -441,7 +441,11 @@ impl Window {
         let scale = window.scale_factor();
         let size = window.inner_size().to_logical::<f32>(scale);
         validate_size(size.width, size.height, scale as f32)?;
-        self.tree = Tree::new(size.width, size.height, scale as f32);
+        self.tree.input(Input::Resize {
+            width: size.width,
+            height: size.height,
+            scale: scale as f32,
+        });
         self.tree
             .input(Input::DarkMode(window.theme() == Some(Theme::Dark)));
         window.set_ime_allowed(true);
