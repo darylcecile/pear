@@ -302,6 +302,35 @@ fn scrolls_by_wheel_key_bar_and_reveal() {
     tree.input(Input::PointerUp);
     moved(&mut tree);
     assert_eq!(rect(&tree, 59), last_place(last, &tree));
+
+    // A wide chart moves sideways. The other arrow keys still move the box around it, and a
+    // slider in the chart keeps its keys.
+    let wide = |id| {
+        let size = Style {
+            width: Some(900.0),
+            height: Some(20.0),
+            ..Style::default()
+        };
+        part(id, Kind::Canvas, Role::Image, "", Flags::default()).style(size)
+    };
+    let chart = group(3, Kind::Scroll, vec![wide(4)]);
+    let mixed = group(5, Kind::Scroll, vec![wide(6), slider(7, 0.2)]);
+    let mut inside = vec![chart, mixed];
+    inside.extend((10..60).map(|id| text(id, "Row")));
+    let mut tree = open(column(vec![group(2, Kind::Scroll, inside)]));
+    let offset = |tree: &Tree, id| node(tree, id).scroll.unwrap().offset;
+    key(&mut tree, Key::Tab);
+    assert_eq!(tree.focused(), Some(3));
+    key(&mut tree, Key::Right);
+    assert_eq!(offset(&tree, 3), [40.0, 0.0]);
+    let start = rect(&tree, 3).y;
+    key(&mut tree, Key::Down);
+    tree.tick(Duration::ZERO);
+    assert_eq!(start - rect(&tree, 3).y, 40.0);
+    assert_eq!(offset(&tree, 3), [40.0, 0.0]);
+    key(&mut tree, Key::Tab);
+    assert_eq!(tree.focused(), Some(7));
+    assert_eq!(values(&key(&mut tree, Key::Right)), [0.3]);
 }
 
 #[test]
@@ -513,6 +542,15 @@ fn describes_names_values_and_colors() {
     assert_eq!(node(&tree, 4).name, "Inside");
     let (Rgba(color), Rgba(behind)) = node(&tree, 6).colors.unwrap();
     assert_eq!((color[3], behind[3]), (0.5, 1.0));
+
+    // Every row counts, also a button and a line that a screen reader ignores.
+    let line = text(8, "").flags(|flags| flags.decorative = true);
+    let group = group(9, Kind::Column, vec![text(10, "Tuesday"), text(11, "Free")]);
+    let mut root = lazy(3.0, 0, 3);
+    root.inside[0].inside = vec![button(7, "Monday"), line, group];
+    let text = crate::a11y::text(&open(root).accessible());
+    assert!(text.contains("button \"Monday\" pos=1"), "{text}");
+    assert!(text.contains("list_item pos=3"), "{text}");
 }
 
 #[test]

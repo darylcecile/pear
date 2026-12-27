@@ -1,7 +1,7 @@
 //! One retained node, and the widget defaults that a style can replace.
 use super::edit::Editor;
 use super::look::Shown;
-use super::scroll::Scroll;
+use super::scroll::{Axis, Scroll};
 use super::text::{Block, Font};
 use crate::model::{Align, Kind, NodeSpec, Role, Style};
 use crate::scene::Rect;
@@ -292,8 +292,12 @@ impl Node {
 
     /// True for a box with more content than it can show.
     pub fn scrolls(&self) -> bool {
+        self.scrolls_on(Axis::X) || self.scrolls_on(Axis::Y)
+    }
+
+    pub fn scrolls_on(&self, axis: Axis) -> bool {
         let scroll = self.scroll.as_ref().filter(|_| !self.is_field());
-        scroll.is_some_and(|scroll| scroll.max[1] > 0.0)
+        scroll.is_some_and(|scroll| scroll.max[axis as usize] > 0.0)
     }
 
     pub fn is_field(&self) -> bool {

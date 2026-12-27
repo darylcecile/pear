@@ -657,6 +657,8 @@ Close it before you open the next one. Headless windows have no such limit.
 - `std.ui` supports macOS on arm64 and Linux on x86_64.
   The Linux window and screen reader code has not run on a real desktop yet.
   Headless windows and the checks in this page run on macOS.
+- On macOS, a screen reader can reveal an item in a scroll area,
+  but it gets no action to scroll by one page.
 - The host is a Rust library. It uses winit, wgpu, taffy, parley and AccessKit.
   `pear run` loads it as a shared library. `pear compile` links it into the program.
   See [backends](backends.md#tools).
@@ -683,7 +685,7 @@ Close it before you open the next one. Headless windows have no such limit.
 | `P612` | A `cached view` has a `mut`, `View` or `Action` input, an action, an input that cannot be compared, or reads a global. | Pass plain values or a `ui.Signal`. Remove the action. |
 | `P613` | Saved state clashes with another name, has no clear type, changes type, or holds a task or a one-call UI value. | Rename the variable, add a type such as `var names: List[String] = []`, or keep the value in the action. |
 | `P614` | A child block, `View` or `Action` is in the wrong place. | Call `content()` and actions only where the message says. Give a child block only to a layout widget or a view with `content: View`. |
-| `P615` | `try` or `return value` is in a view or an action. | Use `match` in the action. |
+| `P615` | `try` or `return value` is in a view or an action, or `return`, `break` or `continue` leaves an open layout or child block. | Use `match` in the action. Use `if` to leave out a widget. |
 | `P616` | `at`, `mut` or `by` is outside a view loop, or a `LazyColumn` does not contain one `for` over a list. | Use these forms only in a view `for` loop. |
 | `P617` | The root call has the wrong form. | Use `try ui.run(title, view { App() })`, `ui.draw(mut window, view { App() })` or `var window = try ui.test(view { App() })`. |
 | `P618` | The program uses a view as a value or calls an internal UI function. | Call views only in a view. Use `ui.signal`, `get` and `ui.set` for signals. |

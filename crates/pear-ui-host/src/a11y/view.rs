@@ -36,7 +36,7 @@ pub(super) struct Info {
     control: Option<usize>,
     /// Number of rows, for a list.
     pub size: Option<usize>,
-    /// Zero-based row, for a list item.
+    /// Zero-based row, for a direct child of a list.
     pub position: Option<usize>,
 }
 
@@ -142,16 +142,13 @@ fn count_rows(view: &mut View) {
         }
         let range = view.items[i].range;
         let first = whole(range.minimum);
-        let rows: Vec<usize> = view.info[i]
-            .children
-            .iter()
-            .copied()
-            .filter(|&c| view.info[c].role == Role::ListItem)
-            .collect();
-        for (n, &row) in rows.iter().enumerate() {
-            view.info[row].position = Some(first.saturating_add(n));
+        let mut size = whole(range.value);
+        for child in view.info[i].children.clone() {
+            let position = view.items[child].row.map(|row| first.saturating_add(row));
+            view.info[child].position = position;
+            size = size.max(position.map_or(0, |at| at.saturating_add(1)));
         }
-        view.info[i].size = Some(whole(range.value).max(first.saturating_add(rows.len())));
+        view.info[i].size = Some(size);
     }
 }
 

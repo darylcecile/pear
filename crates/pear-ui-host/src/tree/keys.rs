@@ -2,7 +2,7 @@
 use super::Tree;
 use super::edit::{Delete, Editor, Move};
 use super::node::Node;
-use super::scroll::contains;
+use super::scroll::{Axis, contains};
 use crate::model::{Event, EventKind, Id, Key};
 use parley::Layout;
 
@@ -93,9 +93,13 @@ impl Tree {
     }
 
     fn scroll_key(&mut self, press: Press) {
-        let start = self.focused_index().unwrap_or_else(|| self.scroll_target());
-        let mut index = start;
-        while index > 0 && !self.nodes[index].scrolls() {
+        let axis = match press.key {
+            Key::Left | Key::Right => Axis::X,
+            _ => Axis::Y,
+        };
+        let start = self.focused_index();
+        let mut index = start.unwrap_or_else(|| self.scroll_target(axis));
+        while index > 0 && !self.nodes[index].scrolls_on(axis) {
             index = self.nodes[index].parent;
         }
         let page = (f64::from(self.nodes[index].rect.h) - LINE).max(LINE);
@@ -119,9 +123,9 @@ impl Tree {
     }
 
     /// The box to scroll without a focused node: under the pointer, or the largest one.
-    fn scroll_target(&self) -> usize {
+    fn scroll_target(&self, axis: Axis) -> usize {
         let area = |index: &usize| self.nodes[*index].rect.w * self.nodes[*index].rect.h;
-        let boxes = (0..self.nodes.len()).filter(|index| self.nodes[*index].scrolls());
+        let boxes = (0..self.nodes.len()).filter(|index| self.nodes[*index].scrolls_on(axis));
         let under = self.pointer.at.and_then(|at| {
             let mut boxes = boxes.clone().rev();
             boxes.find(|index| contains(self.nodes[*index].rect, at))

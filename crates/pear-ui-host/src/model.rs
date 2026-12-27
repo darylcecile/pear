@@ -288,6 +288,8 @@ pub struct Accessible {
     pub description: String,
     pub value: String,
     pub range: Range,
+    /// The place among the built rows, for a row of a list. Hidden rows count too.
+    pub row: Option<usize>,
     /// `None` if the content fits.
     pub scroll: Option<Scrolled>,
     pub bounds: Rect,

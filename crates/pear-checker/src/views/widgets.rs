@@ -16,7 +16,7 @@ fn canvas_name(at: &At, args: &mut Vec<Argument>) -> Result<()> {
         return Err(error(
             "P614",
             at.0,
-            "Give Canvas a label or set `decorative: true`.",
+            "Give Canvas a label or set `decorative: true`. The value must be the literal `true`.",
         ));
     }
     if label.is_none() {

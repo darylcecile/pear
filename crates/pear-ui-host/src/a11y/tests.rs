@@ -16,6 +16,7 @@ fn item(id: Id, depth: u32, role: Role, name: &str) -> Accessible {
         description: String::new(),
         value: String::new(),
         range: Range::default(),
+        row: None,
         scroll: None,
         bounds: Rect {
             x: 10.0,
@@ -60,8 +61,11 @@ fn lazy(id: Id, rows: &[Id]) -> Vec<Accessible> {
         step: 30.0,
     };
     let mut out = vec![list];
-    for &row in rows {
-        out.push(item(row, 1, Role::None, ""));
+    for (place, &row) in rows.iter().enumerate() {
+        out.push(Accessible {
+            row: Some(place),
+            ..item(row, 1, Role::None, "")
+        });
         out.push(item(row + 100, 2, Role::Text, "Message"));
     }
     out

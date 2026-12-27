@@ -19,6 +19,8 @@ struct Context {
     absorbs: bool,
     /// The last child of a stack is in front of the earlier ones.
     layer: Option<usize>,
+    /// The number of children so far.
+    children: usize,
 }
 
 impl Tree {
@@ -30,12 +32,15 @@ impl Tree {
             background: self.theme.token(Token::Background),
             absorbs: false,
             layer: None,
+            children: 0,
         }];
         contexts.resize(self.nodes.len(), contexts[0]);
         let mut items = Vec::new();
         let mut index = 1;
         while index < self.nodes.len() {
             let node = &self.nodes[index];
+            let place = contexts[node.parent].children;
+            contexts[node.parent].children += 1;
             if node.spec.flags.decorative {
                 index = node.end;
                 continue;
@@ -43,7 +48,11 @@ impl Tree {
             let mut context = self.context(&contexts, index);
             let role = self.role(index);
             if role != Role::None && !(role == Role::Text && context.absorbs) {
-                items.push(self.describe(index, role, context));
+                let list = self.nodes[node.parent].spec.role == Role::List;
+                items.push(Accessible {
+                    row: list.then_some(place),
+                    ..self.describe(index, role, context)
+                });
                 context.depth += 1;
             }
             context.absorbs |= absorbs(node);
@@ -69,6 +78,7 @@ impl Tree {
             opacity,
             background: over(fade(look.fill, opacity), behind),
             layer: None,
+            children: 0,
             ..parent
         }
     }
@@ -113,6 +123,7 @@ impl Tree {
                 .as_ref()
                 .map_or_else(String::new, |editor| editor.spoken()),
             range: spec.range,
+            row: None,
             scroll: scroll.map(|scroll| Scrolled {
                 offset: scroll.offset,
                 max: scroll.max,
