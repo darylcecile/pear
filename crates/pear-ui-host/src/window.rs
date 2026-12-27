@@ -21,22 +21,16 @@ use winit::keyboard::{Key as LogicalKey, ModifiersState, NamedKey};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{Theme, Window as OsWindow, WindowId};
 
-#[derive(Debug)]
+#[cfg(feature = "native-check")]
+mod probe;
+#[cfg(feature = "native-check")]
+pub use probe::native_check;
+
 enum UserEvent {
     Access(accesskit_winit::Event),
     Preferences(WindowId, Preferences),
     #[cfg(feature = "native-check")]
-    ProbeWake(WindowId),
-    #[cfg(feature = "native-check")]
-    Probe(WindowId, Probe),
-}
-
-#[cfg(feature = "native-check")]
-#[derive(Debug)]
-enum Probe {
-    Resize(f64, f64),
-    Minimized(bool),
-    Close,
+    Probe(probe::Step),
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
@@ -75,6 +69,17 @@ struct Display {
     adapter: accesskit_winit::Adapter,
     renderer: Renderer,
     window: Arc<OsWindow>,
+}
+
+impl Native {
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(
+                arboard::Clipboard::new().map_err(|e| format!("cannot open UI clipboard: {e}"))?,
+            );
+        }
+        Ok(self.clipboard.as_mut().unwrap())
+    }
 }
 
 impl Drop for Native {
@@ -188,19 +193,6 @@ impl Window {
         self.native.as_ref()?.display.as_ref()
     }
 
-    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard> {
-        let native = self
-            .native
-            .as_mut()
-            .ok_or("headless windows use a private clipboard")?;
-        if native.clipboard.is_none() {
-            native.clipboard = Some(
-                arboard::Clipboard::new().map_err(|e| format!("cannot open UI clipboard: {e}"))?,
-            );
-        }
-        Ok(native.clipboard.as_mut().unwrap())
-    }
-
     pub fn input(&mut self, mut input: Input) -> Result<()> {
         if matches!(self.composition, Composition::DiscardCommit) {
             self.composition = Composition::Idle;
@@ -221,14 +213,13 @@ impl Window {
             Input::Key {
                 key: Key::Paste, ..
             } => {
-                let text = if self.native.is_none() {
-                    self.clipboard.clone()
-                } else {
-                    match self.clipboard()?.get_text() {
+                let text = match &mut self.native {
+                    None => self.clipboard.clone(),
+                    Some(native) => match native.clipboard()?.get_text() {
                         Ok(text) => text,
                         Err(arboard::Error::ContentNotAvailable) => return Ok(()),
                         Err(error) => return Err(format!("cannot read UI clipboard: {error}")),
-                    }
+                    },
                 };
                 input = Input::Text(text);
             }
@@ -244,12 +235,12 @@ impl Window {
         }
         self.check_ime_focus();
         if let Some(text) = self.tree.take_copied() {
-            if self.native.is_none() {
-                self.clipboard = text;
-            } else {
-                self.clipboard()?
+            match &mut self.native {
+                None => self.clipboard = text,
+                Some(native) => native
+                    .clipboard()?
                     .set_text(text)
-                    .map_err(|e| format!("cannot write UI clipboard: {e}"))?;
+                    .map_err(|e| format!("cannot write UI clipboard: {e}"))?,
             }
         }
         self.dirty = true;
@@ -291,7 +282,7 @@ impl Window {
         self.check_ime_focus();
         self.rebuild = false;
         self.dirty = true;
-        self.tick()?;
+        self.tick();
         if self.redraw {
             self.request_redraw();
             if self.native.is_some() {
@@ -317,27 +308,25 @@ impl Window {
     }
 
     fn accessibility(&mut self) {
-        let Some(native) = &mut self.native else {
-            return;
-        };
-        let Some(display) = &mut native.display else {
-            return;
-        };
-        display.adapter.update_if_active(|| {
-            #[cfg(feature = "native-check")]
-            {
-                native.accessibility_updates += 1;
-            }
-            a11y::update(
-                &self.tree.accessible(),
-                &native.title,
-                display.window.scale_factor() as f32,
-            )
-            .expect("active accessibility adapter requires a tree")
-        });
+        if let Some(native) = &mut self.native
+            && let Some(display) = &mut native.display
+        {
+            display.adapter.update_if_active(|| {
+                #[cfg(feature = "native-check")]
+                {
+                    native.accessibility_updates += 1;
+                }
+                a11y::update(
+                    &self.tree.accessible(),
+                    &native.title,
+                    display.window.scale_factor() as f32,
+                )
+                .expect("active accessibility adapter requires a tree")
+            });
+        }
     }
 
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self) {
         let now = Instant::now();
         let elapsed = if self.native.is_some() {
             now.duration_since(self.start)
@@ -366,14 +355,13 @@ impl Window {
             self.wake = None;
         }
         self.dirty = false;
-        Ok(())
     }
 
     fn draw(&mut self) -> Result<()> {
         let requested = self.native.as_mut().unwrap().redraw_requested;
         self.native.as_mut().unwrap().redraw_requested = false;
         if self.dirty || self.wake.is_some_and(|t| t <= Instant::now()) {
-            self.tick()?;
+            self.tick();
         }
         let native = self.native.as_mut().unwrap();
         if native.occluded || (!self.redraw && requested) {
@@ -391,7 +379,7 @@ impl Window {
 
     pub fn screenshot(&mut self, path: &str) -> Result<()> {
         if self.dirty {
-            self.tick()?;
+            self.tick();
             if self.redraw {
                 self.request_redraw();
             }
@@ -436,7 +424,7 @@ impl Window {
                 return Ok(true);
             }
             if self.dirty {
-                self.tick()?;
+                self.tick();
                 if self.rebuild {
                     return Ok(true);
                 }
@@ -448,7 +436,7 @@ impl Window {
                     .map(|t| t.saturating_duration_since(Instant::now())),
             )?;
             if self.wake.is_some_and(|t| t <= Instant::now()) {
-                self.tick()?;
+                self.tick();
                 if self.redraw {
                     self.request_redraw();
                 }
@@ -681,23 +669,7 @@ impl Window {
                 self.input(Input::ReduceMotion(prefs.reduced_motion.is_reduce()))?;
             }
             #[cfg(feature = "native-check")]
-            UserEvent::ProbeWake(window) if window == id => self.rebuild = true,
-            #[cfg(feature = "native-check")]
-            UserEvent::Probe(window, command) if window == id => {
-                let window = self.display().unwrap().window.clone();
-                match command {
-                    Probe::Resize(width, height) => {
-                        let _ = window.request_inner_size(LogicalSize::new(width, height));
-                    }
-                    Probe::Minimized(value) => window.set_minimized(value),
-                    Probe::Close => {
-                        #[cfg(target_os = "macos")]
-                        crate::abi::native_request_close(&window)?;
-                        #[cfg(not(target_os = "macos"))]
-                        self.handle(WindowEvent::CloseRequested)?;
-                    }
-                }
-            }
+            UserEvent::Probe(step) => step(self),
             _ => {}
         }
         Ok(())
@@ -866,201 +838,6 @@ fn probe_frame() -> Frame {
     }
 }
 
-#[cfg(feature = "native-check")]
-fn probe_until(window: &mut Window, ready: impl Fn(&Window) -> bool) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !ready(window) {
-        let now = Instant::now();
-        if now >= deadline {
-            let native = window.native.as_ref().unwrap();
-            return Err(format!(
-                "native probe timed out: OS size={:?}, scene={:?}, dirty={}, redraw={}, requested={}, occluded={}, frames={}",
-                native.display.as_ref().unwrap().window.inner_size(),
-                window.last.as_ref().map(|s| (s.width, s.height)),
-                window.dirty,
-                window.redraw,
-                native.redraw_requested,
-                native.occluded,
-                native.frames,
-            ));
-        }
-        window.pump(Some(deadline - now))?;
-    }
-    Ok(())
-}
-
-/// A bounded driver for our own windows. Clipboard checks use the headless clipboard.
-#[cfg(feature = "native-check")]
-pub fn native_check(screenshot: &str) -> Result<()> {
-    let mut headless = Window::new(String::new(), 640., 400., true)?;
-    headless.commit(probe_frame())?;
-    headless.input(Input::Focus(2))?;
-    headless.input(key_input("SelectAll")?)?;
-    headless.input(key_input("Copy")?)?;
-    headless.input(key_input("End")?)?;
-    headless.input(key_input("Paste")?)?;
-    assert_eq!(headless.clipboard, "Read one chapter");
-    assert!(headless.pop_event().is_some_and(|e| matches!(
-        e.kind, EventKind::Text(ref text) if text == "Read one chapterRead one chapter"
-    )));
-
-    for sequence in 0..3 {
-        let mut window = Window::new(format!("Pear UI probe {sequence}"), 640., 400., false)?;
-        window.commit(probe_frame())?;
-        probe_until(&mut window, |w| w.native.as_ref().unwrap().frames > 0)?;
-        if sequence == 0 {
-            probe_native_events(&mut window, screenshot)?;
-        }
-        probe_command(&window, Probe::Close)?;
-        assert!(!window.next()?);
-    }
-    println!("native: three sequential windows closed; own close-button action verified");
-    Ok(())
-}
-
-#[cfg(feature = "native-check")]
-fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
-    let native = window.native.as_ref().unwrap();
-    let os = native.display.as_ref().unwrap().window.clone();
-    #[cfg(target_os = "macos")]
-    {
-        crate::abi::native_accessibility_children(&os)?;
-        probe_until(window, |w| {
-            w.native.as_ref().unwrap().accessibility_updates > 0
-        })?;
-        assert!(crate::abi::native_accessibility_children(&os)? > 0);
-        println!("native: accesskit_winit activated through NSView accessibilityChildren");
-    }
-
-    // The first notification subscription and first presentation may still be pending.
-    probe_wait(window, Duration::from_secs(1))?;
-    let inputs = window.native.as_ref().unwrap().inputs;
-    let (cpu, wall, frames) = probe_wait(window, Duration::from_secs(3))?;
-    let inputs = window.native.as_ref().unwrap().inputs - inputs;
-    println!(
-        "idle: wall_s={:.3} cpu_ms={:.3} frames={frames} inputs={inputs}",
-        wall.as_secs_f64(),
-        cpu.as_secs_f64() * 1000.
-    );
-    assert_eq!(inputs, 0, "native input interrupted the idle measurement");
-    assert_eq!(frames, 0);
-    assert!(cpu < Duration::from_millis(150));
-
-    for (width, height) in [(720., 420.), (600., 380.), (680., 440.)] {
-        probe_command(window, Probe::Resize(width, height))?;
-        probe_until(window, |w| {
-            let Some(scene) = &w.last else {
-                return false;
-            };
-            scene.width == (width * os.scale_factor()) as u32
-                && scene.height == (height * os.scale_factor()) as u32
-                && !w.redraw
-        })
-        .map_err(|error| format!("resize to {width}x{height}: {error}"))?;
-    }
-    window.input(Input::Focus(2))?;
-    window.handle(WindowEvent::Ime(Ime::Enabled))?;
-    window.handle(WindowEvent::Ime(Ime::Preedit(
-        "にほん".into(),
-        Some((0, 9)),
-    )))?;
-    assert!(window.events.is_empty());
-    window.handle(WindowEvent::Ime(Ime::Commit("日本".into())))?;
-    assert!(window.pop_event().is_some_and(|e| matches!(
-        e.kind, EventKind::Text(ref text) if text.contains("日本")
-    )));
-    window.input(key_input("Tab")?)?;
-    assert!(
-        window
-            .tree
-            .accessible()
-            .iter()
-            .any(|a| a.id == 3 && a.focused)
-    );
-
-    for scheme in [mundy::ColorScheme::Dark, mundy::ColorScheme::Light] {
-        let mut prefs = Preferences::default();
-        prefs.color_scheme = scheme;
-        prefs.contrast = mundy::Contrast::More;
-        prefs.reduced_motion = mundy::ReducedMotion::Reduce;
-        window.handle_user(UserEvent::Preferences(os.id(), prefs))?;
-        window.tick()?;
-    }
-    window.input(Input::Resize {
-        width: 680.,
-        height: 440.,
-        scale: 1.5,
-    })?;
-    window.tick()?;
-    assert_eq!(window.last.as_ref().unwrap().width, 1020);
-    let size = os.inner_size();
-    window.handle(WindowEvent::Resized(size))?;
-    window.tick()?;
-    window.request_redraw();
-    window.pump(Some(Duration::ZERO))?;
-    window.screenshot(screenshot)?;
-
-    probe_command(window, Probe::Minimized(true))?;
-    probe_until(window, |w| w.native.as_ref().unwrap().occluded)?;
-    assert!(window.wake.is_none());
-    let frames = window.native.as_ref().unwrap().frames;
-    window.input(Input::HighContrast(false))?;
-    window.tick()?;
-    assert!(window.wake.is_none());
-    assert_eq!(frames, window.native.as_ref().unwrap().frames);
-    probe_command(window, Probe::Minimized(false))?;
-    probe_until(window, |w| {
-        let native = w.native.as_ref().unwrap();
-        !native.occluded && native.frames > frames && !w.redraw
-    })?;
-    println!(
-        "native: OS resize/minimize/restore; synthetic IME/preferences/scale; headless clipboard verified"
-    );
-    Ok(())
-}
-
-#[cfg(feature = "native-check")]
-fn probe_command(window: &Window, command: Probe) -> Result<()> {
-    let native = window.native.as_ref().unwrap();
-    let id = native.display.as_ref().unwrap().window.id();
-    // AppKit can emit events synchronously from window mutations. Keep them
-    // inside the pump, where winit has an installed event handler.
-    native
-        .proxy
-        .send_event(UserEvent::Probe(id, command))
-        .map_err(|e| e.to_string())
-}
-
-#[cfg(feature = "native-check")]
-fn probe_wait(window: &mut Window, duration: Duration) -> Result<(Duration, Duration, u64)> {
-    window.rebuild = false;
-    let native = window.native.as_ref().unwrap();
-    let frames = native.frames;
-    let proxy = native.proxy.clone();
-    let id = native.display.as_ref().unwrap().window.id();
-    let cpu = crate::abi::process_cpu_time()?;
-    let wall = Instant::now();
-    let wake = std::thread::spawn(move || {
-        std::thread::sleep(duration);
-        proxy.send_event(UserEvent::ProbeWake(id))
-    });
-    let open = window.next()?;
-    let elapsed = wall.elapsed();
-    let cpu = crate::abi::process_cpu_time()?.saturating_sub(cpu);
-    wake.join()
-        .map_err(|_| "probe wake thread panicked")?
-        .map_err(|e| e.to_string())?;
-    if !open || elapsed < duration {
-        return Err("unexpected input or close interrupted the native idle probe".into());
-    }
-    window.rebuild = false;
-    Ok((
-        cpu,
-        elapsed,
-        window.native.as_ref().unwrap().frames - frames,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1148,6 +925,16 @@ mod tests {
             EventKind::Text("P日s".into())
         );
         assert!(window.events.is_empty());
+        // Only the commit of the interrupted composition is lost, not a later one.
+        window.ime(preview()).unwrap();
+        window.input(Input::Active(false)).unwrap();
+        window.ime(clear()).unwrap();
+        window.input(Input::Active(true)).unwrap();
+        window.ime(Ime::Commit("本".into())).unwrap();
+        assert_eq!(
+            window.pop_event().unwrap().kind,
+            EventKind::Text("P日本s".into())
+        );
         window.ime(preview()).unwrap();
         window.commit(Frame::default()).unwrap();
         let mut next = field("New");
@@ -1232,5 +1019,129 @@ mod tests {
                 kind: EventKind::Text("é".into())
             }
         );
+    }
+
+    #[test]
+    fn a_native_key_and_its_name_mean_the_same() {
+        let none = ModifiersState::empty();
+        let shift = ModifiersState::SHIFT;
+        let (command, word) = if cfg!(target_os = "macos") {
+            (ModifiersState::SUPER, ModifiersState::ALT)
+        } else {
+            (ModifiersState::CONTROL, ModifiersState::CONTROL)
+        };
+        let named = LogicalKey::Named;
+        let letter = |c: &str| LogicalKey::Character(c.into());
+        for (key, mods, name) in [
+            (named(NamedKey::Tab), none, "Tab"),
+            (named(NamedKey::Tab), shift, "Shift+Tab"),
+            (named(NamedKey::Enter), none, "Enter"),
+            (named(NamedKey::Space), none, "Space"),
+            (named(NamedKey::Escape), none, "Escape"),
+            (named(NamedKey::Backspace), none, "Backspace"),
+            (named(NamedKey::Backspace), word, "WordBackspace"),
+            (named(NamedKey::Delete), none, "Delete"),
+            (named(NamedKey::Delete), word, "WordDelete"),
+            (named(NamedKey::ArrowLeft), shift, "Shift+Left"),
+            (named(NamedKey::ArrowLeft), word, "WordLeft"),
+            (named(NamedKey::ArrowRight), none, "ArrowRight"),
+            (named(NamedKey::ArrowRight), word | shift, "Shift+WordRight"),
+            (named(NamedKey::ArrowUp), none, "Up"),
+            (named(NamedKey::ArrowDown), none, "Down"),
+            (named(NamedKey::Home), none, "Home"),
+            (named(NamedKey::End), none, "End"),
+            (named(NamedKey::PageUp), none, "PageUp"),
+            (named(NamedKey::PageDown), none, "PageDown"),
+            (letter("a"), command, "SelectAll"),
+            (letter("C"), command, "Copy"),
+            (letter("x"), command, "Cut"),
+            (letter("v"), command, "Paste"),
+        ] {
+            let mut expected = key_input(name).unwrap();
+            if let Input::Key { command: held, .. } = &mut expected {
+                *held = mods.contains(command);
+            }
+            assert_eq!(
+                keyboard(key, Some("\u{1b}"), mods),
+                Some(expected),
+                "{name}"
+            );
+        }
+        assert!(key_input("Hyper").is_err());
+
+        let typed = Some(Input::Text("é".into()));
+        assert_eq!(keyboard(letter("é"), Some("é"), none), typed);
+        for (key, text, mods) in [
+            (letter("k"), Some("k"), command),
+            (letter("k"), Some("\u{b}"), none),
+            (letter("k"), None, none),
+            (LogicalKey::Dead(None), Some("k"), command),
+            (named(NamedKey::F1), None, none),
+        ] {
+            assert_eq!(keyboard(key, text, mods), None);
+        }
+    }
+
+    #[test]
+    fn refuses_input_outside_the_limits_and_stays_usable() {
+        for (width, height) in [(0., 100.), (100., f32::NAN), (16_384., 16_384.)] {
+            assert!(Window::new(String::new(), width, height, true).is_err());
+        }
+        let mut window = open("a");
+        let resize = |scale| Input::Resize {
+            width: 640.,
+            height: 400.,
+            scale,
+        };
+        let long = "x".repeat(MAX_TEXT + 1);
+        for (input, expected) in [
+            (resize(100.), "invalid UI window"),
+            (Input::SetValue(2, f64::NAN), "must be finite"),
+            (Input::Text(long.as_str().into()), "exceeds 1 MiB"),
+            (Input::SetText(2, long.as_str().into()), "exceeds 1 MiB"),
+        ] {
+            let error = window.input(input).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        for ime in [Ime::Preedit(long.clone(), None), Ime::Commit(long.clone())] {
+            assert!(window.ime(ime).unwrap_err().contains("exceeds 1 MiB"));
+        }
+        // The program does not read its events: the count and the bytes have a limit.
+        let event = |kind| Event { node: 2, kind };
+        let text = || event(EventKind::Text(long[1..].into()));
+        for make in [&text as &dyn Fn() -> Event, &|| event(EventKind::Click)] {
+            let accepted = (0..5000).take_while(|_| window.enqueue(make()).is_ok());
+            assert!(matches!(accepted.count(), 16 | 4096));
+            while window.pop_event().is_some() {}
+        }
+        window.input(Input::Text("b".into())).unwrap();
+        assert!(window.next().unwrap());
+        let expected = Some(event(EventKind::Text("ab".into())));
+        assert_eq!(window.pop_event(), expected);
+        // Without a field the composed text goes nowhere.
+        window.commit(Frame::default()).unwrap();
+        window.ime(Ime::Preedit("b".into(), None)).unwrap();
+        window.ime(Ime::Commit("b".into())).unwrap();
+        assert_eq!(window.pop_event(), None);
+    }
+
+    #[test]
+    fn a_screenshot_needs_a_frame_and_a_place_for_the_file() {
+        let mut window = Window::new(String::new(), 64., 40., true).unwrap();
+        let error = window.screenshot("unused.png").unwrap_err();
+        assert!(error.to_string().contains("build a UI frame"), "{error}");
+        window.commit(field("a")).unwrap();
+        if Renderer::new(None).is_ok() {
+            let error = window.screenshot("/missing/folder/a.png").unwrap_err();
+            assert!(error.to_string().contains("cannot create"), "{error}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_native_window_opens_only_on_the_main_thread() {
+        let open = || Window::new(String::new(), 64., 40., false).err();
+        let error = std::thread::spawn(open).join().unwrap().unwrap();
+        assert!(error.to_string().contains("main thread"), "{error}");
     }
 }

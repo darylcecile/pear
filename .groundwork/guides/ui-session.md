@@ -51,9 +51,20 @@ requests and the close-button action, and activates accesskit through our own
 NSView. Native mutations run inside a user-event callback: AppKit can emit
 events synchronously, so winit's pump must have its handler installed.
 The check never reads or writes the user's clipboard. Clipboard behavior uses
-the private headless clipboard. IME, preference and scale-change payloads are
-synthetic; they use the production handlers. The saved PNG uses the same scene
-and renderer as the native window. Inspect it separately from the command result.
+the private headless clipboard. Tab and Return are AppKit key events which the
+probe sends to its own window. Pointer, wheel, focus, IME, preference and
+scale-change payloads are synthetic; they use the production handlers. The saved
+PNG uses the same scene and renderer as the native window. Inspect it separately
+from the command result.
+
+The probe is the test target `tests/native.rs`, behind the feature `native-check`.
+`cargo test --all-features` and the coverage check thus open its windows and need a
+display. Plain `cargo test` does not. Without a path the probe writes its PNG to a
+temporary folder.
+
+`tests/gallery.rs` draws each widget kind and state in each theme, without a window.
+To see the pictures, give an existing folder with an absolute path:
+`PEAR_UI_GALLERY="$PWD/target" cargo test -p pear-ui-host --test gallery`.
 
 Linux runtime behavior, a physical live-resize drag, real monitor switching,
 real IME selection and user system-preference changes need separate observation.
@@ -61,9 +72,9 @@ Do not report the synthetic checks as those observations.
 
 ## Frame workload
 
-`cargo run --release -p pear-ui-host --example frame -- 1000 240` measures
+`cargo bench -p pear-ui-host --bench frame -- 1000 240` measures
 process CPU across session calls, commit, tick and scene creation. It excludes
 GPU presentation. A clipped column contains 1,000 retained labels and one parent.
 One label changes each frame. Thirty warmup frames precede 240 measured frames.
-Repeat with `10000` to check scaling. The example reports p50 and p95, not just
+Repeat with `10000` to check scaling. The benchmark reports p50 and p95, not just
 an average. Keep machine/workload details with any reported measurements.

@@ -8,20 +8,20 @@
       "kind": "constraint"
     },
     "ui-session-quality": {
-      "command": "cargo clippy --locked -j3 -p pear-ui-host --all-targets --features native-check -- -D warnings && rustfmt --edition 2024 --check --config skip_children=true crates/pear-ui-host/src/lib.rs crates/pear-ui-host/src/abi.rs crates/pear-ui-host/src/session.rs crates/pear-ui-host/src/window.rs crates/pear-ui-host/examples/frame.rs crates/pear-ui-host/examples/native.rs",
-      "expect": "The host and its examples have no clippy warnings; session-owned Rust files are formatted.",
+      "command": "cargo clippy --locked -j3 -p pear-ui-host --all-targets --features native-check -- -D warnings && rustfmt --edition 2024 --check --config skip_children=true crates/pear-ui-host/src/lib.rs crates/pear-ui-host/src/abi.rs crates/pear-ui-host/src/session.rs crates/pear-ui-host/src/window.rs crates/pear-ui-host/src/window/probe.rs crates/pear-ui-host/benches/frame.rs crates/pear-ui-host/tests/native.rs crates/pear-ui-host/tests/gallery.rs",
+      "expect": "The host, its tests and its benchmark have no clippy warnings; session-owned Rust files are formatted.",
       "paths": ["crates/pear-ui-host/**"],
       "kind": "constraint"
     },
     "ui-session-frame": {
-      "command": "cargo run --locked --release -j3 -p pear-ui-host --example frame -- 1000 240 && cargo run --locked --release -j3 -p pear-ui-host --example frame -- 10000 120",
+      "command": "cargo bench --locked -j3 -p pear-ui-host --bench frame -- 1000 240 && cargo bench --locked -j3 -p pear-ui-host --bench frame -- 10000 120",
       "expect": "Release session/commit/tick/scene workloads generate real content and report process CPU p50/p95 at 1,000 and 10,000 widgets.",
       "paths": ["crates/pear-ui-host/**"],
       "kind": "performance"
     },
     "ui-session-native": {
-      "command": "cargo run --locked --release -j3 -p pear-ui-host --features native-check --example native -- \"$GROUNDWORK_EVIDENCE_DIR/native-ui.png\"",
-      "expect": "Probe-owned windows render, sleep with no idle frames, activate accesskit, resize, minimize, restore and close in sequence. Synthetic input/preferences/scale payloads and private headless clipboard assertions pass.",
+      "command": "cargo test --locked --release -j3 -p pear-ui-host --features native-check --test native -- \"$GROUNDWORK_EVIDENCE_DIR/native-ui.png\"",
+      "expect": "Probe-owned windows render, sleep with no idle frames, activate accesskit, resize, minimize, restore and close in sequence. Real key events, event loop errors, synthetic input/preferences/scale payloads and private headless clipboard assertions pass.",
       "paths": ["crates/pear-ui-host/**"],
       "artifacts": ["native-ui.png"],
       "kind": "workflow"

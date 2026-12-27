@@ -1,6 +1,7 @@
-//! cargo run --release -p pear-ui-host --example frame -- 1000 240
+//! cargo bench -p pear-ui-host --bench frame -- 1000 240
 //! Measures process CPU for session calls, commit, layout, tick and scene creation;
 //! no GPU presentation. One retained label changes per frame in a clipped column.
+//! Without numbers, a debug build does a short run to show that the workload works.
 use pear_ui_host::model::{Flags, Kind, NodeSpec, Role, Style};
 use pear_ui_host::process_cpu_time;
 use pear_ui_host::session::{Pass, Session};
@@ -48,15 +49,15 @@ fn percentile(samples: &[Duration], percentile: usize) -> f64 {
 }
 
 fn main() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().collect();
-    let widgets = args
-        .get(1)
-        .map_or(Ok(1000), |s| s.parse::<usize>())
-        .map_err(|e| e.to_string())?;
-    let frames = args
-        .get(2)
-        .map_or(Ok(240), |s| s.parse::<usize>())
-        .map_err(|e| e.to_string())?;
+    // Cargo adds `--bench`.
+    let mut args = std::env::args().skip(1).filter(|arg| !arg.starts_with('-'));
+    let mut number = |default| match args.next() {
+        Some(arg) => arg.parse::<usize>().map_err(|e| format!("{arg}: {e}")),
+        None => Ok(default),
+    };
+    let short = cfg!(debug_assertions);
+    let widgets = number(if short { 100 } else { 1000 })?;
+    let frames = number(if short { 20 } else { 240 })?;
     if widgets == 0 || widgets > 60_000 || frames < 20 {
         return Err("use 1..60000 widgets and at least 20 measured frames".into());
     }

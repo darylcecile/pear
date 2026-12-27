@@ -11,9 +11,14 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 native-check = []
 
-[[example]]
+[[test]]
 name = "native"
+harness = false
 required-features = ["native-check"]
+
+[[bench]]
+name = "frame"
+harness = false
 
 [dependencies]
 accesskit = "0.25"
