@@ -90,6 +90,8 @@ impl Drop for Native {
 enum Composition {
     #[default]
     Idle,
+    /// WM_IME_STARTCOMPOSITION until the result or end. None if the field lost focus.
+    Windows(Option<Id>),
     Preview(Id),
     DiscardCommit,
 }
@@ -240,6 +242,7 @@ impl Window {
         for event in self.tree.input(input) {
             self.enqueue(event)?;
         }
+        self.check_ime_focus();
         if let Some(text) = self.tree.take_copied() {
             if self.native.is_none() {
                 self.clipboard = text;
@@ -285,6 +288,7 @@ impl Window {
 
     pub fn commit(&mut self, frame: Frame) -> Result<()> {
         self.tree.commit(frame);
+        self.check_ime_focus();
         self.rebuild = false;
         self.dirty = true;
         self.tick()?;
@@ -593,15 +597,39 @@ impl Window {
         self.input(input)
     }
 
+    fn check_ime_focus(&mut self) {
+        if let Composition::Windows(Some(owner)) = self.composition
+            && self.tree.ime_target() != Some(owner)
+        {
+            self.composition = Composition::Windows(None);
+        }
+    }
+
     fn ime(&mut self, ime: Ime) -> Result<()> {
+        self.platform_ime(ime, cfg!(target_os = "windows"))
+    }
+
+    fn platform_ime(&mut self, ime: Ime, enabled_starts_composition: bool) -> Result<()> {
         let target = self.tree.ime_target();
         let previous = std::mem::take(&mut self.composition);
-        // Focus can leave and return to the same field. Its editor has already cancelled.
-        let interrupted = matches!(previous, Composition::Preview(id)
-            if Some(id) != target || !self.tree.composing());
+        let interrupted = match previous {
+            Composition::Windows(owner) => owner.is_none() || owner != target,
+            Composition::Preview(id) => Some(id) != target || !self.tree.composing(),
+            _ => false,
+        };
         match ime {
+            Ime::Enabled if enabled_starts_composition => {
+                self.composition = Composition::Windows(target);
+            }
             Ime::Enabled => {}
             Ime::Disabled => self.input(Input::Compose(None))?,
+            Ime::Preedit(text, _) if matches!(previous, Composition::Windows(_)) => {
+                // Windows can send the result at WM_IME_ENDCOMPOSITION, before Disabled.
+                if !interrupted {
+                    self.input(Input::Compose((!text.is_empty()).then_some(text)))?;
+                }
+                self.composition = previous;
+            }
             Ime::Preedit(text, _) if text.is_empty() => {
                 self.input(Input::Compose(None))?;
                 // Winit sends a clear immediately before a commit, but also on cancellation.
@@ -930,8 +958,8 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
         })
         .map_err(|error| format!("resize to {width}x{height}: {error}"))?;
     }
-    window.handle(WindowEvent::Ime(Ime::Enabled))?;
     window.input(Input::Focus(2))?;
+    window.handle(WindowEvent::Ime(Ime::Enabled))?;
     window.handle(WindowEvent::Ime(Ime::Preedit(
         "にほん".into(),
         Some((0, 9)),
@@ -1149,6 +1177,39 @@ mod tests {
         let mut pair = field("");
         pair.nodes[2] = pair.nodes[1].clone();
         pair.nodes[2].id = 6;
+        for windows in [true, false] {
+            window.commit(pair.clone()).unwrap();
+            window.input(Input::Focus(2)).unwrap();
+            window.platform_ime(Ime::Enabled, windows).unwrap();
+            window.input(Input::Focus(6)).unwrap();
+            window.ime(preview()).unwrap();
+            window.ime(clear()).unwrap();
+            window.ime(Ime::Commit("日".into())).unwrap();
+            window.ime(Ime::Disabled).unwrap();
+            let edit = Event {
+                node: 6,
+                kind: EventKind::Text("日".into()),
+            };
+            assert_eq!(window.pop_event(), (!windows).then_some(edit));
+        }
+
+        window.commit(pair.clone()).unwrap();
+        window.input(Input::Focus(6)).unwrap();
+        window.platform_ime(Ime::Enabled, true).unwrap();
+        window.input(Input::Focus(2)).unwrap();
+        window.input(Input::Focus(6)).unwrap();
+        window.ime(clear()).unwrap();
+        window.ime(Ime::Commit("日".into())).unwrap();
+        window.ime(Ime::Disabled).unwrap();
+        window.platform_ime(Ime::Enabled, true).unwrap();
+        window.ime(clear()).unwrap();
+        window.ime(Ime::Commit("é".into())).unwrap();
+        window.ime(Ime::Disabled).unwrap();
+        assert_eq!(
+            window.pop_event().unwrap().kind,
+            EventKind::Text("é".into())
+        );
+
         window.commit(pair).unwrap();
         window.input(Input::Focus(2)).unwrap();
         window.ime(preview()).unwrap();
