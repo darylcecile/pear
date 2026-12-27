@@ -201,9 +201,7 @@ fn library_members(
                     }
                     let detail = if import.module == "std.ui" && pear_checker::is_widget_function(f)
                     {
-                        let mut public = f.clone();
-                        public.parameters.drain(..2);
-                        declaration_signature(&public, &module.source, "view")
+                        declaration_signature(f, &module.source, "view", 2)
                     } else {
                         function_signature(f, &module.source)
                     };
@@ -1706,7 +1704,7 @@ fn find_name_range(source: &SourceFile, span: &Span, name: &str) -> Option<Value
 }
 
 fn function_signature(function: &ast::FunctionDecl, source: &SourceFile) -> String {
-    declaration_signature(function, source, "fn")
+    declaration_signature(function, source, "fn", 0)
 }
 
 fn view_signature(view: &ast::ViewDecl, source: &SourceFile) -> String {
@@ -1714,6 +1712,7 @@ fn view_signature(view: &ast::ViewDecl, source: &SourceFile) -> String {
         &view.function,
         source,
         if view.cached { "cached view" } else { "view" },
+        0,
     )
 }
 
@@ -1721,10 +1720,12 @@ fn declaration_signature(
     function: &ast::FunctionDecl,
     source: &SourceFile,
     keyword: &str,
+    hidden_inputs: usize,
 ) -> String {
     let params = function
         .parameters
         .iter()
+        .skip(hidden_inputs)
         .map(|parameter| {
             let mut detail = parameter_detail(parameter);
             if let Some(default) = &parameter.default
@@ -1732,9 +1733,9 @@ fn declaration_signature(
                     .text
                     .get(default.span.start.offset..default.span.end.offset)
             {
-                match (keyword, text) {
-                    ("view", "no_action" | "no_view") => detail.push_str(" (optional)"),
-                    ("view", "default_style") => detail.push_str(" = Style()"),
+                match (source.path.as_str(), text) {
+                    ("stdlib/std/ui.pr", "no_action" | "no_view") => detail.push_str(" (optional)"),
+                    ("stdlib/std/ui.pr", "default_style") => detail.push_str(" = Style()"),
                     _ => {
                         detail.push_str(" = ");
                         detail.push_str(text);

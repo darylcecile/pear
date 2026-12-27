@@ -154,12 +154,13 @@ impl Lower<'_> {
             condition: at.binary(at.name(&cursor), "<", end),
             body: at.block(inner),
         }));
+        self.after_loop(&at, dest);
         self.scope = outer;
         Ok(())
     }
 }
 
-pub(super) fn lazy_error(span: &Span) -> Diagnostic {
+pub(super) fn lazy_error(span: &Span) -> Box<Diagnostic> {
     error(
         "P616",
         span,

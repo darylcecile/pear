@@ -53,20 +53,18 @@ impl Lower<'_> {
         let ExprKind::ViewBlock(mut block) = content.value.kind else {
             return Err(bad());
         };
-        let [
-            Stmt {
-                kind: StmtKind::Expression(root),
-                ..
-            },
-        ] = block.statements.as_mut_slice()
-        else {
+        let [statement] = block.statements.as_mut_slice() else {
             return Err(bad());
+        };
+        let root = match &statement.kind {
+            StmtKind::Expression(call) | StmtKind::Widget { call, .. } => call,
+            _ => return Err(bad()),
         };
         let ExprKind::Call {
             callee,
             arguments: inputs,
             ..
-        } = &mut root.kind
+        } = &root.kind
         else {
             return Err(bad());
         };
@@ -76,8 +74,14 @@ impl Lower<'_> {
         if !self.widgets.contains_key(&canonical) {
             return Err(bad());
         }
+        if let Some(input) = inputs.iter().find(|a| a.mode == Take) {
+            return Err(error(
+                "P611",
+                &input.value.span,
+                "A root may run many times. Pass an input by reference or use `mut`, not `take`.",
+            ));
+        }
         self.reference("std.ui.Ui");
-        callee.kind = ExprKind::Name(self.reference(&canonical));
         let site = self.fresh();
         let open = |args| at.expr(ExprKind::Try(Box::new(at.ui("open", args))));
         let window = if test {
@@ -102,10 +106,11 @@ impl Lower<'_> {
             };
             w
         } else if run {
-            let title = arguments.pop().unwrap();
+            let mut title = arguments.pop().unwrap();
             if title.mode != Ref || title.label.as_ref().is_some_and(|l| l != "title") {
                 return Err(bad());
             }
+            self.expression(&mut title.value)?;
             let w = format!("$window${site}");
             out.push(at.bind(&w, true, open(vec![title])));
             w
@@ -127,30 +132,34 @@ impl Lower<'_> {
             w
         };
         let ui = || arg(Mut, at.name(&window));
+        let outer = self.scope.clone();
+        let outer_exits = std::mem::take(&mut self.exits);
         self.scope.build = true;
-        self.scope.root_input = true;
-        for a in inputs.iter_mut() {
-            if a.mode == Take {
-                return Err(error(
-                    "P611",
-                    &a.value.span,
-                    "A root may run many times. Pass an input by reference or use `mut`, not `take`.",
-                ));
-            }
-            self.expression(&mut a.value)?;
-        }
-        self.scope.build = false;
-        self.scope.root_input = false;
-        inputs.splice(..0, [ui(), arg(Ref, at.nat(site))]);
+        self.scope.root_pass = true;
+        self.block(&mut block)?;
+        self.scope = outer;
+        self.exits = outer_exits;
+        // A handler exits this pass, not the surrounding Pear function. A
+        // one-iteration loop gives inline root actions a normal checked exit.
+        let loan = at.expr(ExprKind::Unary {
+            operator: "mut".into(),
+            operand: Box::new(at.name(&window)),
+        });
         let pass = at.stmt(StmtKind::While {
             condition: at.ui("pass", vec![ui()]),
             body: at.block(vec![
-                at.stmt(StmtKind::Expression(at.ui(
-                    "enter",
-                    vec![ui(), arg(Ref, at.nat(site)), arg(Ref, at.nat(0))],
-                ))),
-                block.statements.remove(0),
-                at.stmt(StmtKind::Expression(at.ui("leave", vec![ui()]))),
+                at.bind(UI, true, loan),
+                at.command("enter", vec![arg(Ref, at.nat(site)), arg(Ref, at.nat(0))]),
+                at.bind(
+                    ROOT_DONE,
+                    true,
+                    at.expr(ExprKind::Literal(Literal::Bool(false))),
+                ),
+                at.stmt(StmtKind::Repeat {
+                    count: at.nat(1),
+                    body: block,
+                }),
+                at.command("leave", vec![]),
             ]),
         });
         if run {

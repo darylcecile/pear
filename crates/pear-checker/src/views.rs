@@ -11,19 +11,21 @@ use super::*;
 use Ownership::{Mut, Ref, Take};
 use loops::lazy_error;
 pub(super) use purity::{
-    Calls, call_target, check_purity, record_call, record_capture_dependencies, uses_builders,
+    Calls, call_target, check_purity, protect_inputs, record_call, record_capture_dependencies,
+    record_receiver, record_root, uses_builders,
 };
 pub(super) use storage::check_storage_contracts;
 
 type Modules = BTreeMap<String, ModuleUnit>;
-type Result<T> = std::result::Result<T, Diagnostic>;
+type Result<T> = std::result::Result<T, Box<Diagnostic>>;
 
 // Two dollars make a macro slot, never a source identifier.
 const UI: &str = "$ui$";
 const LIB: &str = "$widgets$";
+const ROOT_DONE: &str = "$root_done$";
 
-fn error(code: &str, span: &Span, message: impl Into<String>) -> Diagnostic {
-    Diagnostic::error(code, message, span.clone())
+fn error(code: &str, span: &Span, message: impl Into<String>) -> Box<Diagnostic> {
+    Box::new(Diagnostic::error(code, message, span.clone()))
 }
 
 struct At<'a>(&'a Span);
@@ -168,6 +170,16 @@ struct Widget {
     builtin: bool,
 }
 
+pub fn lowered_view_keyword(f: &FunctionDecl) -> Option<&'static str> {
+    if f.parameters.first().is_none_or(|p| p.name != UI) {
+        return None;
+    }
+    let first = f.body.as_ref()?.statements.first().map(|s| &s.kind);
+    let cached = matches!(first, Some(StmtKind::If {condition, ..})
+        if matches!(&condition.kind, ExprKind::Call {callee, ..} if matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.reuse")));
+    Some(if cached { "cached view" } else { "view" })
+}
+
 fn widgets(entry: &ModuleUnit, modules: &Modules) -> BTreeMap<String, Widget> {
     let mut widgets = BTreeMap::new();
     for unit in std::iter::once(entry).chain(modules.values()) {
@@ -286,7 +298,7 @@ pub fn lower_views(
             generic: false,
         };
         pass.statements(&mut unit.program.statements, Level::Module)
-            .map_err(|d| vec![d])?;
+            .map_err(|d| vec![*d])?;
         unit.program.has_views = false;
         if !pass.imports.is_empty() {
             pass.imports.insert("std.ui".into(), LIB.into());
@@ -310,7 +322,7 @@ struct Scope {
     build: bool,
     action: bool,
     pure_callback: bool,
-    root_input: bool,
+    root_pass: bool,
     cached: bool,
     locals: BTreeSet<String>,
     temps: BTreeSet<String>,
@@ -407,8 +419,23 @@ impl Lower<'_> {
 
     fn finish(&self, at: &At) -> Vec<Stmt> {
         let mut out = self.close(at, true);
-        out.push(at.stmt(StmtKind::Return(None)));
+        if self.scope.root_pass {
+            out.push(at.stmt(StmtKind::Assignment {
+                target: at.name(ROOT_DONE),
+                operator: "=".into(),
+                value: at.expr(ExprKind::Literal(Literal::Bool(true))),
+            }));
+            out.push(at.stmt(StmtKind::Break));
+        } else {
+            out.push(at.stmt(StmtKind::Return(None)));
+        }
         out
+    }
+
+    fn after_loop(&self, at: &At, out: &mut Vec<Stmt>) {
+        if self.scope.root_pass {
+            out.push(at.branch(at.name(ROOT_DONE), vec![at.stmt(StmtKind::Break)]));
+        }
     }
 
     fn view(&mut self, view: ViewDecl) -> Result<FunctionDecl> {

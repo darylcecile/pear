@@ -201,6 +201,13 @@ view App(mut items: List[Nat]) {
 
 #[test]
 fn lazy_rows_cached_views_and_manual_roots() {
+    accepts(
+        "import std.ui as ui\nvar n = 0\nvar window = try ui.test(view { Column() { Button(\"+\", on_click: fn() { n += 1 }) } })\nui.close(mut window)",
+    );
+    rejects(
+        "import std.ui as ui\nfn label() -> String { log(1)\n\"title\" }\nvar window = try ui.test(view { Text(label()) })",
+        "P610",
+    );
     let result = accepts(
         r#"
 import std.ui as kit

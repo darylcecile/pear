@@ -156,13 +156,6 @@ impl Lower<'_> {
                     self.expression(value)?;
                 }
                 StmtKind::Return(e) => {
-                    if self.scope.root_input {
-                        return Err(error(
-                            "P617",
-                            &stmt.span,
-                            "Return from a named view, not from an argument to the root view.",
-                        ));
-                    }
                     if in_view {
                         if e.is_some() {
                             return Err(error(
@@ -171,7 +164,8 @@ impl Lower<'_> {
                                 "A view or action returns no value. Use `return` on its own.",
                             ));
                         }
-                        stmts.extend(self.close(&at, true));
+                        stmts.extend(self.finish(&at));
+                        continue;
                     } else if let Some(e) = e {
                         self.expression(e)?;
                     }
@@ -211,7 +205,9 @@ impl Lower<'_> {
                     continue;
                 }
                 StmtKind::Break | StmtKind::Continue if in_view => {
-                    if self.scope.root_input && self.exits.is_empty() {
+                    if self.scope.root_pass
+                        && self.exits.iter().all(|exit| matches!(exit, Exit::Slot))
+                    {
                         return Err(error(
                             "P617",
                             &stmt.span,
@@ -244,7 +240,18 @@ impl Lower<'_> {
                 StmtKind::ValuePrototype { value, .. } => self.expression(value)?,
                 _ => {}
             }
-            stmts.push(stmt);
+            let after_loop = self.scope.root_pass
+                && matches!(
+                    stmt.kind,
+                    StmtKind::For { .. } | StmtKind::Repeat { .. } | StmtKind::While { .. }
+                );
+            if after_loop {
+                let span = stmt.span.clone();
+                stmts.push(stmt);
+                self.after_loop(&At(&span), stmts);
+            } else {
+                stmts.push(stmt);
+            }
         }
         Ok(())
     }
@@ -387,7 +394,7 @@ impl Lower<'_> {
                 self.scope.temps.clear();
                 self.scope.action = false;
                 self.scope.build = false;
-                self.scope.root_input = false;
+                self.scope.root_pass = false;
                 for p in parameters {
                     self.local(&p.name, &p.span)?;
                     if let Some(e) = &mut p.default {

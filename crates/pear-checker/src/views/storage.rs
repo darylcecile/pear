@@ -86,6 +86,11 @@ fn validate_stored_type(
         return;
     }
     match ty {
+        Type::Unknown => checker.error(
+            "P613",
+            "Give saved data an explicit type, for example `var names: List[String] = []`.",
+            span,
+        ),
         Type::Task(_) => checker.error(
             "P613",
             "A task cannot live in saved view state. Await it in an action.",
