@@ -124,6 +124,9 @@ impl Analysis {
                 .sources
                 .insert(unit.source.path.clone(), unit.source.text.clone());
             collect_sites(&module, unit, &checked.symbols, &mut analysis.sites);
+            if !checked.modules.contains_key("std.ui") {
+                continue;
+            }
             for s in &unit.program.statements {
                 let StmtKind::Function(f) = &s.kind else {
                     continue;
@@ -134,25 +137,27 @@ impl Analysis {
                     analysis.sites.remove(&canonical);
                     continue;
                 }
-                let lowered = f.parameters.first().is_some_and(|p| p.name == "$ui$");
-                if !(lowered || module == "std.ui" && pear_checker::is_widget_function(f)) {
+                let keyword = if module == "std.ui" && pear_checker::is_widget_function(f) {
+                    "view"
+                } else if let Some(keyword) = pear_checker::lowered_view_keyword(f) {
+                    keyword
+                } else {
                     continue;
-                }
-                let mut decl = f.clone();
-                decl.parameters.drain(..2);
-                let cached = lowered && f.body.as_ref().and_then(|b| b.statements.first())
-                    .is_some_and(|s| matches!(&s.kind, StmtKind::If {condition, ..} if matches!(&condition.kind, ExprKind::Call {callee,..} if matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.reuse"))));
-                let keyword = if cached { "cached view" } else { "view" };
+                };
                 let detail =
-                    declaration_signature(&decl, &unit.source, keyword).replace("$widgets$.", "");
+                    declaration_signature(f, &unit.source, keyword, 2).replace("$widgets$.", "");
                 analysis.view_signatures.insert(canonical.clone(), detail);
                 if let Some(signature) = analysis.functions.get_mut(&canonical) {
                     signature.parameters.drain(..2);
                 }
             }
         }
+        if !checked.modules.contains_key("std.ui") {
+            return analysis;
+        }
         for name in ["View", "Action", "Painter", "Signal"] {
             let ty = format!("std.ui.{name}");
+            analysis.functions.remove(&ty);
             if let Some(fields) = analysis.fields.get_mut(&ty) {
                 for field in fields.keys() {
                     analysis.sites.remove(&format!("{ty}.{field}"));
@@ -163,6 +168,11 @@ impl Analysis {
         analysis.symbols.retain(|id, symbol| {
             if symbol == "std.ui.begin_canvas" {
                 *symbol = "std.ui.Canvas".into();
+            } else if matches!(
+                symbol.as_str(),
+                "std.ui.View" | "std.ui.Action" | "std.ui.Painter" | "std.ui.Signal"
+            ) {
+                analysis.types.remove(id);
             } else if symbol
                 .strip_prefix("std.ui.")
                 .is_some_and(pear_checker::hidden_ui_operation)

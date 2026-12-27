@@ -68,6 +68,15 @@ impl Checker {
                 self.environment.insert(field, binding);
             }
         }
+        if self.has_views
+            && self.emit
+            && function
+                .parameters
+                .first()
+                .is_some_and(|p| p.name == "$ui$")
+        {
+            views::protect_inputs(self);
+        }
         for parameter in &function.parameters {
             if let Some(default) = &parameter.default {
                 let actual = self.expression(default);
@@ -336,6 +345,9 @@ impl Checker {
                 }
             }
             StmtKind::While { condition, body } => {
+                if self.has_views && self.emit {
+                    views::record_root(self, condition, body);
+                }
                 let ty = self.expression(condition);
                 self.expect(&Type::Bool, &ty, condition);
                 self.check_loop(body, None, None);

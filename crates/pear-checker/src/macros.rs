@@ -418,7 +418,10 @@ fn expand_unit(unit: &mut ModuleUnit, declarations: &Declarations) -> Result<()>
         let values = arguments(site, decl, &mut argument_budget)?;
         if key.0 == "std.testing" && key.1 == "test" {
             if matches!(test_targets.get(&site.target), Some(None)) {
-                return Err(error(&site.span, "Put @test on a function, not a view. Call ui.test(view { ... }) inside the function."));
+                return Err(error(
+                    &site.span,
+                    "Put @test on a function, not a view. Call ui.test(view { ... }) inside the function.",
+                ));
             }
             check_test(test_targets.get(&site.target).copied().flatten(), site)?;
         }
