@@ -527,7 +527,10 @@ log(data.sort([3, 1, 2]))
 log(data.range(1, 3))
 var grown = data.list[Int]()
 data.append(mut grown, 4)
-log(len(grown) - 1)
+data.append(mut grown, 5)
+data.append(mut grown, 6)
+data.remove(mut grown, 1)
+log(grown)
 log(len(data.set[Int]()))
 var mapping = data.map[String, Int]()
 data.put(mut mapping, "pear", 4)
@@ -621,7 +624,7 @@ log(actual.exit_code == expected.exit_code)
     assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
     let expected = concat!(
         "pear\ntrue\ntrue\nfalse\ntrue\nprovided\n3\n7\n2\n4\n0\n1\n1\n2\n2\n8\nmath error\n",
-        "[1, 2, 3]\n[1, 2]\n0\n0\n4\n[pear]\n[4]\ntrue\ndata error\n4\n5\nend\n",
+        "[1, 2, 3]\n[1, 2]\n[4, 6]\n0\n4\n[pear]\n[4]\ntrue\ndata error\n4\n5\nend\n",
         "ripe pear green\nripe pear\nripe pear\nripe pear\npear\npear\n",
         "2000-01-01T00:00:00.000Z\ntrue\ntrue\ntime error\n4\nripe\nlocal get\nlocal post\n",
         "true\nsocket is closed\nx\n0\n42\nlock error\n",

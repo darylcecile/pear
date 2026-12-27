@@ -1,9 +1,12 @@
 //! Checker-backed facts for editor features: expression types, resolved
 //! symbols, member tables, and declaration sites across loaded modules.
 
-use crate::{COMMENT, lexical_spans};
+use crate::{COMMENT, declaration_signature, lexical_spans};
 use pear_core::{
-    ast::{Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Stmt, StmtKind, ViewDecl},
+    ast::{
+        Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Program, Stmt, StmtKind,
+        ViewDecl,
+    },
     contracts::{CheckedProgram, ModuleUnit},
     types::{FunctionType, Type},
 };
@@ -69,6 +72,7 @@ pub(crate) struct Analysis {
     pub types: BTreeMap<NodeId, Type>,
     pub symbols: BTreeMap<NodeId, String>,
     pub functions: BTreeMap<String, FunctionType>,
+    pub view_signatures: BTreeMap<String, String>,
     pub fields: BTreeMap<String, BTreeMap<String, Type>>,
     pub nodes: Vec<Node>,
     pub bindings: Vec<BindingNode>,
@@ -81,7 +85,7 @@ pub(crate) struct Analysis {
 }
 
 impl Analysis {
-    pub fn new(checked: &CheckedProgram) -> Self {
+    pub fn new(checked: &CheckedProgram, original: &Program) -> Self {
         let mut analysis = Self {
             types: checked.types.clone(),
             symbols: checked.symbols.clone(),
@@ -95,7 +99,11 @@ impl Analysis {
             nodes: &mut analysis.nodes,
             bindings: &mut analysis.bindings,
         };
-        collector.statements(&checked.entry.program.statements);
+        let entry = if original.has_views || checked.entry.program.statements.iter().any(|s|
+            matches!(&s.kind, StmtKind::Import(i) if i.alias.as_deref() == Some("$widgets$"))) {
+            original
+        } else { &checked.entry.program };
+        collector.statements(&entry.statements);
         analysis.index = analysis
             .nodes
             .iter()
@@ -116,7 +124,54 @@ impl Analysis {
                 .sources
                 .insert(unit.source.path.clone(), unit.source.text.clone());
             collect_sites(&module, unit, &checked.symbols, &mut analysis.sites);
+            for s in &unit.program.statements {
+                let StmtKind::Function(f) = &s.kind else {
+                    continue;
+                };
+                let canonical = format!("{module}.{}", f.name);
+                if module == "std.ui" && pear_checker::hidden_ui_operation(&f.name) {
+                    analysis.functions.remove(&canonical);
+                    analysis.sites.remove(&canonical);
+                    continue;
+                }
+                let lowered = f.parameters.first().is_some_and(|p| p.name == "$ui$");
+                if !(lowered || module == "std.ui" && pear_checker::is_widget_function(f)) {
+                    continue;
+                }
+                let mut decl = f.clone();
+                decl.parameters.drain(..2);
+                let cached = lowered && f.body.as_ref().and_then(|b| b.statements.first())
+                    .is_some_and(|s| matches!(&s.kind, StmtKind::If {condition, ..} if matches!(&condition.kind, ExprKind::Call {callee,..} if matches!(&callee.kind, ExprKind::Name(n) if n == "$widgets$.reuse"))));
+                let keyword = if cached { "cached view" } else { "view" };
+                let detail =
+                    declaration_signature(&decl, &unit.source, keyword).replace("$widgets$.", "");
+                analysis.view_signatures.insert(canonical.clone(), detail);
+                if let Some(signature) = analysis.functions.get_mut(&canonical) {
+                    signature.parameters.drain(..2);
+                }
+            }
         }
+        for name in ["View", "Action", "Painter", "Signal"] {
+            let ty = format!("std.ui.{name}");
+            if let Some(fields) = analysis.fields.get_mut(&ty) {
+                for field in fields.keys() {
+                    analysis.sites.remove(&format!("{ty}.{field}"));
+                }
+                fields.clear();
+            }
+        }
+        analysis.symbols.retain(|id, symbol| {
+            if symbol == "std.ui.begin_canvas" {
+                *symbol = "std.ui.Canvas".into();
+            } else if symbol
+                .strip_prefix("std.ui.")
+                .is_some_and(pear_checker::hidden_ui_operation)
+            {
+                analysis.types.remove(id);
+                return false;
+            }
+            true
+        });
         analysis
     }
 
@@ -387,7 +442,10 @@ impl Collector<'_> {
                 }
             }
             StmtKind::Repeat { count: value, body }
-            | StmtKind::Widget { call: value, children: body }
+            | StmtKind::Widget {
+                call: value,
+                children: body,
+            }
             | StmtKind::While {
                 condition: value,
                 body,
@@ -406,8 +464,15 @@ impl Collector<'_> {
                 self.block(body);
             }
             StmtKind::Scope(body) => self.block(body),
-            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => self.function(function),
-            StmtKind::ViewFor { iterable, key, body, .. } => {
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
+                self.function(function)
+            }
+            StmtKind::ViewFor {
+                iterable,
+                key,
+                body,
+                ..
+            } => {
                 self.expression(iterable);
                 if let Some(key) = key {
                     self.expression(key);
@@ -604,7 +669,9 @@ fn inferred_clauses(
     };
     for statement in &unit.program.statements {
         match &statement.kind {
-            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => add(format!("{module}.{}", function.name), function),
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
+                add(format!("{module}.{}", function.name), function)
+            }
             StmtKind::Class(class) => {
                 if let Some(constructor) = &class.constructor {
                     add(format!("{module}.{}", class.name), constructor);

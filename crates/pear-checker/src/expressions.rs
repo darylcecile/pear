@@ -28,7 +28,11 @@ impl Checker {
     fn check_expression(&mut self, expression: &Expr) -> Type {
         let ty = match &expression.kind {
             ExprKind::ViewBlock(_) => {
-                self.error("P699", "Internal error: view block reached checking before lowering.", &expression.span);
+                self.error(
+                    "P699",
+                    "Internal error: view block reached checking before lowering.",
+                    &expression.span,
+                );
                 Type::Unknown
             }
             ExprKind::Literal(literal) => match literal {
@@ -130,6 +134,16 @@ impl Checker {
             ExprKind::Index { value, index } => self.index(expression, value, index, true),
             ExprKind::With { value, fields } => {
                 let ty = self.expression(value);
+                if self.has_ui
+                    && self.module != "std.ui"
+                    && views::opaque_ui_type(&type_name(&self.base_type(&ty)))
+                {
+                    self.error(
+                        "P618",
+                        "This UI value has private fields. Use `ui.set` to change a signal.",
+                        &expression.span,
+                    );
+                }
                 if self.ownership_type(&ty, false) {
                     self.error(
                         "P203",
@@ -751,6 +765,14 @@ impl Checker {
             return Type::Unknown;
         };
         let mut function = *function;
+        if self.has_views {
+            views::record_call(self, callee, arguments, &function);
+            if matches!(&callee.kind, ExprKind::Name(n) if n == "$mut_list_len$")
+                && let Some(list) = arguments.first()
+            {
+                self.access(&list.value, Ownership::Mut);
+            }
+        }
         let starts_thread = function.call_contracts.contains(call_contracts::THREAD);
         let joins_thread = function.call_contracts.contains(call_contracts::JOIN);
         let forwarding_lifecycle = self
@@ -1002,6 +1024,9 @@ impl Checker {
                     &expression.span,
                 );
             }
+        }
+        if self.has_views {
+            views::check_storage_contracts(self, callee, &function, &substitutions, arguments);
         }
         for contract in &function.call_contracts {
             self.check_builtin_bounds(
@@ -1414,7 +1439,14 @@ impl Checker {
         {
             self.check_return(value, &outcome.ty);
         }
-        let context = self.context.take().unwrap();
+        let mut context = self.context.take().unwrap();
+        if self.has_views {
+            views::record_capture_dependencies(self, &mut context);
+            self.result.dependencies.insert(
+                format!("body:$lambda:{}", expression.id.0),
+                std::mem::take(&mut context.dependencies),
+            );
+        }
         if function.returns == Type::Unknown {
             function.returns = context.inferred_return.unwrap_or(outcome.ty);
         }
