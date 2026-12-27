@@ -40,7 +40,7 @@ fn fill_dangling_members(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
     for (index, (start, end, _)) in spans.iter().enumerate() {
-        if &text[*start..*end] != "." {
+        if &text[*start..*end] != "." || text[*end..].starts_with('{') {
             continue;
         }
         // A keyword on a following line starts a new statement, not a member name.
@@ -62,7 +62,7 @@ fn fill_dangling_members(text: &str) -> String {
 const PROBE_FILLER: &str = "__pear_lsp_hole__";
 
 /// The byte bounds of the identifier touching `cursor`.
-fn identifier_bounds(text: &str, cursor: usize) -> (usize, usize) {
+pub(super) fn identifier_bounds(text: &str, cursor: usize) -> (usize, usize) {
     let start = text[..cursor]
         .char_indices()
         .rev()
@@ -246,7 +246,8 @@ impl Server {
                 items.insert(
                     name.clone(),
                     json!({"label": name, "detail": detail,
-                        "kind": if detail.starts_with("fn ") { KIND_FUNCTION } else { KIND_CLASS }}),
+                        "kind": if detail.starts_with("fn ") || detail.starts_with("view ") { KIND_FUNCTION }
+                            else if detail.starts_with("prototype ") { KIND_VARIABLE } else { KIND_CLASS }}),
                 );
             }
         } else {
@@ -322,6 +323,21 @@ impl Server {
 
     pub(crate) fn analysis_hover(&self, document: &Document, cursor: usize) -> Option<Value> {
         let analysis = document.analysis.as_ref()?;
+        if !document.view_keywords.is_empty() {
+            let (start, end) = identifier_bounds(&document.source.text, cursor);
+            let name = &document.source.text[start..end];
+            let site = analysis.view_sites.get(&start);
+            if let Some(ty) = analysis.view_type(&document.source.path, start) {
+                let code = if site.is_none() {
+                    format!("class {name}")
+                } else {
+                    format!("{name}: {}", display_type(ty))
+                };
+                return Some(
+                    json!({"contents": markdown(&code, None), "range": offset_range(&document.source, start, end)}),
+                );
+            }
+        }
         if let Some(node) = analysis.identifier_at(cursor) {
             let (start, end) = node.name_range()?;
             let name = node_name(node);
@@ -486,6 +502,13 @@ impl Server {
 
     pub(crate) fn analysis_definition(&self, document: &Document, cursor: usize) -> Option<Value> {
         let analysis = document.analysis.as_ref()?;
+        let (start, _) = identifier_bounds(&document.source.text, cursor);
+        if let Some(site) = analysis.view_sites.get(&start) {
+            return self.site_location(analysis, site);
+        }
+        if let Some(Type::Named(name, _)) = analysis.view_types.get(&start) {
+            return self.site_location(analysis, analysis.sites.get(name)?);
+        }
         let node = analysis.identifier_at(cursor)?;
         let symbol = analysis.symbols.get(&node.id)?;
         self.site_location(analysis, analysis.sites.get(symbol)?)
@@ -499,6 +522,22 @@ impl Server {
         let Some(analysis) = document.analysis.as_ref() else {
             return Value::Null;
         };
+        let (start, _) = identifier_bounds(&document.source.text, cursor);
+        if let Some(ty) = analysis.view_type(&document.source.path, start) {
+            return analysis
+                .sites
+                .get(&member_base(ty))
+                .and_then(|site| self.site_location(analysis, site))
+                .unwrap_or(Value::Null);
+        }
+        if let Some(site) = analysis.view_sites.get(&start)
+            && analysis
+                .view_signatures
+                .keys()
+                .any(|k| analysis.sites.get(k) == Some(site))
+        {
+            return self.site_location(analysis, site).unwrap_or(Value::Null);
+        }
         let ty = analysis
             .identifier_at(cursor)
             .and_then(|node| analysis.type_of(node.id))

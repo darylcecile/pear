@@ -128,6 +128,10 @@ Set **Pear: Server Path** (`pear.serverPath`) to the extracted `bin/pear-lsp`'s
 absolute path if it isn't on VS Code's `PATH`, then open a `.pr` file. The same
 VSIX works with either toolkit, and neither installation needs a checkout.
 
+To try the [UI tools](ui.md), type `window` in a new `.pr` file.
+Select **Pear window**. Hover over `Button` to see its arguments.
+Use `view` to add a component or `keyedrow` to add a list row.
+
 ## Test the installation
 
 Use a new empty directory outside the Pear source checkout:

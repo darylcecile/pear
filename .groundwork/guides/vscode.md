@@ -27,6 +27,13 @@ Open `examples/ui/desktop.pr`. Type `desk.` and check for `button`, not
 the private `add` operation. Check `term.read_key` in the terminal example.
 In `counter.pr`, check that `change` has the signature `fn(Nat) -> Nat`.
 
+Open `examples/ui/todos.pr`. Check that `ui.` lists `Button` and `theme`.
+In the keyed row, `todo.` must list `done`, `id` and `name`.
+Rename `draft` and check the input and its action. Hover over `Button`.
+The signature must start with `view Button(label: String` and show no internal
+arguments. In a new file, use the `window` snippet to try a counter.
+See the [UI source and lowering decision](../decisions/declarative-ui.md).
+
 ## Checks
 
 Run `cargo test -p pear-lsp` for protocol behavior and source-feature tests.

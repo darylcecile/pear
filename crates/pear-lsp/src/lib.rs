@@ -2,7 +2,7 @@ mod analysis;
 mod features;
 
 use analysis::Analysis;
-use features::{cursor_offset, semantic_overrides};
+use features::{cursor_offset, identifier_bounds, semantic_overrides};
 use pear_core::{
     Diagnostic, Position, SourceFile, Span,
     ast::{self, Block, Pattern, PatternKind, Program, Stmt, StmtKind, TypeExpr},
@@ -89,8 +89,16 @@ struct Declaration {
     kind: u32,
     uri: String,
     selection: Value,
+    offset: usize,
     container: Option<String>,
     scope: Option<Span>,
+}
+
+impl Declaration {
+    fn is_view(&self) -> bool {
+        self.kind == 3
+            && (self.detail.starts_with("view ") || self.detail.starts_with("cached view "))
+    }
 }
 
 #[derive(Clone)]
@@ -104,6 +112,8 @@ struct Document {
     library_members: BTreeMap<String, BTreeMap<String, String>>,
     analysis: Option<Analysis>,
     view_keywords: BTreeSet<usize>,
+    ui_source: bool,
+    recovered_views: BTreeMap<usize, bool>,
 }
 
 impl Document {
@@ -118,7 +128,7 @@ impl Document {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| uri.clone());
         let source = SourceFile::new(path, text);
-        let (program, diagnostics, function_signatures, analysis, view_keywords) =
+        let (program, diagnostics, function_signatures, mut analysis, view_keywords) =
             match pear_parser::parse_with_view_keywords(&source) {
                 Ok((program, keywords)) => {
                     let (diagnostics, function_signatures, analysis) = if check {
@@ -136,12 +146,25 @@ impl Document {
                 }
                 Err(diagnostics) => (None, diagnostics, BTreeMap::new(), None, BTreeSet::new()),
             };
-        let declarations = program
+        let mut declarations = program
             .as_ref()
             .map(|program| collect_declarations(&uri, &source, program))
             .unwrap_or_default();
+        if !view_keywords.is_empty()
+            && let Some(analysis) = &mut analysis
+        {
+            analysis.resolve_view_locals(&source, &declarations);
+        }
         let library_members = if check {
             library_members(&source, program.as_ref())
+        } else {
+            BTreeMap::new()
+        };
+        let ui_source = program
+            .as_ref()
+            .is_some_and(|p| p.module.as_deref() == Some("std.ui"));
+        let recovered_views = if check && analysis.is_none() && source.text.contains("view") {
+            Self::recover_view(&uri, &source, &mut declarations)
         } else {
             BTreeMap::new()
         };
@@ -155,8 +178,100 @@ impl Document {
             library_members,
             analysis,
             view_keywords,
+            ui_source,
+            recovered_views,
         }
     }
+
+    fn recover_view(
+        uri: &str,
+        source: &SourceFile,
+        declarations: &mut Vec<Declaration>,
+    ) -> BTreeMap<usize, bool> {
+        let recover_locals = declarations.is_empty();
+        let mut contexts = BTreeMap::new();
+        let mut blocks = vec![];
+        let mut building = false;
+        let mut pending = None;
+        let mut tokens = lexical_spans(&source.text).into_iter().peekable();
+        while let Some((start, end, _)) = tokens.next() {
+            let word = &source.text[start..end];
+            let &(next, last, kind) = tokens.peek().unwrap_or(&(end, end, 0));
+            let name = &source.text[next..last];
+            match word {
+                "view" if matches!(kind, 1..=3) || name == "{" => {
+                    pending = Some(true);
+                    contexts.insert(start, true);
+                }
+                "fn" if building && name == "(" => pending = Some(false),
+                "{" => {
+                    blocks.push(building);
+                    if let Some(context) = pending.take() {
+                        building = context;
+                        contexts.insert(start, building);
+                    }
+                }
+                "}" => {
+                    let outer = blocks.pop().unwrap_or_default();
+                    if building != outer {
+                        building = outer;
+                        contexts.insert(end, outer);
+                    }
+                }
+                "var" | "let" | "for"
+                    if recover_locals && !contexts.is_empty() && matches!(kind, 1..=3) =>
+                {
+                    if let Ok(span) = source.span(next, last) {
+                        add_declaration(
+                            uri,
+                            source,
+                            name,
+                            "local value".into(),
+                            6,
+                            &span,
+                            None,
+                            declarations,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        contexts
+    }
+
+    fn builds_view(&self, cursor: usize) -> bool {
+        if let Some((_, building)) = self.recovered_views.range(..=cursor).next_back() {
+            return *building;
+        }
+        self.analysis.as_ref().is_some_and(|a| {
+            a.view_blocks
+                .iter()
+                .rev()
+                .find(|(span, _)| span.contains(&cursor))
+                .is_some_and(|(_, build)| *build)
+        })
+    }
+}
+
+// A missing closing delimiter can prevent all checker-backed completion.
+fn widget_signatures() -> &'static BTreeMap<String, String> {
+    static WIDGETS: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    WIDGETS.get_or_init(|| {
+        let module = pear_checker::standard_module("std.ui").expect("bundled UI module");
+        module
+            .program
+            .statements
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Function(f) if pear_checker::is_widget_function(f) => Some((
+                    f.name.clone(),
+                    declaration_signature(f, &module.source, "view", 2),
+                )),
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 fn library_members(
@@ -215,6 +330,13 @@ fn library_members(
                 }
                 StmtKind::Class(class) if class.exported => {
                     members.insert(class.name.clone(), format!("class {}", class.name));
+                }
+                StmtKind::ValuePrototype {
+                    name,
+                    exported: true,
+                    ..
+                } if import.module == "std.ui" => {
+                    members.insert(name.clone(), format!("prototype {name}"));
                 }
                 StmtKind::Type(ty) if ty.exported => {
                     members.insert(ty.name.clone(), format!("type {}", ty.name));
@@ -564,8 +686,40 @@ impl Server {
                 );
             }
         }
+        let build = document.builds_view(cursor);
+        if build {
+            for ty in ["Action", "View"] {
+                if ty.starts_with(&prefix) {
+                    items.insert(
+                        ty.into(),
+                        json!({"label":ty, "kind":7, "detail":format!("class {ty}")}),
+                    );
+                }
+            }
+            if document.analysis.is_none() {
+                for (name, detail) in widget_signatures() {
+                    if name.starts_with(&prefix) {
+                        items.insert(name.clone(), json!({"label":name,"detail":detail,"kind":3}));
+                    }
+                }
+            }
+        }
         for declaration in self.all_declarations() {
+            if !document.view_keywords.is_empty() || !document.recovered_views.is_empty() {
+                if let Some(scope) = &declaration.scope
+                    && (declaration.uri != document.uri
+                        || !(scope.start.offset..scope.end.offset).contains(&cursor))
+                {
+                    continue;
+                }
+                if declaration.is_view() && !build {
+                    continue;
+                }
+            }
             if declaration.name.starts_with(&prefix) {
+                if build && declaration.uri == document.uri && declaration.is_view() {
+                    items.remove(&declaration.name);
+                }
                 items.entry(declaration.name.clone()).or_insert_with(|| {
                     json!({
                         "label": declaration.name,
@@ -578,6 +732,23 @@ impl Server {
         }
         for (name, signature) in &document.function_signatures {
             let short_name = name.rsplit('.').next().unwrap_or(name);
+            if name.starts_with("std.ui.") && signature.starts_with("view ") {
+                if build
+                    && short_name.starts_with(&prefix)
+                    && items
+                        .get(short_name)
+                        .is_none_or(|item| item["detail"] == "Pear built-in type")
+                {
+                    items.insert(
+                        short_name.into(),
+                        json!({"label":short_name,"kind":3,"detail":signature}),
+                    );
+                }
+                continue;
+            }
+            if !build && (signature.starts_with("view ") || signature.starts_with("cached view ")) {
+                continue;
+            }
             if short_name.starts_with(&prefix) {
                 items.entry(short_name.to_owned()).or_insert_with(|| {
                     json!({
@@ -656,6 +827,11 @@ impl Server {
         let (qualifier, callee) = callee.rsplit_once('.').unwrap_or(("", &callee));
         let label = if let Some(members) = document.library_members.get(qualifier) {
             members.get(callee).cloned()
+        } else if qualifier.is_empty()
+            && !document.recovered_views.is_empty()
+            && let Some(detail) = widget_signatures().get(callee)
+        {
+            Some(detail.clone())
         } else {
             let cursor =
                 lsp_character_to_byte(&document.source, position.line - 1, position.column - 1);
@@ -884,11 +1060,8 @@ impl Server {
         let views: HashSet<_> = document
             .declarations
             .iter()
-            .filter(|d| {
-                d.kind == 3
-                    && (d.detail.starts_with("view ") || d.detail.starts_with("cached view "))
-            })
-            .map(|d| json_range_to_tuple(&d.selection))
+            .filter(|d| d.is_view())
+            .map(|d| d.offset)
             .collect();
         let mut tokens = lexical_tokens(&document.source)
             .into_iter()
@@ -896,7 +1069,7 @@ impl Server {
                 let resolved = overrides.get(&(token.start, token.end));
                 let token_type = if document.view_keywords.contains(&token.start) {
                     0
-                } else if views.contains(&token.range) {
+                } else if views.contains(&token.start) {
                     2
                 } else if declarations.contains(&token.range) {
                     token.declaration_type
@@ -912,8 +1085,9 @@ impl Server {
                     start_character,
                     end_character - start_character,
                     token_type,
-                    usize::from(declarations.contains(&token.range))
-                        | resolved.map_or(0, |(_, modifiers)| *modifiers),
+                    usize::from(
+                        views.contains(&token.start) || declarations.contains(&token.range),
+                    ) | resolved.map_or(0, |(_, modifiers)| *modifiers),
                 )
             })
             .collect::<Vec<_>>();
@@ -965,7 +1139,7 @@ impl Server {
                 json!({
                     "title": format!("Apply suggestion: {}", diagnostic.edit.as_deref().unwrap_or_default()),
                     "kind": "quickfix",
-                    "diagnostics": [diagnostic_to_json(&document.source, diagnostic)],
+                    "diagnostics": [diagnostic_to_json(document, diagnostic)],
                     "edit": {
                         "changes": {
                             (uri): [{
@@ -996,6 +1170,7 @@ impl Server {
     fn all_declarations(&self) -> Vec<Declaration> {
         self.documents
             .values()
+            .filter(|doc| !doc.ui_source)
             .flat_map(|document| document.declarations.clone())
             .collect()
     }
@@ -1008,7 +1183,30 @@ impl Server {
         position: Position,
         word: &str,
     ) -> Vec<(String, Value)> {
-        let target = self.qualified_symbol_at(document, cursor_offset(&document.source, position));
+        let cursor = cursor_offset(&document.source, position);
+        let (start, _) = identifier_bounds(&document.source.text, cursor);
+        if let Some(site) = document
+            .analysis
+            .as_ref()
+            .and_then(|a| a.view_sites.get(&start))
+        {
+            let mut matches = vec![];
+            for doc in self.documents.values() {
+                let Some(analysis) = &doc.analysis else {
+                    continue;
+                };
+                for (&offset, declaration) in &analysis.view_sites {
+                    if declaration == site {
+                        matches.push((
+                            doc.uri.clone(),
+                            features::offset_range(&doc.source, offset, offset + word.len()),
+                        ));
+                    }
+                }
+            }
+            return matches;
+        }
+        let target = self.qualified_symbol_at(document, cursor);
         let mut occurrences = self.occurrences(word);
         if let Some(target) = target {
             occurrences.retain(|(uri, range)| self.occurrence_matches(uri, range, &target));
@@ -1070,25 +1268,29 @@ fn diagnostics_notification(document: &Document) -> Value {
             "diagnostics": document.diagnostics
                 .iter()
                 .filter(|diagnostic| diagnostic.span.file == document.source.path)
-                .map(|diagnostic| diagnostic_to_json(&document.source, diagnostic))
+                .map(|diagnostic| diagnostic_to_json(document, diagnostic))
                 .collect::<Vec<_>>()
         }
     })
 }
 
-fn diagnostic_to_json(source: &SourceFile, diagnostic: &Diagnostic) -> Value {
+fn diagnostic_to_json(document: &Document, diagnostic: &Diagnostic) -> Value {
     let severity = match diagnostic.severity {
         pear_core::Severity::Error => 1,
         pear_core::Severity::Warning => 2,
         pear_core::Severity::Note => 3,
     };
-    let mut message = diagnostic.message.clone();
+    let mut message = if document.view_keywords.is_empty() {
+        diagnostic.message.clone()
+    } else {
+        diagnostic.message.replace("__main__.", "")
+    };
     if !diagnostic.notes.is_empty() {
         message.push_str("\n\n");
         message.push_str(&diagnostic.notes.join("\n"));
     }
     json!({
-        "range": span_to_range(source, &diagnostic.span),
+        "range": span_to_range(&document.source, &diagnostic.span),
         "severity": severity,
         "code": diagnostic.code,
         "source": "pear",
@@ -1314,7 +1516,7 @@ fn collect_statements(
                     container,
                     declarations,
                 );
-                collect_function_locals(uri, source, f, declarations);
+                collect_function_locals(uri, source, f, true, declarations);
             }
             StmtKind::Type(declaration) => {
                 add_declaration(
@@ -1473,6 +1675,7 @@ fn collect_statements(
                             .chain(index.iter().map(|i| (i, "loop index: Nat"))),
                     ) {
                         if let Ok(span) = source.span(offset + start, offset + end) {
+                            let next = declarations.len();
                             add_declaration(
                                 uri,
                                 source,
@@ -1483,6 +1686,11 @@ fn collect_statements(
                                 container,
                                 declarations,
                             );
+                            if let Some(local) = declarations.get_mut(next) {
+                                let mut scope = body.span.clone();
+                                scope.start = iterable.span.end;
+                                local.scope = Some(scope);
+                            }
                         }
                     }
                 }
@@ -1598,13 +1806,14 @@ fn collect_function(
         container,
         declarations,
     );
-    collect_function_locals(uri, source, function, declarations);
+    collect_function_locals(uri, source, function, false, declarations);
 }
 
 fn collect_function_locals(
     uri: &str,
     source: &SourceFile,
     function: &ast::FunctionDecl,
+    view: bool,
     declarations: &mut Vec<Declaration>,
 ) {
     let start = declarations.len();
@@ -1623,7 +1832,9 @@ fn collect_function_locals(
     if let Some(body) = &function.body {
         collect_block(uri, source, body, Some(&function.name), declarations);
         for local in &mut declarations[start..] {
-            local.scope = Some(body.span.clone());
+            if !view || local.scope.is_none() {
+                local.scope = Some(body.span.clone());
+            }
         }
     }
 }
@@ -1635,7 +1846,11 @@ fn collect_block(
     container: Option<&str>,
     declarations: &mut Vec<Declaration>,
 ) {
+    let start = declarations.len();
     collect_statements(uri, source, &block.statements, container, declarations);
+    for local in &mut declarations[start..] {
+        local.scope.get_or_insert_with(|| block.span.clone());
+    }
 }
 
 fn collect_pattern(
@@ -1686,21 +1901,22 @@ fn add_declaration(
             detail,
             kind,
             uri: uri.to_owned(),
-            selection: range,
+            selection: span_to_range(source, &range),
+            offset: range.start.offset,
             container: container.map(str::to_owned),
             scope: None,
         });
     }
 }
 
-fn find_name_range(source: &SourceFile, span: &Span, name: &str) -> Option<Value> {
+fn find_name_range(source: &SourceFile, span: &Span, name: &str) -> Option<Span> {
     let start = span.start.offset.min(source.text.len());
     let end = span.end.offset.min(source.text.len());
     let slice = source.text.get(start..end)?;
-    let offset = slice.find(name)?;
+    let offset = analysis::find_identifier(slice, name)?;
     let start = start + offset;
     let end = start + name.len();
-    Some(span_to_range(source, &source.span(start, end).ok()?))
+    source.span(start, end).ok()
 }
 
 fn function_signature(function: &ast::FunctionDecl, source: &SourceFile) -> String {
@@ -2430,6 +2646,636 @@ mod tests {
             .iter()
             .map(|item| item["label"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    fn marker(uri: &str, text: &str, mark: &str) -> Value {
+        let (before, after) = mark.split_once('|').unwrap();
+        let offset = text.find(&format!("{before}{after}")).unwrap() + before.len();
+        let prefix = &text[..offset];
+        at(
+            uri,
+            prefix.matches('\n').count() as u64,
+            prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u64,
+        )
+    }
+
+    #[test]
+    fn keyed_rows_use_the_original_loop_and_view_scopes() {
+        let mut server = Server::default();
+        let uri = "file:///todos.pr";
+        let text = include_str!("../../../examples/ui/todos.pr");
+        open(&mut server, uri, text);
+        let point = |mark| marker(uri, text, mark);
+        assert_eq!(
+            labels(&server.completion(&point("by todo.|id"))),
+            ["done", "id", "name"]
+        );
+        let members = labels(&server.completion(&point("ui.|run")));
+        assert!(members.iter().any(|m| m == "center"));
+        assert!(!members.iter().any(|m| pear_checker::hidden_ui_operation(m)));
+        let item_hint = server.hover(&point("by |todo.id"));
+        assert!(
+            item_hint["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("todo: Todo")
+        );
+        let help = server.signature_help(&point("Button(\"Add\", |disabled"));
+        assert_eq!(help["activeParameter"], 3);
+        for (mark, declaration, count) in [
+            ("view { |Todos", "view |Todos", 2),
+            ("remove(mut |todos", "Todos(mut |todos", 5),
+            ("mut |draft", "var |draft", 5),
+            ("by |todo.id", "for |todo", 5),
+            ("todos, |i)", "at |i in", 2),
+        ] {
+            let mut params = point(mark);
+            let location = server.definition(&params);
+            assert_eq!(
+                location["range"]["start"],
+                point(declaration)["position"],
+                "{mark}"
+            );
+            params["newName"] = json!("renamed");
+            let edits = server.rename(&params);
+            assert_eq!(
+                edits["changes"][uri].as_array().unwrap().len(),
+                count,
+                "{mark}"
+            );
+            assert_eq!(
+                server
+                    .document_highlights(&params)
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count
+            );
+            assert_eq!(
+                server.references(&params).as_array().unwrap().len(),
+                count - 1
+            );
+        }
+        let item = server.type_definition(&point("mut |todo.done"));
+        assert_eq!(item["range"]["start"], point("class |Todo")["position"]);
+        let index = server.type_definition(&point("at |i in"));
+        assert!(index["uri"].as_str().unwrap().ends_with("prelude.pr"));
+        let actions = labels(&server.completion(&point("|data.remove")));
+        assert!(actions.iter().any(|s| s == "draft"));
+    }
+
+    #[test]
+    fn view_parameter_links_include_named_arguments_not_widget_labels() {
+        let mut server = Server::default();
+        let uri = "file:///card.pr";
+        let text = "view Card(label: String, content: View) {\n  Row(gap: 8) {\n    Button(label: label)\n    content()\n  }\n}\nview App() { Card(label: \"Hello\") { Text(\"World\") } }";
+        open(&mut server, uri, text);
+        let point = |mark| marker(uri, text, mark);
+        let mut named = point("Card(|label: \"Hello\"");
+        named["newName"] = json!("title");
+        let edits = server.rename(&named);
+        let starts: Vec<_> = edits["changes"][uri]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| &edit["range"]["start"])
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                point("Card(|label: String"),
+                point("Button(label: |label"),
+                named
+            ]
+            .iter()
+            .map(|p| &p["position"])
+            .collect::<Vec<_>>()
+        );
+        let help = server.signature_help(&point("Row(|gap"));
+        assert_eq!(
+            help["signatures"][0]["parameters"][0]["label"],
+            "gap: Float"
+        );
+        let slot = server.definition(&point("content: |View"));
+        assert_eq!(server.type_definition(&point("|content()")), slot);
+        assert!(
+            server.hover(&point("|content()"))["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("content: View")
+        );
+        assert_eq!(
+            server.type_definition(&point("|Row(")),
+            server.definition(&point("|Row("))
+        );
+        let tokens = server.semantic_tokens(&point("|Card("));
+        assert!(
+            tokens["data"]
+                .as_array()
+                .unwrap()
+                .chunks_exact(5)
+                .any(|token| token == [json!(0), json!(5), json!(4), json!(2), json!(1)])
+        );
+    }
+
+    #[test]
+    fn widget_completion_and_signatures_survive_unclosed_delimiters() {
+        let mut server = Server::default();
+        let uri = "file:///incomplete.pr";
+        let action = "view App() { var clicks = 0\nButton(\"Add\", on_click: fn() { cli";
+        open(&mut server, uri, action);
+        assert_eq!(
+            labels(&server.completion(&marker(uri, action, "{ cli|"))),
+            ["clicks"]
+        );
+        let action_cursor = marker(uri, action, "{ |cli");
+        assert!(!labels(&server.completion(&action_cursor)).contains(&"Button".into()));
+        let child = format!("{action}cks += 1 }})\n  Bu");
+        open(&mut server, uri, &child);
+        assert_eq!(
+            labels(&server.completion(&marker(uri, &child, "  Bu|"))),
+            ["Button"]
+        );
+        for text in ["view App() { Row { ", "view App() { Button("] {
+            open(&mut server, uri, text);
+            let cursor = at(uri, 0, text.len() as u64);
+            let items = server.completion(&cursor);
+            let button = items["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["label"] == "Button")
+                .unwrap();
+            assert!(
+                button["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("view Button(label: String")
+            );
+            if text.ends_with('(') {
+                assert_eq!(
+                    server.signature_help(&cursor)["signatures"][0]["label"],
+                    button["detail"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_keeps_unsaved_view_symbols_until_close() {
+        let mut server = Server::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/ui")
+            .canonicalize()
+            .unwrap();
+        let uri = path_to_uri(&root.join("components.pr"));
+        let file = json!({"textDocument": {"uri": uri}});
+        request(
+            &mut server,
+            1,
+            "initialize",
+            json!({"workspaceFolders":[{"uri":path_to_uri(&root)}]}),
+        );
+        let find = |server: &mut Server, name| {
+            request(server, 2, "workspace/symbol", json!({"query":name}))["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == name)
+        };
+        assert!(find(&mut server, "Stepper"));
+        let source = include_str!("../../../examples/ui/components.pr");
+        open(&mut server, &uri, source);
+        let point = |mark| marker(&uri, source, mark);
+        let imports = labels(&server.completion(&point("import std.|ui as")));
+        assert!(imports.iter().any(|s| s == "counter"));
+        for (mark, detail) in [
+            ("on_limit: |Action", "class Action"),
+            ("|Canvas(", "view Canvas("),
+            ("ui.|run", "fn run("),
+            ("|theme.track", "theme: Theme"),
+            ("theme.|track", "track: Color"),
+            ("|Style(padding", "fn Style("),
+            ("|card = Style", "card: Style"),
+            ("|ui.center", "module std.ui"),
+        ] {
+            let hover = server.hover(&point(mark));
+            assert!(
+                hover["contents"]["value"]
+                    .as_str()
+                    .unwrap()
+                    .contains(detail),
+                "{hover}"
+            );
+        }
+        let root_call = server.definition(&point("ui.|run"));
+        assert!(root_call["uri"].as_str().unwrap().ends_with("ui.pr"));
+        let style = server.type_definition(&point("|card = Style"));
+        assert_eq!(style["uri"], root_call["uri"]);
+        let children = server.completion(&point("|Stepper(mut pears"));
+        assert!(labels(&children).contains(&"Button".into()));
+        let methods = server.completion(&point("p.|rect"));
+        assert!(labels(&methods).contains(&"rect".into()));
+        let folds = server.folding_ranges(&file);
+        assert!(
+            folds
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|range| range["kind"] == "imports")
+        );
+        let hints = server.inlay_hints(&file);
+        assert!(
+            hints
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hint| hint["label"] == "title:")
+        );
+
+        let change = json!({"textDocument": {"uri": uri, "version":2}, "contentChanges":[{"text":"view Draft() { Text(\"Hi\") }"}]});
+        server.handle(json!({"method":"textDocument/didChange","params":change}));
+        server.handle(json!({"method":"workspace/didChangeWatchedFiles"}));
+        assert!(find(&mut server, "Draft"));
+        server.handle(json!({"method":"textDocument/didClose","params":file}));
+        assert!(find(&mut server, "Stepper"));
+        let saved = server.handle(json!({"method":"textDocument/didSave","params":file}));
+        assert_eq!(saved[0]["params"]["diagnostics"], json!([]));
+        assert_eq!(server.definition(&point("ui.|run")), root_call);
+    }
+
+    #[test]
+    fn view_requests_follow_the_live_buffer_lifetime() {
+        let uri = "untitled:signup.pr";
+        let source = include_str!("../../../examples/ui/accessibility.pr");
+        let mut server = Server::default();
+        let point = |mark| marker(uri, source, mark);
+        let send = |server: &mut Server, name: &str, params| {
+            request(server, 1, &format!("textDocument/{name}"), params)["result"].clone()
+        };
+        server.handle(json!({"method":"initialized"}));
+        open(&mut server, uri, source);
+        let mut button = point("|Button(");
+        let unsupported = request(&mut server, 7, "textDocument/prepareRename", button.clone());
+        assert_eq!(unsupported["error"]["code"], -32601);
+        let cancel = server.handle(json!({"method":"$/cancelRequest","params":{"id":7}}));
+        assert!(cancel.is_empty());
+        let help = send(&mut server, "signatureHelp", point("Button(|\"Save\""));
+        assert_eq!(
+            help["signatures"][0]["parameters"][0]["label"],
+            "label: String"
+        );
+        let action = point("|message = if");
+        let refs = send(&mut server, "documentHighlight", action.clone());
+        assert_eq!(refs.as_array().unwrap().len(), 3);
+        let mut selection = action.clone();
+        selection["positions"] = json!([action["position"]]);
+        let ranges = send(&mut server, "selectionRange", selection);
+        assert_eq!(ranges[0]["range"]["start"], action["position"]);
+        let folds = send(&mut server, "foldingRange", action.clone());
+        assert!(
+            folds
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["startLine"] == button["position"]["line"])
+        );
+        let ty = send(&mut server, "typeDefinition", action.clone());
+        assert!(ty["uri"].as_str().unwrap().ends_with("prelude.pr"));
+        let mut hints = action.clone();
+        hints["range"] = json!({"start":button["position"],"end":action["position"]});
+        let parameters = send(&mut server, "inlayHint", hints);
+        assert_eq!(parameters.as_array().unwrap().len(), 1);
+        assert_eq!(parameters[0]["label"], "label:");
+        let semantic = send(&mut server, "semanticTokens/full", button.clone());
+        assert!(semantic["data"].as_array().unwrap().len() > 5);
+        let edits = send(&mut server, "formatting", button.clone());
+        if let Some(formatted) = edits[0]["newText"].as_str() {
+            open(&mut server, uri, formatted);
+        }
+        assert_eq!(send(&mut server, "formatting", button.clone()), json!([]));
+
+        assert_eq!(send(&mut server, "rename", button.clone()), Value::Null);
+        button["newName"] = json!("not a name");
+        assert_eq!(send(&mut server, "rename", button.clone()), Value::Null);
+        let closed = server.handle(json!({"method":"textDocument/didClose","params":button}));
+        assert_eq!(closed[0]["params"]["diagnostics"], json!([]));
+        // Requests queued before the editor closed the unsaved tab have no live source.
+        for method in [
+            "hover",
+            "definition",
+            "typeDefinition",
+            "rename",
+            "signatureHelp",
+            "formatting",
+            "semanticTokens/full",
+        ] {
+            assert_eq!(
+                send(&mut server, method, button.clone()),
+                Value::Null,
+                "{method}"
+            );
+        }
+        for method in [
+            "completion",
+            "references",
+            "documentHighlight",
+            "documentSymbol",
+            "codeAction",
+            "inlayHint",
+            "foldingRange",
+            "selectionRange",
+        ] {
+            assert_eq!(
+                send(&mut server, method, button.clone()),
+                json!([]),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            request(&mut server, 2, "shutdown", Value::Null)["result"],
+            Value::Null
+        );
+        server.handle(json!({"method":"exit"}));
+        assert!(server.exit);
+    }
+
+    #[test]
+    fn view_errors_preserve_source_navigation_and_callback_help() {
+        let mut server = Server::default();
+        let uri = "untitled:broken.pr";
+        let source = r#"view Caption(text: String) { Text(text) }
+cached view Page(mut price: Nat, format: fn(Nat) -> String) {
+  Caption(format(price))
+  Missing(price)
+}"#;
+        let point = |mark| marker(uri, source, mark);
+        open(&mut server, uri, source);
+        let diagnostic = &server.documents[uri].diagnostics[0];
+        assert_eq!(diagnostic.code, "P612");
+        let caption = point("|Caption(format");
+        let suggestions = server.code_actions(&caption);
+        assert_eq!(suggestions, json!([]));
+        assert_eq!(
+            server.definition(&caption)["range"]["start"],
+            point("view |Caption")["position"]
+        );
+        assert_eq!(server.type_definition(&caption), Value::Null);
+        let help = server.signature_help(&point("Caption(format(price)|)"));
+        assert_eq!(help["signatures"][0]["label"], "view Caption(text: String)");
+        let callback = server.signature_help(&point("format(|price"));
+        assert!(
+            callback["signatures"][0]["label"]
+                .as_str()
+                .unwrap()
+                .contains("fn(Nat) -> String"),
+            "{callback}"
+        );
+        let unknown = point("|Missing");
+        assert_eq!(server.definition(&unknown), Value::Null);
+        assert_eq!(server.hover(&unknown), Value::Null);
+        assert_eq!(server.signature_help(&point("Missing(|price")), Value::Null);
+        assert_eq!(server.inlay_hints(&caption), json!([]));
+        assert_eq!(server.signature_help(&point("view |Caption")), Value::Null);
+
+        let incomplete = "view App(";
+        open(&mut server, uri, incomplete);
+        let cursor = marker(uri, incomplete, "App(|");
+        assert!(labels(&server.completion(&cursor)).contains(&"String".into()));
+        assert_eq!(server.formatting(&cursor), Value::Null);
+        assert_eq!(server.definition(&cursor), Value::Null);
+        assert_eq!(server.hover(&cursor), Value::Null);
+        assert_eq!(server.references(&cursor), json!([]));
+        assert_eq!(server.document_highlights(&cursor), json!([]));
+    }
+
+    #[test]
+    fn quiz_view_uses_the_imported_module_and_the_callers_state() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/modules")
+            .canonicalize()
+            .unwrap();
+        let mut server = Server::default();
+        let uri = path_to_uri(&root.join("results.pr"));
+        let text = r#"import learning.quiz as quiz
+view ResultCard(score: quiz.Score) {
+  Heading("Quiz")
+  if quiz.passed(score) {
+    Status("You passed")
+  } else {
+    Status("Try again")
+  }
+}
+view Page() {
+  var result = "Pending"
+  Button("Show score", on_click: fn() {
+    match quiz.Score.check(86) {
+      Ok(value) => { result = if quiz.passed(value) { "Passed" } else { "Try again" } }
+      Err(_) => { result = "Invalid score" }
+    }
+  })
+  Text(result)
+}"#;
+        let point = |mark| marker(&uri, text, mark);
+        open(&mut server, &uri, text);
+        let diagnostics = &server.documents[&uri].diagnostics;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let method = point("if quiz.|passed");
+        let definition = server.definition(&method);
+        assert_eq!(
+            definition["uri"],
+            path_to_uri(&root.join("learning/quiz.pr"))
+        );
+        let items = labels(&server.completion(&method));
+        assert!(
+            items.contains(&"passed".into()) && items.contains(&"Score".into()),
+            "{items:?}"
+        );
+        let declaration = point("var |result");
+        let refs = server.document_highlights(&declaration);
+        assert_eq!(refs.as_array().unwrap().len(), 4, "{refs}");
+        let signature = server.signature_help(&point("if quiz.passed(|score"));
+        assert_eq!(
+            signature["signatures"][0]["parameters"][0]["label"],
+            "s: Score"
+        );
+        let score = server.hover(&point("if quiz.passed(|score"));
+        assert!(
+            score["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("Score"),
+            "{score}"
+        );
+        let mut server = Server::default();
+        request(
+            &mut server,
+            1,
+            "initialize",
+            json!({"rootUri":path_to_uri(&root)}),
+        );
+        open(&mut server, &uri, text);
+        assert_eq!(server.definition(&method), definition);
+        assert!(server.references(&method).as_array().unwrap().len() >= 2);
+        assert_eq!(server.document_highlights(&declaration), refs);
+    }
+
+    #[test]
+    fn view_callers_keep_their_own_model_and_callback_types() {
+        let mut server = Server::default();
+        let uri = "untitled:quiz.pr";
+        let text = concat!(
+            "import std.ui as ui\n",
+            include_str!("../../../examples/model_guarded.pr"),
+            r#"
+view Summary(message: String) { Text(message) }
+fn show(score: Score, format: fn(Score) -> String) -> String {
+  return if passed(score) { format(score) } else { "Try again" }
+}
+fn describe(score: Score) -> String { return if score == 100 { "Perfect!" } else { "Passed" } }
+let attempt = QuizAttempt()
+let scored = Submit(take attempt, 86)
+let message = show(86, describe)
+try ui.run("Quiz", view { Summary(message) })
+"#
+        );
+        let point = |mark| marker(uri, text, mark);
+        open(&mut server, uri, text);
+        let diagnostics = &server.documents[uri].diagnostics;
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let ty = server.type_definition(&point("let |scored"));
+        assert_eq!(
+            ty["range"]["start"],
+            point("state |QuizAttempt")["position"],
+            "{ty}"
+        );
+        let callback = server.hover(&point("{ |format(score)"));
+        assert!(
+            callback["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("Score"),
+            "{callback}"
+        );
+        let message = server.hover(&point("Summary(|message"));
+        assert!(
+            message["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("message: String"),
+            "{message}"
+        );
+        let guard = server.references(&point("fn |passed"));
+        assert_eq!(guard.as_array().unwrap().len(), 2, "{guard}");
+        let helper = server.definition(&point("if |passed"));
+        assert_eq!(helper["range"]["start"], point("fn |passed")["position"]);
+        let hints = server.inlay_hints(&point("let |message"));
+        assert!(
+            hints
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["label"] == "score:"),
+            "{hints}"
+        );
+    }
+
+    #[test]
+    fn action_references_follow_nested_expressions_and_skip_quoted_names() {
+        let mut server = Server::default();
+        let uri = "file:///labels.pr";
+        let text = r#"class Label {
+  construct(title: String) {}
+  destruct() {}
+}
+prototype blank = Label("")
+prototype String { fn shout() -> String { self + "!" } }
+view Labels() {
+  var title = "First"
+  let label = blank with { title: title }
+  Text(label.title.shout())
+  Button("Rename \"title\"", on_click: fn() {
+    /* title /* title */ */
+    scope {
+      let (first, second) = (title, "Next")
+      let names = {"old": first, "new": second}
+      title = second
+    }
+  })
+}"#;
+        open(&mut server, uri, text);
+        let point = |mark| marker(uri, text, mark);
+        let sites = server.document_highlights(&point("var |title"));
+        let actual: Vec<_> = sites
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| &item["range"]["start"])
+            .collect();
+        let expected = [
+            "var |title",
+            "title: |title",
+            "= (|title",
+            "|title = second",
+        ]
+        .map(|mark| point(mark)["position"].clone());
+        assert_eq!(actual, expected.iter().collect::<Vec<_>>(), "{sites}");
+        let method = server.definition(&point("title.|shout"));
+        assert_eq!(method["range"]["start"], point("fn |shout")["position"]);
+        let ty = server.type_definition(&point("let |label"));
+        assert_eq!(ty["range"]["start"], point("class |Label")["position"]);
+        let hints = server.inlay_hints(&point("var |title"));
+        assert!(
+            hints
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["label"] == ": Label"),
+            "{hints}"
+        );
+    }
+
+    #[test]
+    fn view_diagnostics_and_compiler_edits_point_into_the_buffer() {
+        let mut server = Server::default();
+        let uri = "file:///score.pr";
+        let source = "type Score = Int{ 0 <= self <= 100 }\nview ScoreCard(n: Score) { if n == 100 { Text(\"Perfect!\") } }\nview Game(raw: Int) { ScoreCard(raw) }";
+        let change = |server: &mut Server, text: &str| {
+            let response = server.handle(json!({
+                "method": "textDocument/didChange",
+                "params": {"textDocument": {"uri": uri}, "contentChanges": [{"text": text}]}
+            }));
+            response[0]["params"]["diagnostics"][0].clone()
+        };
+        let diagnostic = change(&mut server, source);
+        assert_eq!(diagnostic["code"], "P104");
+        let mut params = marker(uri, source, "ScoreCard(|raw");
+        params["context"] = json!({"diagnostics":[diagnostic]});
+        let actions = request(&mut server, 1, "textDocument/codeAction", params.clone());
+        let edit = &actions["result"][0]["edit"]["changes"][uri][0];
+        assert_eq!(edit["range"]["start"], params["position"]);
+        assert!(
+            edit["newText"]
+                .as_str()
+                .unwrap()
+                .contains("Score.check(raw)")
+        );
+        let invalid = "view Bad() { Button(\"Save\") { Text(\"bad\") } }";
+        let diagnostic = change(&mut server, invalid);
+        assert_eq!(diagnostic["code"], "P614");
+        assert_eq!(
+            diagnostic["range"]["start"],
+            marker(uri, invalid, "|{ Text")["position"]
+        );
+        let effect = "effect Report { fn report() }\nfn note() { Report.report() }\nview Form() { Button(\"Send\", on_click: fn() { note() }) }";
+        let diagnostic = change(&mut server, effect);
+        assert_eq!(diagnostic["code"], "P619");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("`uses Report`")
+        );
     }
 
     #[test]
