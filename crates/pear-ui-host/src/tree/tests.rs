@@ -347,6 +347,21 @@ fn the_focus_ring_stays_in_the_window() {
     assert_eq!(ring, Some(window));
 }
 
+#[test]
+fn the_focus_ring_is_above_the_next_row_and_below_the_next_layer() {
+    let rows = group(3, Kind::Column, vec![button(4, "One"), button(5, "Two")]);
+    let layers = vec![rows, button(6, "Top")];
+    let mut tree = open(column(vec![group(2, Kind::Stack, layers)]));
+    key(&mut tree, Key::Tab);
+    let scene = tree.tick(Duration::ZERO).scene.unwrap();
+    let focus = tree.theme.token(Token::Focus);
+    let rings = scene.items.iter().filter_map(|item| match item.shape {
+        Shape::Quad { border_color, .. } => Some(border_color == focus),
+        _ => None,
+    });
+    assert_eq!(rings.collect::<Vec<_>>(), [false, false, true, false]);
+}
+
 /// The end of the list, which can be a little below a revealed row.
 fn last_place(revealed: Rect, tree: &Tree) -> Rect {
     let scroll = tree.nodes[tree.find(2).unwrap()].scroll.as_ref().unwrap();

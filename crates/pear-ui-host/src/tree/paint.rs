@@ -97,13 +97,13 @@ impl Brush<'_> {
         });
     }
 
-    /// The mark of keyboard focus around a box. At an edge of the window it goes inside the box.
-    fn ring(&mut self, rect: Rect, radius: f32, fill: Rgba, window: Rect) {
+    /// The mark of keyboard focus around a box. At an edge of `room` it goes inside the box.
+    fn ring(&mut self, rect: Rect, radius: f32, fill: Rgba, room: Rect) {
         let around = RING + RING_GAP;
         let [color, page] = [Token::Focus, Token::Background].map(|t| self.theme.token(t));
         let clip = self.clip;
         let outer = grow(rect, around);
-        let ring = intersect(outer, window);
+        let ring = intersect(outer, room);
         // A corner that moves in on both axes follows the corner of the box.
         let cut = (outer.w - ring.w).min(outer.h - ring.h).min(around);
         let radius = radius + around - cut;
@@ -130,6 +130,8 @@ struct Level {
     end: usize,
     opacity: f32,
     color: Rgba,
+    /// The opacity of a focus ring inside, which waits for the content after it.
+    ring: Option<f32>,
 }
 
 /// The parts of the tree state that change a drawing.
@@ -161,6 +163,7 @@ impl Tree {
             end: self.nodes.len(),
             opacity: 1.0,
             color: self.theme.token(Token::Text),
+            ring: None,
         }];
         let mut index = 1;
         while index < self.nodes.len() {
@@ -178,15 +181,27 @@ impl Tree {
 
     /// Draws what is in front of the subtrees that end before `index`.
     fn close_levels(&self, brush: &mut Brush, levels: &mut Vec<Level>, index: usize, view: &View) {
-        while let Some(level) = levels.pop_if(|level| level.end <= index) {
-            brush.opacity = level.opacity;
+        while let Some(mut level) = levels.pop_if(|level| level.end <= index) {
             if self.nodes[level.index].scroll.is_some() {
+                self.draw_ring(brush, view, level.ring.take());
+                brush.opacity = level.opacity;
                 self.draw_scroll(brush, level.index);
             }
             if view.ring && view.focus == Some(level.index) {
-                self.draw_ring(brush, level.index);
+                level.ring = Some(level.opacity);
+            }
+            match levels.last_mut() {
+                Some(parent) if !self.is_covered(&level, parent) => {
+                    parent.ring = parent.ring.or(level.ring);
+                }
+                _ => self.draw_ring(brush, view, level.ring),
             }
         }
+    }
+
+    /// A stack puts its later children in front of this one.
+    fn is_covered(&self, level: &Level, parent: &Level) -> bool {
+        self.nodes[parent.index].spec.kind == Kind::Stack && level.end < parent.end
     }
 
     /// The border and the bars of a scrolling box.
@@ -209,7 +224,10 @@ impl Tree {
     }
 
     /// A field shows focus with its border.
-    fn draw_ring(&self, brush: &mut Brush, index: usize) {
+    fn draw_ring(&self, brush: &mut Brush, view: &View, opacity: Option<f32>) {
+        let (Some(index), Some(opacity)) = (view.focus, opacity) else {
+            return;
+        };
         let node = &self.nodes[index];
         let look = node.shown.now;
         let (rect, radius) = match node.control {
@@ -217,8 +235,10 @@ impl Tree {
             Control::Slider => (controls::knob(node), controls::KNOB / 2.0),
             _ => (node.rect, look.radius),
         };
+        let room = intersect(self.nodes[0].rect, grow(node.clip, RING + RING_GAP));
+        brush.opacity = opacity;
         brush.clip_to(node.clip);
-        brush.ring(rect, radius, look.fill, self.nodes[0].rect);
+        brush.ring(rect, radius, look.fill, room);
     }
 
     /// The color of the hint in an empty field.
@@ -274,6 +294,7 @@ impl Tree {
             end,
             opacity,
             color,
+            ring: None,
         });
         if inside {
             brush.opacity = opacity;
