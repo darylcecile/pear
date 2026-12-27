@@ -766,7 +766,7 @@ impl Checker {
         };
         let mut function = *function;
         if self.has_views {
-            views::record_call(self, callee, arguments, &function);
+            views::record_call(self, callee, arguments);
             if matches!(&callee.kind, ExprKind::Name(n) if n == "$mut_list_len$")
                 && let Some(list) = arguments.first()
             {
@@ -895,6 +895,9 @@ impl Checker {
             })
         {
             let receiver = parameters.remove(0);
+            if self.has_views && self.emit {
+                views::record_receiver(self, callee, value, receiver.mode);
+            }
             let actual = self.place_type(value);
             self.infer_arguments(&receiver.ty, &actual, &mut substitutions);
             self.borrow_argument(value, receiver.mode, call_identity);
@@ -1259,6 +1262,12 @@ impl Checker {
         };
         context.observed_uses.extend(effects.iter().cloned());
         let exported = context.exported;
+        let view = self.has_views
+            && context
+                .signature
+                .parameters
+                .first()
+                .is_some_and(|p| p.name == "$ui$");
         let forbidden = if exported || !context.signature.uses.is_empty() {
             effects
                 .difference(&context.signature.uses)
@@ -1268,6 +1277,14 @@ impl Checker {
             vec![]
         };
         for effect in forbidden {
+            if view {
+                self.error(
+                    "P619",
+                    format!("This action needs `{effect}`. Add `uses {effect}` to the view."),
+                    span,
+                );
+                continue;
+            }
             let message = if exported {
                 format!("Exported function must declare `uses {effect}`.")
             } else {

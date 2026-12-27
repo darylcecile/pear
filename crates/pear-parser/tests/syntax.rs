@@ -123,7 +123,8 @@ view()
 
 #[test]
 fn view_formatting_preserves_comments_boundaries_and_contextual_spacing() {
-    let printed = round_trip(r#"export cached view Rows[T](mut view:List[T]) uses IO {
+    let printed = round_trip(
+        r#"export cached view Rows[T](mut view:List[T]) uses IO {
         kit.Column(style: Style() with {gap:2}) { // heading
             for by at at in mut view by (by.id,at) { Row() { Text(by) } }
             for at in view by [at] { /* row */ Text(at) }
@@ -136,7 +137,8 @@ fn view_formatting_preserves_comments_boundaries_and_contextual_spacing() {
     }
     ui.draw(mut window,view { Rows(mut view) })
     by(1)
-    by[at]"#);
+    by[at]"#,
+    );
     assert!(printed.contains("for by at at in mut view by (by.id, at) {"));
     assert!(printed.contains("for at in view by [at] {"));
     assert!(printed.contains("// heading"));

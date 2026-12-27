@@ -122,7 +122,12 @@ pub(crate) fn visit_statement(statement: &Stmt, visitor: &mut impl FnMut(&Expr))
             visit_expression(iterable, visitor);
             visit_block(body, visitor);
         }
-        StmtKind::ViewFor { iterable, key, body, .. } => {
+        StmtKind::ViewFor {
+            iterable,
+            key,
+            body,
+            ..
+        } => {
             visit_expression(iterable, visitor);
             if let Some(key) = key {
                 visit_expression(key, visitor);
@@ -138,7 +143,8 @@ pub(crate) fn visit_statement(statement: &Stmt, visitor: &mut impl FnMut(&Expr))
             visit_block(body, visitor);
         }
         StmtKind::Scope(body) => visit_block(body, visitor),
-        StmtKind::Function(_) | StmtKind::View(_)
+        StmtKind::Function(_)
+        | StmtKind::View(_)
         | StmtKind::Class(_)
         | StmtKind::TypePrototype { .. }
         | StmtKind::Effect(_) => {}

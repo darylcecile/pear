@@ -48,7 +48,12 @@ pub(super) fn walk_block(block: &Block, nested: bool, visit: &mut Visitor<'_>) {
                 walk_expression(iterable, visit);
                 walk_block(body, nested, visit);
             }
-            StmtKind::ViewFor { iterable, key, body, .. } => {
+            StmtKind::ViewFor {
+                iterable,
+                key,
+                body,
+                ..
+            } => {
                 walk_expression(iterable, visit);
                 if let Some(key) = key {
                     walk_expression(key, visit);

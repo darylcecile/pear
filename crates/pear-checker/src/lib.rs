@@ -13,7 +13,9 @@ mod views;
 
 pub use macros::{expand_macros, is_test};
 pub use resolver::{load_modules, standard_module, standard_module_names};
-pub use views::{internal as hidden_ui_operation, is_widget_function, lower_views};
+pub use views::{
+    internal as hidden_ui_operation, is_widget_function, lower_views, lowered_view_keyword,
+};
 
 use pear_core::{
     Diagnostic, Severity, Span,
