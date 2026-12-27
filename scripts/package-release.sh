@@ -84,7 +84,7 @@ This is an automated **main snapshot prerelease**, not a stable version.
 - Snapshot tag: \`$tag\`
 - Platforms: **Ubuntu 24.04 x86_64** and **macOS 15+ on Apple Silicon**.
 - Includes the Pear CLI/compiler, matching \`pear-lsp\` language server, native runtime
-  archive and sources, embedded standard modules, examples and documentation.
+  archive and sources, the native UI host, embedded standard modules, examples and documentation.
 - Install the separate \`pear-language-$tag.vsix\` from this release with
   \`pear lsp install --vsix pear-language-$tag.vsix\`, or from VS Code directly.
 
@@ -104,7 +104,8 @@ On Ubuntu, run:
 \`\`\`sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends -y \\
-  build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
+  build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev \\
+  libfontconfig-dev fonts-dejavu-core
 name=pear-$tag-linux-x86_64
 sha256sum --check "\$name.tar.gz.sha256"
 \`\`\`

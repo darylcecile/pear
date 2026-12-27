@@ -50,7 +50,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
+            build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev \
+            libclang-rt-20-dev pkg-config libfontconfig-dev fonts-dejavu-core
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
       - name: Install Apple Silicon build and test dependencies
         if: runner.os == 'macOS'
@@ -152,7 +153,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev
+            build-essential clang-20 llvm-20-dev libcurl4-openssl-dev libssl-dev \
+            libfontconfig-dev fonts-dejavu-core
       - name: Install macOS user dependencies
         if: runner.os == 'macOS'
         run: brew install llvm@20 openssl@3
