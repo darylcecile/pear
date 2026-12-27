@@ -432,6 +432,27 @@ impl Session {
         self.draft.leave(true)
     }
 
+    /// Close a lazy row's slot. Place a single child directly; leave other
+    /// closed slots for the grouping column to consume.
+    pub fn end_row(&mut self) -> Result<bool> {
+        let slot = self
+            .draft
+            .stack
+            .last()
+            .and_then(|s| s.slot)
+            .ok_or("no open lazy row slot")?;
+        let single = self
+            .draft
+            .outputs
+            .last()
+            .is_some_and(|nodes| nodes.len() == 1);
+        self.end_slot()?;
+        if single {
+            self.place(slot)?;
+        }
+        Ok(single)
+    }
+
     pub fn place(&mut self, slot: Id) -> Result<()> {
         self.writable()?;
         self.draft.place(slot)

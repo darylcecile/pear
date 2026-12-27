@@ -1,10 +1,10 @@
 use super::*;
 use ownership::Place;
 
-// Keep the source of a borrow: two different guards can change the same list.
-pub(crate) type RowChanges = BTreeSet<(NodeId, Place)>;
+pub(crate) type RowChanges = BTreeSet<Place>;
 
-// A failed guard can change the list before a later, overlapping arm runs.
+// Earlier guards can fail after writing. Only opposite Boolean literals
+// are treated as disjoint: distinct numeric literals can match the same value.
 #[derive(Default)]
 pub(crate) struct GuardWrites<'a>(Vec<(&'a PatternKind, RowChanges)>);
 
@@ -12,55 +12,19 @@ impl<'a> GuardWrites<'a> {
     pub(crate) fn enter(&self, pattern: &PatternKind, changes: &mut Option<RowChanges>) {
         if let Some(changes) = changes {
             for (prior, writes) in &self.0 {
-                if !disjoint(prior, pattern) {
+                if !matches!((prior, pattern),
+                    (PatternKind::Literal(Literal::Bool(a)), PatternKind::Literal(Literal::Bool(b))) if a != b)
+                {
                     changes.extend(writes.iter().cloned());
                 }
             }
         }
     }
 
-    pub(crate) fn record(
-        &mut self,
-        pattern: &'a PatternKind,
-        before: Option<RowChanges>,
-        after: &Option<RowChanges>,
-    ) {
-        if let (Some(before), Some(after)) = (before, after) {
-            let writes: RowChanges = after.difference(&before).cloned().collect();
-            if !writes.is_empty() {
-                self.0.push((pattern, writes));
-            }
+    pub(crate) fn record(&mut self, pattern: &'a PatternKind, changes: &Option<RowChanges>) {
+        if let Some(changes) = changes.as_ref().filter(|c| !c.is_empty()) {
+            self.0.push((pattern, changes.clone()));
         }
-    }
-
-    pub(crate) fn matched(&mut self, pattern: &PatternKind) {
-        self.0.retain(|(prior, _)| !covers(pattern, prior));
-    }
-}
-
-fn disjoint(a: &PatternKind, b: &PatternKind) -> bool {
-    match (a, b) {
-        (PatternKind::Literal(a), PatternKind::Literal(b)) => a != b,
-        (PatternKind::Variant { name: a, .. }, PatternKind::Variant { name: b, .. }) => a != b,
-        _ => false,
-    }
-}
-
-fn covers(a: &PatternKind, b: &PatternKind) -> bool {
-    match (a, b) {
-        (PatternKind::Wildcard | PatternKind::Name(_), _) => true,
-        (PatternKind::Literal(a), PatternKind::Literal(b)) => a == b,
-        (
-            PatternKind::Variant {
-                name: a,
-                arguments: x,
-            },
-            PatternKind::Variant {
-                name: b,
-                arguments: y,
-            },
-        ) if a == b => x.iter().zip(y).all(|(a, b)| covers(&a.kind, &b.kind)),
-        _ => false,
     }
 }
 
@@ -90,7 +54,7 @@ pub(crate) fn record_widget_borrows(
         .loans
         .iter()
         .filter(|loan| loan.borrower == call && loan.mode != Ref)
-        .map(|loan| (callee.id, loan.place.clone()))
+        .map(|loan| loan.place.clone())
         .collect();
 }
 
@@ -125,7 +89,7 @@ pub(crate) fn check_row_index(checker: &mut Checker, list: &Expr, index: &Expr, 
         .row_changes
         .iter()
         .flatten()
-        .any(|(_, p)| invalidates(p, &list))
+        .any(|p| invalidates(p, &list))
     {
         checker.error("P204", STALE_ROW, span);
     }
@@ -139,7 +103,7 @@ pub(crate) fn check_row_back_edge(checker: &mut Checker, start: usize, continuin
             .iter()
             .filter_map(|e| e.row_changes.as_ref())
             .flatten()
-            .any(|(_, p)| invalidates(p, list))
+            .any(|p| invalidates(p, list))
         {
             checker.error("P204", STALE_ROW, &span.clone());
         }

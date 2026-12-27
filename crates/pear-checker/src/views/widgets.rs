@@ -10,9 +10,9 @@ fn canvas_argument<'a>(args: &'a [Argument], name: &str, position: usize) -> Opt
 fn canvas_name(at: &At, args: &mut Vec<Argument>) -> Result<()> {
     let label = canvas_argument(args, "label", 2);
     let unnamed = label.is_none_or(|e| matches!(refinement::evaluate(e, None), Some(refinement::Constant::String(s)) if s.trim().is_empty()));
-    let nondecorative = canvas_argument(args, "decorative", 4)
-        .is_none_or(|e| refinement::evaluate(e, None) == Some(refinement::Constant::Bool(false)));
-    if unnamed && nondecorative {
+    let decorative = canvas_argument(args, "decorative", 4)
+        .is_some_and(|e| matches!(e.kind, ExprKind::Literal(Literal::Bool(true))));
+    if unnamed && !decorative {
         return Err(error(
             "P614",
             at.0,

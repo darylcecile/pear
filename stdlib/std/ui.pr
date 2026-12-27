@@ -60,6 +60,9 @@ export fn enter(mut ui: Ui, site: Nat, key: Nat = 0) { runtime.enter(mut ui, sit
 export fn leave(mut ui: Ui) { runtime.leave(mut ui) }
 export fn slot(mut ui: Ui, site: Nat) -> View { View(runtime.slot(mut ui, site)) }
 export fn end_slot(mut ui: Ui) { runtime.end_slot(mut ui) }
+export fn end_row(mut ui: Ui, site: Nat, content: View) {
+  if not runtime.end_row(mut ui) { Column(mut ui, site, gap: 0, content: content) }
+}
 export fn place(mut ui: Ui, content: View) { runtime.place(mut ui, content.id) }
 export fn action(mut ui: Ui, site: Nat) -> Action { Action(runtime.action(mut ui, site)) }
 export fn fired(ui: Ui, a: Action) -> Bool { runtime.fired(ui, a.id) }

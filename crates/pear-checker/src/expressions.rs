@@ -1174,7 +1174,7 @@ impl Checker {
                 if mode != Ownership::Ref
                     && let Some(changes) = &mut self.environment.row_changes
                 {
-                    changes.insert((expression.id, binding.place.clone()));
+                    changes.insert(binding.place.clone());
                 }
                 if self.environment.loans.iter().any(|loan| {
                     loan.place.overlaps(&binding.place)
@@ -1368,12 +1368,10 @@ impl Checker {
                 }
             }
             if let Some(guard) = &arm.guard {
-                let prior = self.environment.row_changes.clone();
                 let guard_ty = self.expression(guard);
                 self.expect(&Type::Bool, &guard_ty, guard);
-                guards.record(&arm.pattern.kind, prior, &self.environment.row_changes);
+                guards.record(&arm.pattern.kind, &self.environment.row_changes);
             } else {
-                guards.matched(&arm.pattern.kind);
                 match &arm.pattern.kind {
                     PatternKind::Variant { name, .. } => {
                         covered.insert(name.clone());
