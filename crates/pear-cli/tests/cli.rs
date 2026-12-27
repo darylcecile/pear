@@ -1,6 +1,8 @@
 mod support;
 
 use pear_core::contracts::CheckOptions;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     io::{self, Write},
@@ -401,6 +403,42 @@ fn formatting_writes_checks_and_reports_parse_errors() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn fmt_previews_read_only_files_and_reports_permission_errors() {
+    let fixture = Fixture::new();
+    let original = "fn value() -> Int {\nreturn 7\n}\n";
+    let path = fixture.write("value.pr", original);
+    let source = path.to_str().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o111)).unwrap();
+    // A privileged account may still be able to list the directory or edit the file.
+    let can_list = fs::read_dir(&fixture.0).is_ok();
+    let (status, _, error) = invoke(&["fmt", fixture.0.to_str().unwrap(), "--check"]);
+    let (code, preview, _) = invoke(&["fmt", source, "--stdout"]);
+    fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
+    if can_list {
+        assert_eq!(status, 1);
+    } else {
+        assert_eq!(status, 2);
+        assert!(error.contains("Cannot list"), "{error}");
+    }
+
+    assert_eq!(code, 0);
+    assert!(preview.contains("\n  return 7\n"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let writable = fs::OpenOptions::new().write(true).open(&path).is_ok();
+    let (code, _, error) = invoke(&["fmt", source]);
+    if writable {
+        assert_eq!(code, 0);
+        assert_eq!(fs::read_to_string(path).unwrap(), preview);
+    } else {
+        assert_eq!(code, 3);
+        assert!(error.contains("Cannot write source"), "{error}");
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+}
+
 #[test]
 fn proof_messages_include_status_trace_and_vacuity() {
     for (source, expected) in [
@@ -760,6 +798,7 @@ impl Write for BrokenOutput {
 fn closed_output_streams_return_tool_failure() {
     for arguments in [
         vec!["--help"],
+        vec!["lsp", "--help"],
         vec!["--version"],
         vec!["unknown"],
         vec!["unknown", "--json"],
@@ -976,39 +1015,246 @@ fn benchmark_tool_rejects_wrong_workloads_and_incremental_results() {
     }
 }
 
-#[test]
-fn lsp_install_links_a_working_language_server() {
+fn lsp_fixture() -> Fixture {
     let fixture = Fixture::new();
-    let dir = fixture.0.join("bin");
-    let dir_text = dir.to_str().unwrap();
-    let output = cli(&["lsp", "install", "--dir", dir_text, "--no-editor"]);
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Installed pear-lsp"), "{stdout}");
-    let server = dir.join(format!("pear-lsp{}", std::env::consts::EXE_SUFFIX));
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
-    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
-    let mut child = Command::new(&server)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+    // Only executables created by this test may be found on PATH.
+    fs::create_dir(fixture.0.join("tools")).unwrap();
+    fixture
+}
+
+fn lsp_process(fixture: &Fixture, program: impl AsRef<Path>) -> Command {
+    let mut command = Command::new(program.as_ref());
+    let tools = std::env::join_paths([fixture.0.join("tools")]).unwrap();
+    command
+        .current_dir(&fixture.0)
+        .env("HOME", &fixture.0)
+        .env("PATH", tools);
+    command
+}
+
+fn lsp(fixture: &Fixture) -> Command {
+    let mut command = lsp_process(fixture, env!("CARGO_BIN_EXE_pear"));
+    command.arg("lsp");
+    command
+}
+
+fn check_lsp(command: &mut Command, code: i32, message: &str) {
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(code), "{command:?}: {output:?}");
+    let stream = if code == 0 {
+        &output.stdout
+    } else {
+        &output.stderr
+    };
+    assert!(
+        String::from_utf8_lossy(stream).contains(message),
+        "{command:?}: {output:?}"
+    );
+}
+
+#[test]
+fn lsp_help_and_usage_errors_explain_how_to_install() {
+    let fixture = lsp_fixture();
+    for args in [&["--help"][..], &["install", "-h"]] {
+        check_lsp(lsp(&fixture).args(args), 0, "pear lsp install");
+    }
+    for (args, message) in [
+        (&["start"][..], "Unknown lsp command: start"),
+        (
+            &["install", "--other"],
+            "Unknown option for lsp install: --other",
+        ),
+        (
+            &["install", "--vsix", "--force"],
+            "Missing value after --vsix",
+        ),
+        (
+            &["install", "--vsix", "x.vsix", "--no-editor"],
+            "cannot be combined",
+        ),
+    ] {
+        check_lsp(lsp(&fixture).args(args), 2, message);
+    }
+}
+
+fn assert_lsp_session(command: &mut Command) {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    write!(
-        child.stdin.take().unwrap(),
-        "Content-Length: {}\r\n\r\n{body}Content-Length: {}\r\n\r\n{exit}",
-        body.len(),
-        exit.len()
-    )
-    .unwrap();
-    let response = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
-    assert!(
-        response.contains("\"inlayHintProvider\":true"),
-        "{response}"
+    let mut input = child.stdin.take().unwrap();
+    for body in [
+        r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"capabilities":{}}}"#,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"shutdown"}"#,
+        r#"{"jsonrpc":"2.0","method":"exit"}"#,
+    ] {
+        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let mut frames = std::str::from_utf8(&output.stdout).unwrap();
+    let mut response = || {
+        let (header, rest) = frames.split_once("\r\n\r\n").unwrap();
+        let length = header
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (body, remaining) = rest.split_at(length);
+        frames = remaining;
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    let init = response();
+    assert_eq!(init["id"], 7);
+    assert_eq!(init["result"]["serverInfo"]["name"], "pear-lsp");
+    assert_eq!(init["result"]["capabilities"]["inlayHintProvider"], true);
+    assert_eq!(
+        response(),
+        serde_json::json!({"jsonrpc":"2.0","id":8,"result":null})
     );
-    let again = cli(&["lsp", "install", "--dir", dir_text, "--no-editor"]);
-    assert!(String::from_utf8_lossy(&again.stdout).contains("already installed"));
-    let conflict = cli(&["lsp", "install", "--vsix", "x.vsix", "--no-editor"]);
-    assert_eq!(conflict.status.code(), Some(2));
+    assert!(frames.is_empty(), "{frames}");
+}
+
+#[test]
+fn lsp_serves_requests_over_stdio_with_or_without_serve() {
+    let fixture = lsp_fixture();
+    assert_lsp_session(&mut lsp(&fixture));
+    assert_lsp_session(lsp(&fixture).arg("serve"));
+
+    let malformed = fixture.write("request", "Content-Length: invalid\r\n\r\n");
+    check_lsp(
+        lsp(&fixture).stdin(fs::File::open(malformed).unwrap()),
+        3,
+        "invalid Content-Length",
+    );
+}
+
+#[test]
+fn lsp_install_links_a_working_language_server() {
+    let fixture = lsp_fixture();
+    let dir = fixture.0.join("tools");
+    let pear = dir.join(format!("pear{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_pear"), &pear).unwrap();
+    let mut install = lsp_process(&fixture, &pear);
+    install.args(["lsp", "install", "--no-editor"]);
+    check_lsp(&mut install, 0, "Installed pear-lsp");
+    let server = dir.join(format!("pear-lsp{}", std::env::consts::EXE_SUFFIX));
+    assert_lsp_session(&mut lsp_process(&fixture, &server));
+    check_lsp(&mut install, 0, "already installed");
+}
+
+#[test]
+fn lsp_install_repairs_broken_servers_and_keeps_working_ones_unless_forced() {
+    let fixture = lsp_fixture();
+    let dir = fixture.write("bin", "not a directory");
+    let mut install = lsp(&fixture);
+    install.args(["install", "--no-editor", "--dir"]).arg(&dir);
+    check_lsp(&mut install, 3, "Cannot create");
+    assert_eq!(fs::read_to_string(&dir).unwrap(), "not a directory");
+    fs::remove_file(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let server = dir.join(format!("pear-lsp{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../removed-version/pear", &server).unwrap();
+        check_lsp(&mut install, 0, "Installed pear-lsp");
+        assert_lsp_session(&mut lsp_process(&fixture, &server));
+        fs::remove_file(&server).unwrap();
+    }
+    fs::write(&server, "#!/bin/sh\necho 'not a language server'\n").unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    check_lsp(&mut install, 0, "not on PATH");
+    assert_lsp_session(&mut lsp_process(&fixture, &server));
+    check_lsp(&mut install, 0, "already installed");
+    check_lsp(install.arg("--force"), 0, "Installed pear-lsp");
+    assert_lsp_session(&mut lsp_process(&fixture, &server));
+
+    fs::remove_file(&server).unwrap();
+    fs::create_dir(&server).unwrap();
+    check_lsp(&mut install, 3, "Cannot replace");
+    assert!(server.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn lsp_install_reports_the_target_when_the_directory_is_read_only() {
+    let fixture = lsp_fixture();
+    let dir = fixture.0.join("tools");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    // Privileged test runners can write even when all write bits are clear.
+    let writable = fs::File::create(dir.join("probe")).is_ok();
+    let output = lsp(&fixture)
+        .args(["install", "--no-editor", "--dir", "tools"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if writable {
+        assert!(output.status.success(), "{output:?}");
+    } else {
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot install tools/pear-lsp"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lsp_install_discovers_packages_and_respects_editor_state() {
+    let fixture = lsp_fixture();
+    let mut install = lsp(&fixture);
+    install.args(["install", "--dir", "tools"]);
+    check_lsp(&mut install, 0, "`code` command was not found");
+
+    let code = fixture.write(
+        "tools/code",
+        r#"#!/bin/sh
+case "$1" in
+    --list-extensions)
+        printf '%s\n' 'other.extension'
+        if [ -s "$HOME/installs" ]; then printf '%s\n' 'DarylCecile.pear-language'; fi ;;
+    --install-extension)
+        printf '%s\n' "$@" >> "$HOME/installs"
+        exit "$INSTALL_STATUS" ;;
+    *) exit 2 ;;
+esac
+"#,
+    );
+    fs::set_permissions(&code, fs::Permissions::from_mode(0o700)).unwrap();
+    let log = fixture.write("installs", "");
+    install.env("INSTALL_STATUS", "0");
+    fixture.write("unrelated.vsix", "");
+    check_lsp(&mut install, 0, "pear lsp install --vsix FILE");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "");
+
+    let bundled = fixture
+        .write("pear-language-1.0.vsix", "")
+        .canonicalize()
+        .unwrap();
+    check_lsp(&mut install, 0, "Installed the Pear extension in code");
+    let mut expected = format!("--install-extension\n{}\n--force\n", bundled.display());
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+    check_lsp(&mut install, 0, "already installed in code");
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+
+    install.args(["--vsix", "custom build.vsix"]);
+    check_lsp(&mut install, 3, "Cannot find custom build.vsix");
+    fixture.write("custom build.vsix", "");
+    for (status, exit, message) in [
+        ("0", 0, "Installed the Pear extension in code"),
+        ("1", 3, "code could not install custom build.vsix"),
+    ] {
+        check_lsp(install.env("INSTALL_STATUS", status), exit, message);
+        expected.push_str("--install-extension\ncustom build.vsix\n--force\n");
+        assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+    }
+
+    fs::set_permissions(code, fs::Permissions::from_mode(0o600)).unwrap();
+    check_lsp(&mut install, 3, "Cannot run code");
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 }
 
 #[test]
