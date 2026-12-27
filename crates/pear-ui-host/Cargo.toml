@@ -21,3 +21,6 @@ swash = "0.2.11"
 taffy = "0.17"
 wgpu = "31"
 winit = "0.30"
+
+[dev-dependencies]
+accesskit_consumer = "0.39"
