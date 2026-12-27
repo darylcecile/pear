@@ -952,7 +952,13 @@ impl Checker {
         }
         if let Some(constructor) = &class.constructor {
             self.environment.scopes.push(BTreeMap::new());
-            for parameter in &self.result.functions[&canonical].parameters.clone() {
+            for (parameter, declaration) in self.result.functions[&canonical].parameters.clone()
+                .iter().zip(&constructor.parameters)
+            {
+                if let Some(default) = &declaration.default {
+                    let actual = self.expression(default);
+                    self.expect(&parameter.ty, &actual, default);
+                }
                 if self.linear_type(&parameter.ty)
                     && parameter.mode != Ownership::Take
                     && !contains_type_variable(&parameter.ty)
