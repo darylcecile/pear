@@ -339,7 +339,7 @@ impl Checker {
                     Some(refinement::Constant::Integer(n)) => Some(n),
                     _ => None,
                 };
-                self.check_loop(body, None, count);
+                self.check_loop(body, None, count, None);
                 if count == Some(0) {
                     self.environment = before;
                 }
@@ -348,9 +348,7 @@ impl Checker {
                 if self.has_views && self.emit {
                     views::record_root(self, condition, body);
                 }
-                let ty = self.expression(condition);
-                self.expect(&Type::Bool, &ty, condition);
-                self.check_loop(body, None, None);
+                self.check_loop(body, None, None, Some(condition));
             }
             StmtKind::For {
                 pattern,
@@ -380,7 +378,7 @@ impl Checker {
                         Type::Unknown
                     }
                 };
-                self.check_loop(body, Some((pattern, &element)), None);
+                self.check_loop(body, Some((pattern, &element)), None, None);
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_depth == 0 {
@@ -588,7 +586,18 @@ impl Checker {
         let ty = self.expression(condition);
         self.expect(&Type::Bool, &ty, condition);
         let before = self.environment.clone();
+        let action = self
+            .has_views
+            .then(|| views::action_row_changes(self, condition))
+            .flatten();
+        let checks_rows = action.is_some();
+        if let Some(changes) = action {
+            self.environment.row_changes = Some(changes);
+        }
         let a = self.check_block(then_block, true, use_tail);
+        if checks_rows {
+            self.view_calls.row_uses.clear();
+        }
         let after_a = self.environment.clone();
         self.environment = before.clone();
         let b = else_block
@@ -619,7 +628,13 @@ impl Checker {
         body: &Block,
         binding: Option<(&Pattern, &Type)>,
         count: Option<i128>,
+        condition: Option<&Expr>,
     ) {
+        let first_row_use = self.view_calls.row_uses.len();
+        if let Some(condition) = condition {
+            let ty = self.expression(condition);
+            self.expect(&Type::Bool, &ty, condition);
+        }
         let before = self.environment.clone();
         self.loop_depth += 1;
         self.loop_frames.push(LoopFrame::default());
@@ -638,6 +653,9 @@ impl Checker {
             continuing.push(after);
         }
         if !matches!(count, Some(0 | 1)) {
+            if before.row_changes.is_some() {
+                views::check_row_back_edge(self, first_row_use, &continuing);
+            }
             for edge in &continuing {
                 for (id, span) in &edge.pending_assertions {
                     if !before.pending_assertions.contains_key(id)

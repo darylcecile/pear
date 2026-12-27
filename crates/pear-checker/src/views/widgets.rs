@@ -1,5 +1,36 @@
 use super::*;
 
+fn canvas_argument<'a>(args: &'a [Argument], name: &str, position: usize) -> Option<&'a Expr> {
+    args.iter()
+        .enumerate()
+        .find(|(i, a)| a.label.as_deref().map_or(*i == position, |n| n == name))
+        .map(|(_, a)| &a.value)
+}
+
+fn canvas_name(at: &At, args: &mut Vec<Argument>) -> Result<()> {
+    let label = canvas_argument(args, "label", 2);
+    let unnamed = label.is_none_or(|e| matches!(refinement::evaluate(e, None), Some(refinement::Constant::String(s)) if s.trim().is_empty()));
+    let nondecorative = canvas_argument(args, "decorative", 4)
+        .is_none_or(|e| refinement::evaluate(e, None) == Some(refinement::Constant::Bool(false)));
+    if unnamed && nondecorative {
+        return Err(error(
+            "P614",
+            at.0,
+            "Give Canvas a label or set `decorative: true`.",
+        ));
+    }
+    if label.is_none() {
+        args.push(Argument {
+            label: Some("label".into()),
+            ..arg(
+                Ref,
+                at.expr(ExprKind::Literal(Literal::String(String::new()))),
+            )
+        });
+    }
+    Ok(())
+}
+
 impl Lower<'_> {
     pub(super) fn call(
         &mut self,
@@ -29,6 +60,9 @@ impl Lower<'_> {
                     &e.span,
                     "Call a View while building, or an Action inside another action. Pass no arguments.",
                 ));
+            }
+            if *slot == Slot::Action && self.scope.action_position != ActionPosition::Tail {
+                return Err(body::action_tail_error(&e.span));
             }
             out.push(at.command(
                 if *slot == Slot::Action {
@@ -90,13 +124,11 @@ impl Lower<'_> {
             out.push(binding);
             row_height = Some(name);
         }
-        if canonical == "std.ui.Canvas"
-            && arguments
-                .iter()
-                .enumerate()
-                .any(|(i, a)| a.label.as_deref().map_or(i == 3, |n| n == "draw"))
-        {
-            return self.canvas(e, site, out);
+        if canonical == "std.ui.Canvas" {
+            canvas_name(&at, arguments)?;
+            if canvas_argument(arguments, "draw", 3).is_some() {
+                return self.canvas(e, site, out);
+            }
         }
         for (i, a) in arguments.iter_mut().enumerate() {
             let param = match &a.label {
@@ -179,10 +211,14 @@ impl Lower<'_> {
                     out.push(pos.bind(&name, false, handle("action")));
                     self.scope.build = false;
                     self.scope.action = true;
+                    self.scope.action_position = ActionPosition::Tail;
                     self.block(body)?;
+                    self.scope.action_position = ActionPosition::Work;
                     self.scope.action = false;
                     self.scope.build = true;
-                    body.statements.extend(self.finish(&pos));
+                    if falls_through(body) {
+                        body.statements.extend(self.finish(&pos));
+                    }
                     let condition = pos.ui(
                         "fired",
                         vec![arg(Ref, pos.name(UI)), arg(Ref, pos.name(&name))],

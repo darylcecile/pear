@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Default)]
 pub(crate) struct Calls {
+    pub(super) widget_borrows: RowChanges,
+    pub(crate) row_uses: Vec<(ownership::Place, Span)>,
     pub(crate) aliases: BTreeMap<u64, String>,
     targets: BTreeMap<NodeId, String>,
     roots: BTreeMap<NodeId, Block>,
