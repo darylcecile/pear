@@ -18,13 +18,16 @@ view Todos(mut todos: List[Todo], mut next_id: Nat) {
   var draft = ""
   Column(gap: 16, style: page) {
     Heading("My todos")
-    Row(gap: 8, style: line) {
-      Input(mut draft, label: "New todo", hint: "What next?", style: fill)
-      Button("Add", disabled: draft == "", on_click: fn() {
-        data.append(mut todos, Todo(next_id, draft))
-        next_id += 1
-        draft = ""
-      })
+    Column(gap: 4) {
+      Text("New todo")
+      Row(gap: 8, style: line) {
+        Input(mut draft, label: "New todo", hint: "What next?", style: fill)
+        Button("Add", disabled: draft == "", on_click: fn() {
+          data.append(mut todos, Todo(next_id, draft))
+          next_id += 1
+          draft = ""
+        })
+      }
     }
     Column(gap: 4) {
       for todo at i in mut todos by todo.id {
