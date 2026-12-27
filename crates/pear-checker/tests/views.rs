@@ -151,6 +151,97 @@ fn build_is_pure_but_actions_can_change_values() {
 }
 
 #[test]
+fn row_borrows_follow_branches_and_loop_edges() {
+    let app = |handler: &str| {
+        format!(
+            r#"
+class Group {{ construct(members: List[String], others: List[String]) {{}} }}
+fn change(mut items: List[String]) {{}}
+fn check_items(mut items: List[String]) -> Bool {{ false }}
+view App(mut groups: List[Group], choose: Bool) {{
+  for group in mut groups {{
+    for member at i in mut group.members {{
+      Button("Edit", on_click: fn() {{ {handler} }})
+    }}
+  }}
+}}"#
+        )
+    };
+    accepts(&app(
+        "change(mut group.others)\nif choose { change(mut group.members) } else { member = \"Ada\" }",
+    ));
+    accepts(&app(
+        "if choose { change(mut group.members)\nreturn }\nlog(member)",
+    ));
+    accepts(&app(
+        "match choose { true if check_items(mut group.members) => {}, true => {}, false => { log(member) } }",
+    ));
+    for stale in [
+        "if choose { change(mut group.members) }\nlog(member)",
+        "groups = []\nmember = \"Ada\"",
+        "repeat 2 { log(member)\nchange(mut group.members) }",
+        "while member == \"Ada\" { change(mut group.members)\ncontinue }",
+        "match choose { _ if check_items(mut group.members) => {}, _ => { log(member) } }",
+        "match choose { true if check_items(mut group.members) => {}, _ if check_items(mut group.members) => {}, false => { log(member) }, _ => {} }",
+    ] {
+        rejects(&app(stale), "P204");
+    }
+    rejects(
+        "view Edit(mut xs: List[String], done: Action) { Button(\"Save\", on_click: done) }\nview App(mut xs: List[String]) { for x in mut xs { Edit(mut xs, done: fn() { log(x) }) } }",
+        "P204",
+    );
+}
+
+#[test]
+fn a_forwarded_action_is_terminal_on_its_path() {
+    let app = |handler: &str| {
+        format!(
+            "view Child(ok: Action, cancel: Action, choose: Bool) {{ Button(\"Go\", on_click: fn() {{ {handler} }}) }}"
+        )
+    };
+    accepts(&app("if choose { ok() } else { cancel() }"));
+    accepts(&app("if choose { ok()\nreturn }\ncancel()"));
+    for handler in [
+        "ok()\ncancel()",
+        "if choose { ok() }\nlog(1)",
+        "repeat 1 { ok()\nreturn }",
+    ] {
+        rejects(&app(handler), "P614");
+    }
+}
+
+#[test]
+fn layout_exits_report_the_user_statement() {
+    for exit in ["return", "break", "continue"] {
+        let source = format!("view App() {{ repeat 2 {{ Column() {{ {exit} }} }} }}");
+        let result = check(unit(&source), BTreeMap::new());
+        assert!(
+            result.diagnostics.iter().any(
+                |d| d.code == "P615" && &source[d.span.start.offset..d.span.end.offset] == exit
+            ),
+            "{:#?}",
+            result.diagnostics
+        );
+    }
+    accepts("view App() { Column() { repeat 3 { if true { continue }\nbreak } } }");
+}
+
+#[test]
+fn required_widget_arguments_and_decorative_canvas() {
+    rejects(
+        "view App() { var s = \"\"\nInput(mut s, hint: \"Search\") }",
+        "P101",
+    );
+    let canvas = |args: &str| {
+        format!(
+            "import std.ui as ui\nview App() {{ Canvas(20, 30, draw: fn(mut p: ui.Painter) {{}}{args}) }}"
+        )
+    };
+    accepts(&canvas(", decorative: true"));
+    rejects(&canvas(""), "P614");
+}
+
+#[test]
 fn effect_declarations_apply_to_actions_only() {
     let effect = "effect Report { fn report() }\nfn note() { Report.report() }\n";
     accepts(&format!(

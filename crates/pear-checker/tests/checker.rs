@@ -611,6 +611,20 @@ fn list_removal_requires_the_element_loan_to_end() {
 }
 
 #[test]
+fn named_defaults_cannot_replace_required_arguments() {
+    let signature =
+        "fn greet(name: String, prefix: String = \"Hello\") -> String { prefix + name }\n";
+    accepts(&format!("{signature}greet(name: \"Ada\")"));
+    let result = checked(&format!("{signature}greet(prefix: \"Hi\")"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "P101" && d.message == "Missing required parameter `name`.")
+    );
+}
+
+#[test]
 fn proposal_conformance_sources() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let manifest: serde_json::Value =

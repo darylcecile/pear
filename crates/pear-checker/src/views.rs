@@ -4,6 +4,7 @@ mod body;
 mod loops;
 mod purity;
 mod root;
+mod row_borrows;
 mod storage;
 mod widgets;
 
@@ -13,6 +14,10 @@ use loops::lazy_error;
 pub(super) use purity::{
     Calls, call_target, check_purity, protect_inputs, record_call, record_capture_dependencies,
     record_receiver, record_root, uses_builders,
+};
+pub(super) use row_borrows::{
+    GuardWrites, RowChanges, action_row_changes, check_row_back_edge, check_row_index,
+    record_widget_borrows,
 };
 pub(super) use storage::check_storage_contracts;
 
@@ -40,15 +45,17 @@ impl At<'_> {
     fn name(&self, name: &str) -> Expr {
         self.expr(ExprKind::Name(name.into()))
     }
-    fn path(&self, path: &str) -> Expr {
-        let mut parts = path.split('.');
-        let first = self.name(parts.next().unwrap());
-        parts.fold(first, |value, name| {
-            self.expr(ExprKind::Member {
-                value: Box::new(value),
-                name: name.into(),
-            })
-        })
+    // Each occurrence of a lowered place needs fresh node IDs and the use-site span.
+    fn place(&self, path: &Expr) -> Expr {
+        match &path.kind {
+            ExprKind::Name(n) => self.name(n),
+            ExprKind::Member { value, name } => self.expr(ExprKind::Member {
+                value: Box::new(self.place(value)),
+                name: name.clone(),
+            }),
+            ExprKind::Index { value, index } => self.index(self.place(value), self.place(index)),
+            _ => unreachable!("row places contain only names, fields and generated indices"),
+        }
     }
     fn nat(&self, n: u64) -> Expr {
         self.expr(ExprKind::Literal(Literal::Nat(n)))
@@ -321,6 +328,7 @@ pub fn lower_views(
 struct Scope {
     build: bool,
     action: bool,
+    action_position: ActionPosition,
     pure_callback: bool,
     root_pass: bool,
     cached: bool,
@@ -328,14 +336,23 @@ struct Scope {
     temps: BTreeSet<String>,
     slots: BTreeMap<String, Slot>,
     // A mutable row denotes a place, not a copied value or a long-lived alias.
-    rows: BTreeMap<String, (String, String)>,
+    rows: BTreeMap<String, (Expr, String)>,
     lists: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ActionPosition {
+    #[default]
+    Work,
+    Tail,
+    Loop,
 }
 
 #[derive(Clone, Copy)]
 enum Exit {
     Slot,
     Row,
+    LazyRow(u64),
     Loop,
 }
 
@@ -399,6 +416,21 @@ impl Lower<'_> {
             match exit {
                 Exit::Slot => out.push(at.command("end_slot", vec![])),
                 Exit::Row => out.push(at.command("leave", vec![])),
+                Exit::LazyRow(site) => {
+                    out.push(at.command("end_slot", vec![]));
+                    out.push(at.command(
+                        "Column",
+                        vec![
+                            arg(Ref, at.nat(*site)),
+                            arg(Ref, at.nat(0)),
+                            Argument {
+                                label: Some("content".into()),
+                                ..arg(Ref, at.name(&format!("$row_slot${site}")))
+                            },
+                        ],
+                    ));
+                    out.push(at.command("leave", vec![]));
+                }
                 Exit::Loop => {}
             }
             if !returning && !matches!(exit, Exit::Slot) {
@@ -511,7 +543,9 @@ impl Lower<'_> {
             .as_mut()
             .ok_or_else(|| error("P611", &f.span, "Give this view a body."))?;
         self.statements(&mut body.statements, Level::View)?;
-        body.statements.extend(self.close(&at, true));
+        if falls_through(body) {
+            body.statements.extend(self.close(&at, true));
+        }
         if view.cached {
             let data = match inputs.len() {
                 0 => at.nat(0),
@@ -532,6 +566,36 @@ impl Lower<'_> {
         self.state.clear();
         self.scope = outer;
         Ok(f)
+    }
+}
+
+fn falls_through(block: &Block) -> bool {
+    block.statements.last().is_none_or(statement_falls_through)
+}
+
+fn statement_falls_through(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => false,
+        StmtKind::If {
+            then_block,
+            else_block: Some(other),
+            ..
+        }
+        | StmtKind::Expression(Expr {
+            kind:
+                ExprKind::If {
+                    then_block,
+                    else_block: Some(other),
+                    ..
+                },
+            ..
+        }) => falls_through(then_block) || falls_through(other),
+        StmtKind::Expression(Expr {
+            kind: ExprKind::Match { arms, .. },
+            ..
+        }) => arms.iter().any(|arm| falls_through(&arm.body)),
+        StmtKind::Scope(body) | StmtKind::Provide { body, .. } => falls_through(body),
+        _ => true,
     }
 }
 

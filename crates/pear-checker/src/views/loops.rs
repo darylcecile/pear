@@ -25,7 +25,9 @@ impl Lower<'_> {
                 at.inc(&index),
             ],
         );
-        body.statements.push(at.command("leave", vec![]));
+        if falls_through(body) {
+            body.statements.push(at.command("leave", vec![]));
+        }
         Ok(())
     }
 
@@ -66,7 +68,11 @@ impl Lower<'_> {
         let outer = self.scope.clone();
         let site = self.fresh();
         let cursor = format!("$cursor${site}");
-        let idx = format!("$index${site}");
+        let idx = if mutable {
+            format!("$mut_index${site}")
+        } else {
+            format!("$index${site}")
+        };
         if index.as_ref() == Some(&item) {
             return Err(error(
                 "P616",
@@ -74,12 +80,13 @@ impl Lower<'_> {
                 "Give the row and its index different names.",
             ));
         }
+        let named = expression_path(&iterable).is_some();
         self.expression(&mut iterable)?;
-        let list = if let Some(path) = expression_path(&iterable) {
+        let list = if named {
             self.scope
                 .lists
                 .insert(root_name(&iterable).unwrap().into());
-            path
+            iterable
         } else if mutable {
             return Err(error(
                 "P616",
@@ -89,7 +96,7 @@ impl Lower<'_> {
         } else {
             let name = format!("$items${site}");
             out.push(at.bind(&name, false, iterable));
-            name
+            at.name(&name)
         };
         if let Some(n) = &index {
             self.local(n, &stmt.span)?;
@@ -100,7 +107,8 @@ impl Lower<'_> {
         } else {
             "$list_len$"
         };
-        let len = at.call(len_name, vec![arg(Ref, at.path(&list))]);
+        let len = at.call(len_name, vec![arg(Ref, at.place(&list))]);
+        let lazy_row = lazy.is_some();
         let (start, end, dest) = if let Some((parent, height, rows)) = lazy {
             let range = format!("$range${site}");
             let visible = at.ui(
@@ -130,7 +138,7 @@ impl Lower<'_> {
         if mutable {
             self.scope.rows.insert(item, (list, idx.clone()));
         } else {
-            inner.push(at.bind(&item, false, at.index(at.path(&list), at.name(&idx))));
+            inner.push(at.bind(&item, false, at.index(at.place(&list), at.name(&idx))));
         }
         let key = if let Some(mut k) = key.take() {
             self.expression(&mut k)?;
@@ -145,11 +153,24 @@ impl Lower<'_> {
             at.name(&idx)
         };
         inner.push(at.command("enter", vec![arg(Ref, at.nat(site)), arg(Ref, key)]));
-        self.exits.push(Exit::Row);
+        let exit = if lazy_row && self.direct_children(&body, &BTreeSet::new()) != Some(1) {
+            let group = self.fresh();
+            inner.push(at.bind(
+                &format!("$row_slot${group}"),
+                false,
+                at.ui("slot", vec![arg(Mut, at.name(UI)), arg(Ref, at.nat(group))]),
+            ));
+            Exit::LazyRow(group)
+        } else {
+            Exit::Row
+        };
+        self.exits.push(exit);
         self.block(&mut body)?;
+        if falls_through(&body) {
+            body.statements.extend(self.close(&at, false));
+        }
         self.exits.pop();
         inner.append(&mut body.statements);
-        inner.push(at.command("leave", vec![]));
         dest.push(at.stmt(StmtKind::While {
             condition: at.binary(at.name(&cursor), "<", end),
             body: at.block(inner),
@@ -157,6 +178,119 @@ impl Lower<'_> {
         self.after_loop(&at, dest);
         self.scope = outer;
         Ok(())
+    }
+
+    // A custom view or a content slot can place any number of children.
+    // Only omit the group when every path places the same known number.
+    fn direct_children(&self, body: &Block, locals: &BTreeSet<String>) -> Option<usize> {
+        let mut locals = locals.clone();
+        let mut count = 0;
+        for stmt in &body.statements {
+            count += match &stmt.kind {
+                StmtKind::Widget { call, .. } | StmtKind::Expression(call) => {
+                    self.child_expression(call, &locals)?
+                }
+                StmtKind::Binding { pattern, value, .. } => {
+                    let n = self.child_expression(value, &locals)?;
+                    pattern_names(pattern, &mut |name| {
+                        locals.insert(name.into());
+                    });
+                    n
+                }
+                StmtKind::Assignment { target, value, .. } => {
+                    self.child_expression(target, &locals)?
+                        + self.child_expression(value, &locals)?
+                }
+                StmtKind::If {
+                    condition,
+                    then_block,
+                    else_block,
+                } => {
+                    let then = self.direct_children(then_block, &locals)?;
+                    let other = else_block
+                        .as_ref()
+                        .map_or(Some(0), |b| self.direct_children(b, &locals))?;
+                    if then != other {
+                        return None;
+                    }
+                    self.child_expression(condition, &locals)? + then
+                }
+                StmtKind::Scope(body) => self.direct_children(body, &locals)?,
+                _ => return None,
+            };
+        }
+        Some(count)
+    }
+
+    fn child_expression(&self, e: &Expr, locals: &BTreeSet<String>) -> Option<usize> {
+        if let ExprKind::Match { value, arms } = &e.kind {
+            let input = self.child_expression(value, locals)?;
+            let mut count = None;
+            for arm in arms {
+                let mut scope = locals.clone();
+                pattern_names(&arm.pattern, &mut |n| {
+                    scope.insert(n.into());
+                });
+                if arm
+                    .guard
+                    .as_ref()
+                    .is_some_and(|g| self.child_expression(g, &scope) != Some(0))
+                {
+                    return None;
+                }
+                let children = self.direct_children(&arm.body, &scope)?;
+                if count.replace(children).is_some_and(|n| n != children) {
+                    return None;
+                }
+            }
+            return Some(input + count?);
+        }
+        if let ExprKind::If {
+            condition,
+            then_block,
+            else_block,
+        } = &e.kind
+        {
+            let a = self.direct_children(then_block, locals)?;
+            let b = else_block
+                .as_ref()
+                .map_or(Some(0), |b| self.direct_children(b, locals))?;
+            return (a == b).then_some(self.child_expression(condition, locals)? + a);
+        }
+        if let ExprKind::Call {
+            callee, arguments, ..
+        } = &e.kind
+        {
+            if arguments.iter().any(|a| {
+                !matches!(
+                    a.value.kind,
+                    ExprKind::ViewBlock(_) | ExprKind::Lambda { .. }
+                ) && self.child_expression(&a.value, locals) != Some(0)
+            }) {
+                return None;
+            }
+            if root_name(callee).is_some_and(|n| locals.contains(n)) {
+                return Some(0);
+            }
+            if matches!(&callee.kind, ExprKind::Name(n) if self.scope.slots.get(n) == Some(&Slot::Content))
+            {
+                return None;
+            }
+            if let Some(widget) = self.resolve(callee).and_then(|n| self.widgets.get(&n)) {
+                return widget.builtin.then_some(1);
+            }
+            return self.child_expression(callee, locals);
+        }
+        let mut plain = true;
+        flow::visit_expression(e, &mut |e| {
+            if matches!(
+                e.kind,
+                ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::ViewBlock(_)
+            ) {
+                plain = false;
+            }
+        });
+        plain.then_some(0)
     }
 }
 

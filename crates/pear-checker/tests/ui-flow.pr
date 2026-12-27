@@ -1,0 +1,89 @@
+import std.data as data
+import std.testing.{ assert, test }
+import std.ui as ui
+
+view Counter() {
+  var count = 0
+  Column() {
+    Button("Add", on_click: fn() {
+      repeat 2 {
+        if count == 0 { count += 1; continue }
+        break
+      }
+      return
+    })
+    Status(count.to_string())
+  }
+  return
+}
+
+fn counter_frame(mut window: ui.Ui) {
+  ui.draw(mut window, view { Counter() })
+}
+
+@test("A bare return saves state once")
+fn saved_return() {
+  var window = try ui.open("Counter", headless: true)
+  counter_frame(mut window)
+  let add = ui.find(window, "button", "Add")
+  ui.click(mut window, add)
+  counter_frame(mut window)
+  try assert(ui.find(window, "status", "1") != 0)
+  ui.close(mut window)
+}
+
+view Pair(n: Int) {
+  Text(n.to_string())
+  Text("second")
+}
+
+view Rows(numbers: List[Int]) {
+  LazyColumn(row_height: 48, label: "Numbers") {
+    for n in numbers { if n > 0 { Pair(n) } }
+  }
+}
+
+fn list_frame(mut window: ui.Ui, numbers: List[Int]) {
+  ui.draw(mut window, view { Rows(numbers) })
+}
+
+@test("Each visible iteration occupies one lazy row")
+fn lazy_end() {
+  var window = try ui.open("List", width: 240, height: 120, headless: true)
+  let numbers = data.range(0, 100)
+  list_frame(mut window, numbers)
+  var empty = false
+  for n in ui.tree(window) {
+    if n.role == "list_item" and n.y == 0 { empty = true }
+  }
+  try assert(empty)
+  try assert(ui.find(window, "text", "99") == 0)
+  ui.press_key(mut window, "Tab")
+  ui.press_key(mut window, "End")
+  list_frame(mut window, numbers)
+  var visible = false
+  for n in ui.tree(window) {
+    if n.name == "99" and n.y >= 0 and n.y < 120 { visible = true }
+  }
+  try assert(visible)
+  ui.close(mut window)
+}
+
+view SingleRows() {
+  LazyColumn(row_height: 24, label: "Choices") {
+    for n in [1, 2] {
+      if n == 1 { Text("One") } else { Button("Two") }
+    }
+  }
+}
+
+@test("Single widgets remain direct accessible list children")
+fn single_rows() {
+  var window = try ui.test(view { SingleRows() })
+  let nodes = ui.tree(window)
+  try assert(len(nodes) == 3)
+  try assert(nodes[0].role == "list")
+  try assert(nodes[1].name == "One" and nodes[1].depth == nodes[0].depth + 1)
+  try assert(nodes[2].name == "Two" and nodes[2].depth == nodes[1].depth)
+  ui.close(mut window)
+}

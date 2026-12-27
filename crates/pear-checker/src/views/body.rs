@@ -1,5 +1,21 @@
 use super::*;
 
+fn layout_exit(span: &Span) -> Box<Diagnostic> {
+    error(
+        "P615",
+        span,
+        "This exit leaves an open layout or child block. Use `if` instead.",
+    )
+}
+
+pub(super) fn action_tail_error(span: &Span) -> Box<Diagnostic> {
+    error(
+        "P614",
+        span,
+        "Move the Action call to the end, outside any loop, because the caller's action runs after this handler ends.",
+    )
+}
+
 impl Lower<'_> {
     pub(super) fn local(&mut self, name: &str, span: &Span) -> Result<()> {
         if self.state.iter().any(|(n, _, _)| n == name) || self.scope.lists.contains(name) {
@@ -52,10 +68,27 @@ impl Lower<'_> {
     }
 
     pub(super) fn statements(&mut self, stmts: &mut Vec<Stmt>, level: Level) -> Result<()> {
-        for mut stmt in std::mem::take(stmts) {
+        let outer = self.scope.action_position;
+        let mut input = std::mem::take(stmts).into_iter().peekable();
+        while let Some(mut stmt) = input.next() {
             let at = At(&stmt.span);
             let build = self.scope.build;
             let in_view = build || self.scope.action;
+            if self.scope.action {
+                self.scope.action_position = if outer == ActionPosition::Loop
+                    || matches!(
+                        stmt.kind,
+                        StmtKind::For { .. } | StmtKind::Repeat { .. } | StmtKind::While { .. }
+                    ) {
+                    ActionPosition::Loop
+                } else if input.peek().map_or(outer == ActionPosition::Tail, |s| {
+                    matches!(s.kind, StmtKind::Return(None))
+                }) {
+                    ActionPosition::Tail
+                } else {
+                    ActionPosition::Work
+                };
+            }
             match &mut stmt.kind {
                 StmtKind::View(_) => {
                     if level != Level::Module {
@@ -101,7 +134,7 @@ impl Lower<'_> {
                     if in_view && self.call(e, None, stmts)? {
                         continue;
                     }
-                    self.expression(e)?;
+                    self.expression_inner(e)?;
                 }
                 StmtKind::Widget { call, children } => {
                     if !build || !self.call(call, Some(std::mem::take(children)), stmts)? {
@@ -157,6 +190,9 @@ impl Lower<'_> {
                 }
                 StmtKind::Return(e) => {
                     if in_view {
+                        if build && self.exits.iter().any(|e| matches!(e, Exit::Slot)) {
+                            return Err(layout_exit(&stmt.span));
+                        }
                         if e.is_some() {
                             return Err(error(
                                 "P615",
@@ -165,7 +201,7 @@ impl Lower<'_> {
                             ));
                         }
                         stmts.extend(self.finish(&at));
-                        continue;
+                        break;
                     } else if let Some(e) = e {
                         self.expression(e)?;
                     }
@@ -205,6 +241,16 @@ impl Lower<'_> {
                     continue;
                 }
                 StmtKind::Break | StmtKind::Continue if in_view => {
+                    if self.scope.action && !matches!(self.exits.last(), Some(Exit::Loop)) {
+                        return Err(error(
+                            "P102",
+                            &stmt.span,
+                            "Loop control requires an enclosing loop.",
+                        ));
+                    }
+                    if build && matches!(self.exits.last(), Some(Exit::Slot)) {
+                        return Err(layout_exit(&stmt.span));
+                    }
                     if self.scope.root_pass
                         && self.exits.iter().all(|exit| matches!(exit, Exit::Slot))
                     {
@@ -214,16 +260,9 @@ impl Lower<'_> {
                             "Do not leave the draw loop from a root argument. Use a named view.",
                         ));
                     }
-                    if self.scope.action
-                        && matches!(
-                            self.exits.iter().rev().find(|e| !matches!(e, Exit::Slot)),
-                            Some(Exit::Row)
-                        )
-                    {
-                        stmts.extend(self.finish(&at));
-                        continue;
-                    }
                     stmts.extend(self.close(&at, false));
+                    stmts.push(stmt);
+                    break;
                 }
                 StmtKind::Scope(body) => self.block(body)?,
                 StmtKind::Provide { provider, body, .. } => {
@@ -250,9 +289,14 @@ impl Lower<'_> {
                 stmts.push(stmt);
                 self.after_loop(&At(&span), stmts);
             } else {
+                let done = in_view && !statement_falls_through(&stmt);
                 stmts.push(stmt);
+                if done {
+                    break;
+                }
             }
         }
+        self.scope.action_position = outer;
         Ok(())
     }
 
@@ -271,6 +315,16 @@ impl Lower<'_> {
     }
 
     pub(super) fn expression(&mut self, e: &mut Expr) -> Result<()> {
+        let outer = self.scope.action_position;
+        if outer == ActionPosition::Tail {
+            self.scope.action_position = ActionPosition::Work;
+        }
+        let result = self.expression_inner(e);
+        self.scope.action_position = outer;
+        result
+    }
+
+    fn expression_inner(&mut self, e: &mut Expr) -> Result<()> {
         let span = &e.span;
         match &mut e.kind {
             ExprKind::ViewBlock(_) => {
@@ -292,7 +346,7 @@ impl Lower<'_> {
                 }
                 if let Some((list, index)) = self.scope.rows.get(n) {
                     let at = At(span);
-                    e.kind = at.index(at.path(list), at.name(index)).kind;
+                    e.kind = at.index(at.place(list), at.name(index)).kind;
                 }
             }
             ExprKind::Literal(_) => {}
@@ -355,6 +409,11 @@ impl Lower<'_> {
             ExprKind::Call {
                 callee, arguments, ..
             } => {
+                if self.scope.action
+                    && matches!(&callee.kind, ExprKind::Name(n) if self.scope.slots.get(n) == Some(&Slot::Action))
+                {
+                    return Err(action_tail_error(span));
+                }
                 self.expression(callee)?;
                 for a in arguments {
                     if a.mode != Ref {

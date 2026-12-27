@@ -670,6 +670,9 @@ impl Checker {
     fn index(&mut self, expression: &Expr, value: &Expr, index: &Expr, read: bool) -> Type {
         let ty = self.place_type(value);
         let index_ty = self.expression(index);
+        if self.environment.row_changes.is_some() {
+            views::check_row_index(self, value, index, &expression.span);
+        }
         if read {
             self.access(expression, Ownership::Ref);
         }
@@ -902,32 +905,7 @@ impl Checker {
             self.infer_arguments(&receiver.ty, &actual, &mut substitutions);
             self.borrow_argument(value, receiver.mode, call_identity);
         }
-        let defaults = canonical
-            .as_ref()
-            .and_then(|name| self.definitions.get(name))
-            .map(|definition| match &definition.kind {
-                DefinitionKind::Function(function) => function
-                    .parameters
-                    .iter()
-                    .filter(|parameter| parameter.default.is_some())
-                    .count(),
-                DefinitionKind::Class(class) => class
-                    .constructor
-                    .as_ref()
-                    .map(|constructor| {
-                        constructor
-                            .parameters
-                            .iter()
-                            .filter(|parameter| parameter.default.is_some())
-                            .count()
-                    })
-                    .unwrap_or(0),
-                _ => 0,
-            })
-            .unwrap_or(0);
-        if arguments.len() > parameters.len()
-            || arguments.len() < parameters.len().saturating_sub(defaults)
-        {
+        if arguments.len() > parameters.len() {
             self.error(
                 "P101",
                 format!(
@@ -1019,6 +997,36 @@ impl Checker {
                 );
             }
         }
+        if assigned.len() < parameters.len() {
+            let declaration = canonical
+                .as_ref()
+                .and_then(|name| self.definitions.get(name))
+                .and_then(|d| match &d.kind {
+                    DefinitionKind::Function(f) => Some(f),
+                    DefinitionKind::Class(c) => c.constructor.as_ref(),
+                    _ => None,
+                });
+            let missing = parameters
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| {
+                    !assigned.contains(i)
+                        && !declaration.is_some_and(|f| {
+                            f.parameters
+                                .iter()
+                                .any(|formal| formal.name == p.name && formal.default.is_some())
+                        })
+                })
+                .map(|(_, p)| p.name.clone())
+                .collect::<Vec<_>>();
+            for name in missing {
+                self.error(
+                    "P101",
+                    format!("Missing required parameter `{name}`."),
+                    &expression.span,
+                );
+            }
+        }
         for parameter in &function.type_parameters {
             if !substitutions.contains_key(parameter) {
                 self.error(
@@ -1030,6 +1038,13 @@ impl Checker {
         }
         if self.has_views {
             views::check_storage_contracts(self, callee, &function, &substitutions, arguments);
+            views::record_widget_borrows(
+                self,
+                callee,
+                canonical.as_deref(),
+                &function,
+                call_identity,
+            );
         }
         for contract in &function.call_contracts {
             self.check_builtin_bounds(
@@ -1156,6 +1171,11 @@ impl Checker {
                     .and_then(|environment| environment.get(local))
                     .cloned()
             {
+                if mode != Ownership::Ref
+                    && let Some(changes) = &mut self.environment.row_changes
+                {
+                    changes.insert((expression.id, binding.place.clone()));
+                }
                 if self.environment.loans.iter().any(|loan| {
                     loan.place.overlaps(&binding.place)
                         && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
@@ -1329,8 +1349,10 @@ impl Checker {
         let mut result = Type::Never;
         let mut covered = BTreeSet::new();
         let mut wildcard = false;
+        let mut guards = views::GuardWrites::default();
         for arm in arms {
             self.environment = before.clone();
+            guards.enter(&arm.pattern.kind, &mut self.environment.row_changes);
             self.environment.scopes.push(BTreeMap::new());
             self.bind_pattern(
                 &arm.pattern,
@@ -1346,9 +1368,12 @@ impl Checker {
                 }
             }
             if let Some(guard) = &arm.guard {
+                let prior = self.environment.row_changes.clone();
                 let guard_ty = self.expression(guard);
                 self.expect(&Type::Bool, &guard_ty, guard);
+                guards.record(&arm.pattern.kind, prior, &self.environment.row_changes);
             } else {
+                guards.matched(&arm.pattern.kind);
                 match &arm.pattern.kind {
                     PatternKind::Variant { name, .. } => {
                         covered.insert(name.clone());
