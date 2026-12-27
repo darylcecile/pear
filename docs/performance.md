@@ -65,6 +65,7 @@ These are design targets for [`std.ui`](ui.md), not measured results.
 A change runs your view again, but the host keeps the previous result.
 It repeats layout and drawing only for a changed result.
 Keep views small. For a long list, use `LazyColumn` before you use `cached view`.
+See [when to use each tool](ui.md#performance).
 
 ## Use concurrency for independent work
 

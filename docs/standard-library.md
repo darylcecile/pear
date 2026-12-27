@@ -947,7 +947,9 @@ Pure values, arithmetic, strings, and collections work in that target.
 Console and clock operations require host support.
 The current wasm runtime returns explicit capability errors for live filesystem, file stream,
 network, process, thread, lock, recording capture, terminal input and size,
-native windows, `std.ui`, and cryptographic operations.
+native windows, and cryptographic operations.
+A WebAssembly build that imports `std.ui` stops at compile time with
+`std.ui requires a native target`.
 Replay can load a saved recording from a directory preopened by the WASI host.
 That access does not enable live `Files` operations or recording capture.
 It does not substitute fake success or sequential tasks.

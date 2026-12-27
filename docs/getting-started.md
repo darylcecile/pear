@@ -132,7 +132,8 @@ pear run examples/ui/terminal.pr
 pear run examples/ui/desktop.pr
 ```
 
-In the todo window, type a name and select **Add**.
+The todo window starts with three to-dos. Type a name and select **Add**.
+Select a box to mark a to-do as done. Select **Remove** to delete it.
 Read [Build a user interface](ui.md) to write your own window.
 
 In the terminal, press **a** twice. Check for `Count: 2`. Press **q** to exit.
