@@ -21,8 +21,9 @@ pub(super) struct Instance {
 }
 
 impl Instance {
+    pub const SIZE: u64 = size_of::<Instance>() as u64;
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: size_of::<Instance>() as u64,
+        array_stride: Self::SIZE,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &wgpu::vertex_attr_array![
             0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x2,

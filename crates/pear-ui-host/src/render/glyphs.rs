@@ -92,10 +92,6 @@ impl Glyphs {
         self.color.clear();
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.mask.bytes() + self.color.bytes()
-    }
-
     /// A small number for the font, size and variation of a run.
     pub fn font(&mut self, run: &GlyphRun) -> Result<u32, Full> {
         let key = FontKey {
@@ -193,7 +189,7 @@ impl Glyphs {
             self.padded[at..at + w * pixel].copy_from_slice(from);
         }
         if color && matches!(self.image.source, Source::ColorBitmap(_)) {
-            for px in self.padded.chunks_exact_mut(4) {
+            for px in self.padded.as_chunks_mut::<4>().0 {
                 let a = u16::from(px[3]);
                 for c in &mut px[..3] {
                     *c = ((u16::from(*c) * a + 127) / 255) as u8;

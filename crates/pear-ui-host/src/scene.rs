@@ -13,7 +13,7 @@ pub struct Rect {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rgba(pub [f32; 4]);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub width: u32,
     pub height: u32,
@@ -21,14 +21,14 @@ pub struct Scene {
     pub items: Vec<Item>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     /// Pixels outside this rectangle are not drawn.
     pub clip: Rect,
     pub shape: Shape,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Quad {
         rect: Rect,
@@ -52,7 +52,7 @@ pub enum Shape {
     Glyphs(GlyphRun),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GlyphRun {
     pub font: parley::FontData,
     pub size: f32,
