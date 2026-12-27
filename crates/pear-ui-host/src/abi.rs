@@ -979,7 +979,7 @@ mod tests {
             data: invalid_utf8.as_ptr(),
             length: 1,
         };
-        // SAFETY: malformed pointers are null/length cases rejected before dereference;
+        // SAFETY: malformed pointers are null/misaligned/length cases rejected before dereference;
         // all non-null buffers refer to live local values.
         unsafe {
             for text in [
@@ -998,6 +998,7 @@ mod tests {
             let ui = open();
             assert_eq!(pear_ui_pass(ui), 2);
             assert_eq!(pear_ui_node(ui, 0, ptr::null()), 0);
+            assert_eq!(pear_ui_node(ui, 0, ptr::without_provenance(1)), 0);
             let style = CStyle {
                 background: (1 << 40) | 13,
                 ..Default::default()
@@ -1060,12 +1061,23 @@ mod tests {
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), 1), -1);
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), usize::MAX), -1);
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), 0), 1);
+            let mut paint = CPaint {
+                color: (1 << 40) | 1,
+                ..Default::default()
+            };
+            paint.kind = 4;
+            assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
+            paint.kind = 0;
+            paint.x = f32::NAN;
+            assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
             assert_eq!(pear_ui_event(ui, id, ptr::null_mut()), -1);
             assert_eq!(pear_ui_window(ui, 2, 3, 0., &mut 0, &mut 0), -1);
             assert_eq!(pear_ui_window(ui, 2, 3, 1., ptr::null_mut(), &mut 0), -1);
             assert_eq!(pear_ui_pass(ui), 0);
             assert_eq!(pear_ui_send(ui, 9, 0, Text::default(), 0., 0.), -1);
             assert_eq!(pear_ui_send(ui, 0, 999999, Text::default(), 0., 0.), -1);
+            assert_eq!(pear_ui_send(ui, 1, id, "text".into(), 0., 0.), -1);
+            assert_eq!(pear_ui_send(ui, 2, id, "Space".into(), 0., 0.), -1);
             assert_eq!(pear_ui_send(ui, 4, 0, Text::default(), f64::MAX, 2.), -1);
             assert_eq!(pear_ui_send(ui, 4, 0, Text::default(), 400., 300.), 1);
             pear_ui_close(ui);

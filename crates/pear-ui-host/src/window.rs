@@ -799,34 +799,16 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
         println!("native: accesskit_winit activated through NSView accessibilityChildren");
     }
 
-    // Settle initial OS preference/visibility events before measuring idle.
-    window.pump(Some(Duration::from_millis(250)))?;
-    if window.dirty {
-        window.tick()?;
-        window.request_redraw();
-        window.pump(Some(Duration::ZERO))?;
-    }
-    let frames = window.native.as_ref().unwrap().frames;
-    let proxy = window.native.as_ref().unwrap().proxy.clone();
-    let id = os.id();
-    let wake = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
-        proxy.send_event(UserEvent::ProbeWake(id)).unwrap();
-    });
-    let cpu = crate::abi::process_cpu_time()?;
-    let wall = Instant::now();
-    assert!(window.next()?);
-    let cpu = crate::abi::process_cpu_time()?.saturating_sub(cpu);
-    wake.join().map_err(|_| "probe wake thread panicked")?;
-    let frames = window.native.as_ref().unwrap().frames - frames;
+    // The first notification subscription and first presentation may still be pending.
+    probe_wait(window, Duration::from_secs(1))?;
+    let (cpu, wall, frames) = probe_wait(window, Duration::from_secs(3))?;
     println!(
         "idle: wall_s={:.3} cpu_ms={:.3} frames={frames}",
-        wall.elapsed().as_secs_f64(),
+        wall.as_secs_f64(),
         cpu.as_secs_f64() * 1000.
     );
     assert_eq!(frames, 0);
     assert!(cpu < Duration::from_millis(150));
-    window.rebuild = false;
 
     for (width, height) in [(720., 420.), (600., 380.), (680., 440.)] {
         let _ = os.request_inner_size(LogicalSize::new(width, height));
@@ -890,9 +872,42 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
     assert!(window.wake.is_none());
     assert_eq!(frames, window.native.as_ref().unwrap().frames);
     os.set_minimized(false);
-    probe_until(window, |w| !w.native.as_ref().unwrap().occluded)?;
+    probe_until(window, |w| {
+        let native = w.native.as_ref().unwrap();
+        !native.occluded && native.frames > frames && !w.redraw
+    })?;
     println!(
         "native: OS resize/minimize/restore; synthetic IME/preferences/scale; headless clipboard verified"
     );
     Ok(())
+}
+
+#[cfg(feature = "native-check")]
+fn probe_wait(window: &mut Window, duration: Duration) -> Result<(Duration, Duration, u64)> {
+    window.rebuild = false;
+    let native = window.native.as_ref().unwrap();
+    let frames = native.frames;
+    let proxy = native.proxy.clone();
+    let id = native.display.as_ref().unwrap().window.id();
+    let cpu = crate::abi::process_cpu_time()?;
+    let wall = Instant::now();
+    let wake = std::thread::spawn(move || {
+        std::thread::sleep(duration);
+        proxy.send_event(UserEvent::ProbeWake(id))
+    });
+    let open = window.next()?;
+    let elapsed = wall.elapsed();
+    let cpu = crate::abi::process_cpu_time()?.saturating_sub(cpu);
+    wake.join()
+        .map_err(|_| "probe wake thread panicked")?
+        .map_err(|e| e.to_string())?;
+    if !open || elapsed < duration {
+        return Err("unexpected input or close interrupted the native idle probe".into());
+    }
+    window.rebuild = false;
+    Ok((
+        cpu,
+        elapsed,
+        window.native.as_ref().unwrap().frames - frames,
+    ))
 }
