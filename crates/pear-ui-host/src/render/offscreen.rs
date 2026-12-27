@@ -17,19 +17,13 @@ pub(super) struct Offscreen {
 impl Gpu {
     pub(super) fn read(&mut self, scene: &Scene) -> Result<Vec<u8>, String> {
         let (width, height) = (scene.width, scene.height);
-        if self
-            .offscreen
-            .as_ref()
-            .is_none_or(|o| o.width != width || o.height != height)
-        {
-            self.offscreen = None;
-            self.offscreen = Some(self.offscreen_target(width, height)?);
-        }
+        let reused = self.offscreen.take();
+        let o = match reused.filter(|o| o.width == width && o.height == height) {
+            Some(o) => o,
+            None => self.offscreen_target(width, height)?,
+        };
         self.prepare(scene, width, height, false)?;
-        let o = self.offscreen.as_ref().ok_or("no offscreen target")?;
-        let view = o.view.clone();
-        let mut encoder = self.record(&view, FORMAT, scene.background);
-        let o = self.offscreen.as_ref().ok_or("no offscreen target")?;
+        let mut encoder = self.record(&o.view, FORMAT, scene.background);
         encoder.copy_texture_to_buffer(
             o.texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -57,6 +51,7 @@ impl Gpu {
             ))
         });
         o.buffer.unmap();
+        self.offscreen = Some(o);
         result
     }
 

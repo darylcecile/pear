@@ -7,9 +7,14 @@ use winit::window::Window;
 pub(super) struct Surface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    configured: bool,
+    state: State,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct State {
+    pub configured: bool,
     /// The last presented frame shows the cached scene, so the same scene needs no new frame.
-    shown: bool,
+    pub shown: bool,
 }
 
 impl Surface {
@@ -46,8 +51,7 @@ impl Surface {
         Ok(Self {
             surface,
             config,
-            configured: false,
-            shown: false,
+            state: State::default(),
         })
     }
 
@@ -55,12 +59,40 @@ impl Surface {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(device, &self.config);
-        self.configured = true;
-        self.shown = false;
+        self.state = State {
+            configured: true,
+            shown: false,
+        };
     }
 }
 
-enum Acquired {
+impl State {
+    /// What the answer of the system to a request for a frame means. A frame counts as shown
+    /// only after it was presented.
+    pub fn judge(&mut self, texture: wgpu::CurrentSurfaceTexture) -> Result<Acquired, String> {
+        self.shown = false;
+        match texture {
+            wgpu::CurrentSurfaceTexture::Success(t) => Ok(Acquired::Frame(t)),
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                self.configured = false;
+                Ok(Acquired::Frame(t))
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => Ok(Acquired::Skip),
+            wgpu::CurrentSurfaceTexture::Timeout => Ok(Acquired::Retry),
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.configured = false;
+                Ok(Acquired::Retry)
+            }
+            wgpu::CurrentSurfaceTexture::Lost => Ok(Acquired::Lost),
+            wgpu::CurrentSurfaceTexture::Validation => {
+                self.configured = false;
+                Err("the window surface is not valid".into())
+            }
+        }
+    }
+}
+
+pub(super) enum Acquired {
     Frame(wgpu::SurfaceTexture),
     Skip,
     /// Nothing to draw into yet; ask the window for another frame.
@@ -78,28 +110,22 @@ impl Gpu {
         height: u32,
     ) -> Result<(), String> {
         let unchanged = self.frame.matches(scene, width, height);
-        let frame = match self.acquire(width, height, unchanged)? {
+        let mut acquired = self.acquire(width, height, unchanged)?;
+        if let Acquired::Lost = acquired {
+            // Only the surface is gone: make a new one for the same device, and try once more.
+            self.surface = None;
+            let surface = Surface::create(&self.instance, window)?;
+            self.surface = Some(Surface::new(surface, &self.adapter)?);
+            acquired = self.acquire(width, height, false)?;
+        }
+        let frame = match acquired {
             Acquired::Frame(frame) => frame,
             Acquired::Skip => return Ok(()),
             Acquired::Retry => {
                 window.request_redraw();
                 return Ok(());
             }
-            Acquired::Lost => {
-                // Only the surface is gone: make a new one for the same device, and try once more.
-                self.surface = None;
-                let surface = Surface::create(&self.instance, window)?;
-                self.surface = Some(Surface::new(surface, &self.adapter)?);
-                match self.acquire(width, height, false)? {
-                    Acquired::Frame(frame) => frame,
-                    Acquired::Skip => return Ok(()),
-                    Acquired::Retry => {
-                        window.request_redraw();
-                        return Ok(());
-                    }
-                    Acquired::Lost => return Err("the window surface was lost".into()),
-                }
-            }
+            Acquired::Lost => return Err("the window surface was lost".into()),
         };
         let format = self.surface()?.config.format;
         self.prepare(scene, width, height, format.has_srgb_suffix())?;
@@ -107,7 +133,7 @@ impl Gpu {
         let encoder = self.record(&view, format, scene.background);
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
-        self.surface()?.shown = true;
+        self.surface()?.state.shown = true;
         Ok(())
     }
 
@@ -121,35 +147,16 @@ impl Gpu {
         let device = self.device.clone();
         let s = self.surface()?;
         let resized = s.config.width != width || s.config.height != height;
-        if !s.configured || resized {
+        if !s.state.configured || resized {
             s.configure(&device, width, height);
-        } else if unchanged && s.shown {
+        } else if unchanged && s.state.shown {
             return Ok(Acquired::Skip);
         }
-        for _ in 0..2 {
-            match s.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t) => return Ok(Acquired::Frame(t)),
-                wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                    s.configured = false;
-                    return Ok(Acquired::Frame(t));
-                }
-                wgpu::CurrentSurfaceTexture::Occluded => {
-                    s.shown = false;
-                    return Ok(Acquired::Skip);
-                }
-                wgpu::CurrentSurfaceTexture::Timeout => {
-                    s.shown = false;
-                    return Ok(Acquired::Retry);
-                }
-                wgpu::CurrentSurfaceTexture::Outdated => s.configure(&device, width, height),
-                wgpu::CurrentSurfaceTexture::Lost => return Ok(Acquired::Lost),
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    s.configured = false;
-                    return Err("the window surface is not valid".into());
-                }
-            }
+        let mut texture = s.surface.get_current_texture();
+        if let wgpu::CurrentSurfaceTexture::Outdated = texture {
+            s.configure(&device, width, height);
+            texture = s.surface.get_current_texture();
         }
-        s.shown = false;
-        Ok(Acquired::Retry)
+        s.state.judge(texture)
     }
 }

@@ -96,7 +96,7 @@ impl Renderer {
         let gpu = live(&mut self.gpu, self.window.as_ref())?;
         check_size(gpu, size.width, size.height)?;
         let result = gpu.present(&window, scene, size.width, size.height);
-        self.finish(result)
+        gpu.finish(result)
     }
 
     /// Draw offscreen and return `width * height * 4` straight-alpha sRGB bytes.
@@ -107,36 +107,19 @@ impl Renderer {
         let gpu = live(&mut self.gpu, self.window.as_ref())?;
         check_size(gpu, scene.width, scene.height)?;
         let result = gpu.read(scene);
-        self.finish(result)
-    }
-
-    /// Reports an error that wgpu raised while drawing. Anything but a validation error marks
-    /// the device as lost, so the next frame starts with a new one.
-    fn finish<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
-        let Some(gpu) = &mut self.gpu else {
-            return result;
-        };
-        match gpu.error.lock().ok().and_then(|mut e| e.take()) {
-            None => result,
-            Some(error) => {
-                if !matches!(error, wgpu::Error::Validation { .. }) {
-                    gpu.lost.store(true, Ordering::Relaxed);
-                }
-                gpu.frame.valid = false;
-                Err(format!("drawing failed: {error}"))
-            }
-        }
+        gpu.finish(result)
     }
 }
 
 /// The live device, recreated after it was lost.
 fn live<'a>(gpu: &'a mut Option<Gpu>, window: Option<&Arc<Window>>) -> Result<&'a mut Gpu, String> {
-    if gpu.as_ref().is_none_or(|g| g.lost.load(Ordering::Relaxed)) {
+    if gpu.as_ref().is_some_and(|g| g.lost.load(Ordering::Relaxed)) {
         *gpu = None;
-        *gpu = Some(Gpu::new(window)?);
     }
-    gpu.as_mut()
-        .ok_or_else(|| "the graphics device is not available".into())
+    match gpu {
+        Some(gpu) => Ok(gpu),
+        None => Ok(gpu.insert(Gpu::new(window)?)),
+    }
 }
 
 fn check_size(gpu: &Gpu, width: u32, height: u32) -> Result<(), String> {
@@ -191,6 +174,21 @@ impl Gpu {
             return Err(format!("cannot prepare drawing: {e}"));
         }
         Ok(gpu)
+    }
+
+    /// Reports an error that wgpu raised while drawing. Anything but a validation error marks
+    /// the device as lost, so the next frame starts with a new one.
+    fn finish<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
+        match self.error.lock().ok().and_then(|mut e| e.take()) {
+            None => result,
+            Some(error) => {
+                if !matches!(error, wgpu::Error::Validation { .. }) {
+                    self.lost.store(true, Ordering::Relaxed);
+                }
+                self.frame.valid = false;
+                Err(format!("drawing failed: {error}"))
+            }
+        }
     }
 
     /// Builds and uploads the instances, unless the scene is the one already uploaded.
