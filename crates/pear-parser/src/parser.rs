@@ -572,7 +572,14 @@ impl<'a> Parser<'a> {
             }
             "prototype" => {
                 self.bump();
-                let target = self.type_expr(false)?;
+                self.lines();
+                let target = if self.is("start")
+                    && self.tokens.get(self.at + 1).is_some_and(|t| t.text == "=")
+                {
+                    TypeExpr::named(self.bump().text)
+                } else {
+                    self.type_expr(false)?
+                };
                 if self.eat("=") {
                     if !target.arguments.is_empty() {
                         return Err(self.error("A value prototype needs a plain name."));
@@ -1712,7 +1719,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::Member {
                     value: Box::new(value.clone()),
-                    name: self.name()?,
+                    name: if self.is("start") {
+                        self.bump().text
+                    } else {
+                        self.name()?
+                    },
                 }
             }
             "[" => {
