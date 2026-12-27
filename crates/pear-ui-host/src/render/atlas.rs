@@ -35,11 +35,6 @@ impl Atlas {
         self.max
     }
 
-    pub fn bytes(&self) -> u64 {
-        let pixel = self.format.block_copy_size(None).unwrap_or(4) as u64;
-        self.size as u64 * self.size as u64 * pixel
-    }
-
     pub fn clear(&mut self) {
         self.shelves.clear();
         self.next_y = 0;
