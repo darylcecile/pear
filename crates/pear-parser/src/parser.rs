@@ -613,7 +613,8 @@ impl<'a> Parser<'a> {
                 while !self.is("}") && !self.end() {
                     self.begin_item();
                     self.expect("fn")?;
-                    let operation = self.function(false, None)?;
+                    let operation =
+                        self.in_region(Region::Condition, |p| p.function(false, None))?;
                     if operation.body.is_some() {
                         return Err(self.error("An effect operation must not have a body."));
                     }
@@ -1165,7 +1166,7 @@ impl<'a> Parser<'a> {
             self.expect("on")?;
             let event = self.name()?;
             let parameters = if self.is("(") {
-                self.parameters()?
+                self.in_region(Region::Condition, Self::parameters)?
             } else {
                 vec![]
             };
@@ -1621,8 +1622,7 @@ impl<'a> Parser<'a> {
                     && self.tokens[..self.at]
                         .iter()
                         .rev()
-                        .skip_while(|t| t.kind == Kind::Newline)
-                        .next()
+                        .find(|t| t.kind != Kind::Newline)
                         .is_some_and(|t| t.text == ")" || t.text == "}");
                 self.bump();
                 self.lines();
