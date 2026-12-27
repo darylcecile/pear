@@ -95,6 +95,8 @@ impl Checker {
                     let after = self.environment.clone();
                     self.environment = before.clone();
                     self.environment.join(&[before, after]);
+                } else {
+                    views::recheck_row_place(self, left);
                 }
                 self.binary(expression, left, &left_ty, operator, right, &right_ty)
             }
@@ -671,7 +673,8 @@ impl Checker {
         let ty = self.place_type(value);
         let index_ty = self.expression(index);
         if self.environment.row_changes.is_some() {
-            views::check_row_index(self, value, index, &expression.span);
+            views::recheck_row_place(self, value);
+            views::record_row_index(self, value, index, &expression.span);
         }
         if read {
             self.access(expression, Ownership::Ref);
@@ -995,6 +998,16 @@ impl Checker {
                     "No parameter matches this argument.",
                     &argument.value.span,
                 );
+            }
+        }
+        if self.environment.row_changes.is_some()
+            && let Some((_, earlier)) = arguments.split_last()
+        {
+            views::recheck_row_place(self, callee);
+            for argument in earlier {
+                if argument.mode != Ownership::Take {
+                    views::recheck_row_place(self, &argument.value);
+                }
             }
         }
         if assigned.len() < parameters.len() {
@@ -1353,6 +1366,9 @@ impl Checker {
         for arm in arms {
             self.environment = before.clone();
             guards.enter(&arm.pattern.kind, &mut self.environment.row_changes);
+            if !matches!(arm.pattern.kind, PatternKind::Wildcard) {
+                views::recheck_row_place(self, value);
+            }
             self.environment.scopes.push(BTreeMap::new());
             self.bind_pattern(
                 &arm.pattern,
@@ -1371,6 +1387,13 @@ impl Checker {
                 let guard_ty = self.expression(guard);
                 self.expect(&Type::Bool, &guard_ty, guard);
                 guards.record(&arm.pattern.kind, &self.environment.row_changes);
+                // A successful guard runs before the arm copies its pattern bindings.
+                if !matches!(
+                    arm.pattern.kind,
+                    PatternKind::Wildcard | PatternKind::Literal(_)
+                ) {
+                    views::recheck_row_place(self, value);
+                }
             } else {
                 match &arm.pattern.kind {
                     PatternKind::Variant { name, .. } => {

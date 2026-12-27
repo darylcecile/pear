@@ -158,6 +158,9 @@ fn row_borrows_follow_branches_and_loop_edges() {
 class Group {{ construct(members: List[String], others: List[String]) {{}} }}
 fn change(mut items: List[String]) {{}}
 fn check_items(mut items: List[String]) -> Bool {{ false }}
+fn choose_index(mut groups: List[Group]) -> Nat {{ 0 }}
+fn rename(mut items: List[String]) -> String {{ "new" }}
+fn show(a: String, b: String) {{ log(a + b) }}
 view App(mut groups: List[Group], choose: Bool) {{
   for group in mut groups {{
     for member at i in mut group.members {{
@@ -176,6 +179,7 @@ view App(mut groups: List[Group], choose: Bool) {{
     accepts(&app(
         "match choose { true if check_items(mut group.members) => {}, true => {}, false => { log(member) } }",
     ));
+    accepts(&app("show(member + \"!\", rename(mut group.members))"));
     for stale in [
         "if choose { change(mut group.members) }\nlog(member)",
         "groups = []\nmember = \"Ada\"",
@@ -184,9 +188,20 @@ view App(mut groups: List[Group], choose: Bool) {{
         "match choose { _ if check_items(mut group.members) => {}, _ => { log(member) } }",
         "match 1.0 { 1 if check_items(mut group.members) => { return }, 1.0 => { member = \"Ada\" }, _ => {} }",
         "match check_items(mut group.members) { true => {}, false => {} }\nlog(member)",
+        "match member { _ if check_items(mut group.members) => {}, name => { log(name) } }",
+        "match member { name if check_items(mut group.members) => { log(name) }, _ => {} }",
+        "group.members[choose_index(mut groups)] = \"Ada\"",
+        "log(group.members[choose_index(mut groups)])",
+        "log(member + rename(mut group.members))",
+        "show(member, rename(mut group.members))",
         "match choose { true if check_items(mut group.members) => {}, _ if check_items(mut group.members) => {}, false => { log(member) }, _ => {} }",
     ] {
-        rejects(&app(stale), "P204");
+        let result = check(unit(&app(stale)), BTreeMap::new());
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "P204"
+                && d.message == "This row is no longer valid. Use it before changing, taking or mutably borrowing its list."),
+            "{stale}\n{:#?}", result.diagnostics
+        );
     }
     rejects(
         "view Edit(mut xs: List[String], done: Action) { Button(\"Save\", on_click: done) }\nview App(mut xs: List[String]) { for x in mut xs { Edit(mut xs, done: fn() { log(x) }) } }",

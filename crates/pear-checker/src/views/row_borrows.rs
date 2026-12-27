@@ -77,13 +77,22 @@ fn invalidates(changed: &Place, list: &Place) -> bool {
     changed.projections.len() <= list.projections.len() && changed.overlaps(list)
 }
 
-pub(crate) fn check_row_index(checker: &mut Checker, list: &Expr, index: &Expr, span: &Span) {
-    if !matches!(&index.kind, ExprKind::Name(n) if n.starts_with("$mut_index$")) {
-        return;
+fn stale_row(checker: &mut Checker, span: &Span) {
+    if !checker
+        .result
+        .diagnostics
+        .iter()
+        .any(|d| d.span == *span && d.message == STALE_ROW)
+    {
+        checker.error("P204", STALE_ROW, span);
     }
-    let Some((list, _)) = checker.place(list) else {
-        return;
-    };
+}
+
+fn check_row_index(checker: &mut Checker, list: &Expr, index: &Expr, span: &Span) -> Option<Place> {
+    if !matches!(&index.kind, ExprKind::Name(n) if n.starts_with("$mut_index$")) {
+        return None;
+    }
+    let (list, _) = checker.place(list)?;
     if checker
         .environment
         .row_changes
@@ -91,9 +100,40 @@ pub(crate) fn check_row_index(checker: &mut Checker, list: &Expr, index: &Expr, 
         .flatten()
         .any(|p| invalidates(p, &list))
     {
-        checker.error("P204", STALE_ROW, span);
+        stale_row(checker, span);
     }
-    checker.view_calls.row_uses.push((list, span.clone()));
+    Some(list)
+}
+
+pub(crate) fn record_row_index(checker: &mut Checker, list: &Expr, index: &Expr, span: &Span) {
+    if let Some(list) = check_row_index(checker, list, index, span) {
+        checker.view_calls.row_uses.push((list, span.clone()));
+    }
+}
+
+// A field or indexed place can still refer to a row when its consumer reads it.
+// Do not follow calls or other computed values: their result is already separate.
+pub(crate) fn recheck_row_place(checker: &mut Checker, e: &Expr) {
+    if checker
+        .environment
+        .row_changes
+        .as_ref()
+        .is_none_or(RowChanges::is_empty)
+    {
+        return;
+    }
+    match &e.kind {
+        ExprKind::Index { value, index } => {
+            check_row_index(checker, value, index, &e.span);
+            recheck_row_place(checker, value);
+            recheck_row_place(checker, index);
+        }
+        ExprKind::Member { value, .. } => recheck_row_place(checker, value),
+        ExprKind::Unary { operator, operand } if matches!(operator.as_str(), "ref" | "mut") => {
+            recheck_row_place(checker, operand)
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn check_row_back_edge(checker: &mut Checker, start: usize, continuing: &[Environment]) {
@@ -105,7 +145,7 @@ pub(crate) fn check_row_back_edge(checker: &mut Checker, start: usize, continuin
             .flatten()
             .any(|p| invalidates(p, list))
         {
-            checker.error("P204", STALE_ROW, &span.clone());
+            stale_row(checker, &span.clone());
         }
     }
 }
