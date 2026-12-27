@@ -28,6 +28,14 @@ export class Theme {
 }
 export prototype theme = Theme()
 
+// Give the literals the Int type of Style.align and Style.justify.
+fn alignment(value: Int) -> Int { value }
+export prototype begin = alignment(0)
+export prototype center = alignment(1)
+export prototype end = alignment(2)
+export prototype stretch = alignment(3)
+export prototype between = alignment(4)
+
 /// Paint overrides for hover, press or keyboard focus; -1 means inherit.
 export class Look {
   construct(background: Color = Color(), color: Color = Color(), border_color: Color = Color(), opacity: Float = -1.0) {}
@@ -102,9 +110,10 @@ export fn Status(mut ui: Ui, site: Nat, value: String, style: Style = default_st
 export fn Progress(mut ui: Ui, site: Nat, value: Float, label: String, style: Style = default_style) {
   runtime.progress(mut ui, site, value, label, style)
 }
-/// Activate an action with a pointer or the keyboard.
-export fn Button(mut ui: Ui, site: Nat, label: String, on_click: Action = no_action, style: Style = default_style, disabled: Bool = false) {
-  runtime.button(mut ui, site, label, on_click.id, style, disabled)
+/// Display label. Supply name when the accessible name needs more context.
+export fn Button(mut ui: Ui, site: Nat, label: String, on_click: Action = no_action, style: Style = default_style,
+  disabled: Bool = false, name: String = "") {
+  runtime.button(mut ui, site, label, on_click.id, style, disabled, name)
 }
 /// Edit text. The label names the field even when it is empty.
 export fn Input(mut ui: Ui, site: Nat, mut value: String, label: String, hint: String = "", style: Style = default_style,
