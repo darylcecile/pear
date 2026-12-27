@@ -48,7 +48,9 @@ On macOS also run `groundwork verify ui-session-native`.
 `ui-session-native` opens three probe-owned windows and closes each. It measures
 process CPU and frame count for three idle seconds, uses native size/minimize
 requests and the close-button action, and activates accesskit through our own
-NSView. It never reads or writes the user's clipboard. Clipboard behavior uses
+NSView. Native mutations run inside a user-event callback: AppKit can emit
+events synchronously, so winit's pump must have its handler installed.
+The check never reads or writes the user's clipboard. Clipboard behavior uses
 the private headless clipboard. IME, preference and scale-change payloads are
 synthetic; they use the production handlers. The saved PNG uses the same scene
 and renderer as the native window. Inspect it separately from the command result.
