@@ -225,6 +225,7 @@ pub(crate) fn link_ui(command: &mut Command, host: &Path) {
         command.args(["-lc++", "-lobjc", "-liconv"]);
         for framework in [
             "AppKit",
+            "Carbon",
             "Foundation",
             "CoreFoundation",
             "CoreGraphics",

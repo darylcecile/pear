@@ -151,6 +151,12 @@ struct Shared {
     char recording_error[160];
 #ifdef PEAR_DESKTOP
     PearWindow *deferred_windows;
+#endif
+#ifdef PEAR_UI
+    struct UiWindow *deferred_ui, *painter;
+    int ui_busy;
+#endif
+#if defined(PEAR_DESKTOP) || defined(PEAR_UI)
     pthread_t main_thread;
 #endif
 };
@@ -197,7 +203,11 @@ struct PearFrame {
 };
 enum ResourceKind { RESOURCE_BATCH_POOL, RESOURCE_REPLAY, RESOURCE_ITERATOR, RESOURCE_LOCK, RESOURCE_SOCKET, RESOURCE_REGEX, RESOURCE_WINDOW,
     RESOURCE_PACKED_INTS, RESOURCE_PACKED_NATS,
-    RESOURCE_SECRET, RESOURCE_STDOUT_WRITER, RESOURCE_BUILDER, RESOURCE_READER, RESOURCE_WRITER, RESOURCE_DOCUMENT, RESOURCE_JSON_PARSER };
+    RESOURCE_SECRET, RESOURCE_STDOUT_WRITER, RESOURCE_BUILDER, RESOURCE_READER, RESOURCE_WRITER, RESOURCE_DOCUMENT, RESOURCE_JSON_PARSER,
+#ifdef PEAR_UI
+    RESOURCE_UI,
+#endif
+};
 struct Resource {
     atomic_size_t references;
     enum ResourceKind kind;
@@ -463,7 +473,7 @@ PearContext *pear_context_new(void) {
     if (!c->shared) { free(c); return NULL; }
     atomic_init(&c->shared->references, 1);
     c->primary = 1;
-#ifdef PEAR_DESKTOP
+#if defined(PEAR_DESKTOP) || defined(PEAR_UI)
     c->shared->main_thread = pthread_self();
 #endif
     c->shared->output = stdout; c->shared->errors = stderr;
@@ -505,12 +515,19 @@ static void release_windows(Shared *s) {
     }
 }
 #endif
+#ifdef PEAR_UI
+static void ui_release_pending(PearContext *c);
+static void ui_release(PearContext *c, Resource *r);
+#endif
 void pear_context_free(PearContext *c) {
     if (!c) return;
     while (c->groups) pear_drop(c, pear_scope_leave(c, c->groups));
     while (c->providers) pear_end_provide(c, c->providers);
     Shared *s = c->shared;
     if (c->primary) { globals_drop(c); record_close(c); }
+#ifdef PEAR_UI
+    if (c->primary) ui_release_pending(c);
+#endif
 #ifdef PEAR_DESKTOP
     if (c->primary) release_windows(s);
 #endif
@@ -1785,6 +1802,9 @@ static PearValue *resource_value(PearContext *c, enum ResourceKind kind) {
 static void packed_drop(void *state);
 static void resource_drop(PearContext *c, Resource *r) {
     if (!r || atomic_fetch_sub(&r->references, 1) != 1) return;
+#ifdef PEAR_UI
+    if (r->kind == RESOURCE_UI) ui_release(c, r);
+#endif
     if (r->kind == RESOURCE_BATCH_POOL) batch_pool_drop(r);
 #if !defined(__wasm__)
     if (r->kind == RESOURCE_SOCKET && r->descriptor >= 0) close(r->descriptor);
@@ -2103,6 +2123,9 @@ static int typed_accepts(PearContext *c, const PearValue *v, const PearType *t, 
             case RESOURCE_LOCK: return !strcmp(t->name, "std.concurrency.Lock");
             case RESOURCE_SOCKET: return !strcmp(t->name, "std.net.Socket");
             case RESOURCE_WINDOW: return !strcmp(t->name, "std.desktop.Window");
+#ifdef PEAR_UI
+            case RESOURCE_UI: return !strcmp(t->name, "std.ui.Ui");
+#endif
             case RESOURCE_REGEX: return !strcmp(t->name, "std.regex.Regex");
             case RESOURCE_SECRET: return !strcmp(t->name, "std.secret.Secret");
             case RESOURCE_STDOUT_WRITER: return !strcmp(t->name, "std.stream.StdoutWriter");
@@ -2695,6 +2718,9 @@ PearValue *pear_scope_leave(PearContext *c, PearTaskGroup *g) {
     if (!g || c->groups != g) { pear_fail(c, "task scopes must end in reverse order"); return NULL; }
     if (pear_context_failed(c)) group_fatal(g, pear_context_error(c));
     for (Task *task = g->tasks; task; task = task->next) task_join(task);
+#ifdef PEAR_UI
+    if (c->primary) ui_release_pending(c);
+#endif
 #ifdef PEAR_DESKTOP
     if (c->primary) release_windows(c->shared);
 #endif
@@ -3190,6 +3216,9 @@ static PearValue *terminal_call(PearContext *c, const char *op, size_t count, Pe
 
 #ifdef PEAR_DESKTOP
 #include "desktop/bindings.c"
+#endif
+#ifdef PEAR_UI
+#include "ui/bindings.c"
 #endif
 
 static int temporal_leap(int64_t year) {
