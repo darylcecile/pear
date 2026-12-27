@@ -13,7 +13,7 @@ mod views;
 
 pub use macros::{expand_macros, is_test};
 pub use resolver::{load_modules, standard_module, standard_module_names};
-pub use views::lower_views;
+pub use views::{internal as hidden_ui_operation, is_widget_function, lower_views};
 
 use pear_core::{
     Diagnostic, Severity, Span,
@@ -103,6 +103,8 @@ struct Checker {
     trusted_modules: BTreeSet<String>,
     prelude_exports: BTreeMap<String, String>,
     has_ui: bool,
+    has_views: bool,
+    view_calls: views::Calls,
 }
 
 pub fn check(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>) -> CheckedProgram {
@@ -153,9 +155,12 @@ impl Checker {
         let mut reused = BTreeSet::new();
         let mut previous_functions = BTreeMap::new();
         let builtin_bounds = pear_runtime::builtin_bounds();
-        let policy = BTreeSet::from([format!(
+        let mut policy = BTreeSet::from([format!(
             "source-stdlib-call-contracts-v4:{builtin_bounds:?}"
         )]);
+        if result.entry.program.has_views || result.modules.contains_key("std.ui") {
+            policy.insert("view-build-contracts-v1".into());
+        }
         if let Some((previous, keys)) = reuse.filter(|(previous, _)| {
             previous.is_ok() && previous.dependencies.get("checker:contracts") == Some(&policy)
         }) {
@@ -222,6 +227,8 @@ impl Checker {
             trusted_modules,
             prelude_exports: BTreeMap::new(),
             has_ui: false,
+            has_views: false,
+            view_calls: Default::default(),
         }
     }
 
@@ -233,6 +240,15 @@ impl Checker {
             return self.result;
         }
         self.has_ui = self.result.modules.contains_key("std.ui");
+        self.has_views = self.has_ui
+            && std::iter::once(&self.result.entry)
+                .chain(self.result.modules.values())
+                .any(views::uses_builders);
+        // Call-site provenance includes lexical binding identities, not reusable NodeIds.
+        if self.has_views {
+            self.reused.clear();
+            self.result.dependencies.remove("cache:reused");
+        }
         if self.has_ui && !self.trusted_modules.contains("std.ui") {
             self.trusted_modules.extend(
                 self.result
@@ -316,7 +332,7 @@ impl Checker {
         }
         self.emit = true;
         self.check_units(&units);
-        if self.has_ui {
+        if self.has_views {
             views::check_purity(&mut self, &units);
         }
         self.populate_linear_types();
@@ -421,6 +437,9 @@ impl Checker {
     }
 
     fn canonical(&self, name: &str) -> Option<String> {
+        if matches!(name, "$list_len$" | "$mut_list_len$") {
+            return Some("len".into());
+        }
         let namespace = self.namespaces.get(&self.module);
         if let Some(resolved) = namespace.and_then(|namespace| namespace.names.get(name)) {
             return Some(resolved.clone());

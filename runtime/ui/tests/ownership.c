@@ -58,6 +58,29 @@ static void state_lifetime(int trap) {
     assert(dropped == (trap ? 1 : 2));
 }
 
+static void row_lifetime(void) {
+    PearContext *c = pear_context_new();
+    PearValue *window = open_headless(c);
+    PearValue *row[] = {window, pear_nat(1), pear_nat(10)};
+    PearValue *state[] = {window, pear_nat(2), pear_object(c, "Owner", 0, NULL, NULL, destroy)};
+    dropped = 0;
+    assert(pass(c, window));
+    pear_drop(c, pear_ui_op(c, PEAR_UI_OP_enter, 3, row));
+    pear_drop(c, pear_ui_op(c, PEAR_UI_OP_restore, 3, state));
+    pear_drop(c, pear_ui_op(c, PEAR_UI_OP_keep, 3, state));
+    pear_drop(c, pear_ui_op(c, PEAR_UI_OP_leave, 1, row));
+    assert(!pass(c, window) && dropped == 0);
+    assert(pass(c, window));
+    assert(!pass(c, window) && dropped == 1);
+    assert(!pear_context_failed(c));
+    pear_drop(c, row[1]);
+    pear_drop(c, row[2]);
+    pear_drop(c, state[1]);
+    pear_drop(c, window);
+    pear_context_free(c);
+    assert(dropped == 1);
+}
+
 static void action_lifetime(int foreign) {
     PearContext *c = pear_context_new();
     PearValue *first = open_headless(c);
@@ -116,6 +139,7 @@ static void ordered_remove(void) {
 int main(void) {
     state_lifetime(0);
     state_lifetime(1);
+    row_lifetime();
     action_lifetime(0);
     action_lifetime(1);
     worker_release();

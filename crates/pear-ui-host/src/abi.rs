@@ -431,6 +431,9 @@ impl CPaint {
             color: raw,
             text,
         } = self;
+        if kind > 3 {
+            return Err("invalid UI paint kind".into());
+        }
         let color = color(raw)?.ok_or("paint requires a UI color")?;
         if [x, y, w, h]
             .iter()
@@ -521,6 +524,11 @@ pub fn process_cpu_time() -> Result<std::time::Duration> {
         + usage.ru_utime.tv_usec as u64
         + usage.ru_stime.tv_usec as u64;
     Ok(std::time::Duration::from_micros(micros))
+}
+
+#[cfg(not(unix))]
+pub fn process_cpu_time() -> Result<std::time::Duration> {
+    Err("this CPU measurement driver requires a Unix host".into())
 }
 
 #[cfg(all(feature = "native-check", target_os = "macos"))]
@@ -900,6 +908,9 @@ unsafe extern "C" fn pear_ui_send(
     y: f64,
 ) -> i32 {
     command(ui, |s| {
+        if kind > 4 {
+            return Err("invalid UI input kind".into());
+        }
         // SAFETY: the caller supplies readable UTF-8 input for this call.
         let text: String = unsafe { text.copy()? };
         if !x.is_finite() || !y.is_finite() {
@@ -910,6 +921,9 @@ unsafe extern "C" fn pear_ui_send(
         }
         if kind == 1 && !s.text_target(node) {
             return Err("UI text input requires an enabled, focusable Input target".into());
+        }
+        if kind == 2 && node != 0 && !s.focus_target(node) {
+            return Err("UI key input requires an enabled, focusable target".into());
         }
         let input = match kind {
             0 => Input::Click(node),
@@ -965,7 +979,7 @@ mod tests {
             data: invalid_utf8.as_ptr(),
             length: 1,
         };
-        // SAFETY: malformed pointers are null/length cases rejected before dereference;
+        // SAFETY: malformed pointers are null/misaligned/length cases rejected before dereference;
         // all non-null buffers refer to live local values.
         unsafe {
             for text in [
@@ -984,6 +998,7 @@ mod tests {
             let ui = open();
             assert_eq!(pear_ui_pass(ui), 2);
             assert_eq!(pear_ui_node(ui, 0, ptr::null()), 0);
+            assert_eq!(pear_ui_node(ui, 0, ptr::without_provenance(1)), 0);
             let style = CStyle {
                 background: (1 << 40) | 13,
                 ..Default::default()
@@ -1046,12 +1061,23 @@ mod tests {
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), 1), -1);
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), usize::MAX), -1);
             assert_eq!(pear_ui_paint(ui, id, ptr::null(), 0), 1);
+            let mut paint = CPaint {
+                color: (1 << 40) | 1,
+                ..Default::default()
+            };
+            paint.kind = 4;
+            assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
+            paint.kind = 0;
+            paint.x = f32::NAN;
+            assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
             assert_eq!(pear_ui_event(ui, id, ptr::null_mut()), -1);
             assert_eq!(pear_ui_window(ui, 2, 3, 0., &mut 0, &mut 0), -1);
             assert_eq!(pear_ui_window(ui, 2, 3, 1., ptr::null_mut(), &mut 0), -1);
             assert_eq!(pear_ui_pass(ui), 0);
             assert_eq!(pear_ui_send(ui, 9, 0, Text::default(), 0., 0.), -1);
             assert_eq!(pear_ui_send(ui, 0, 999999, Text::default(), 0., 0.), -1);
+            assert_eq!(pear_ui_send(ui, 1, id, "text".into(), 0., 0.), -1);
+            assert_eq!(pear_ui_send(ui, 2, id, "Space".into(), 0., 0.), -1);
             assert_eq!(pear_ui_send(ui, 4, 0, Text::default(), f64::MAX, 2.), -1);
             assert_eq!(pear_ui_send(ui, 4, 0, Text::default(), 400., 300.), 1);
             pear_ui_close(ui);

@@ -12,6 +12,7 @@ pub(crate) struct Layout {
     pub closes: BTreeSet<usize>,
     pub tight_after: BTreeSet<usize>,
     pub space_after: BTreeSet<usize>,
+    pub view_keywords: BTreeSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -463,7 +464,11 @@ impl<'a> Parser<'a> {
     }
 
     fn child_position_error(&self) -> Diagnostic {
-        self.error("Put the call and its child block in a separate statement inside a view, not in an action or condition.")
+        Diagnostic::error(
+            "P614",
+            "Put the call and its child block in a separate statement inside a view, not in an action or condition.",
+            self.token().span.clone(),
+        )
     }
 
     fn call_statement(&mut self, value: Expr) -> Result<StmtKind> {
@@ -493,20 +498,33 @@ impl<'a> Parser<'a> {
                 .is_some_and(|t| matches!(t.text.as_str(), "(" | "["))
     }
 
+    fn view_keyword(&mut self, word: &str) -> bool {
+        if !self.is(word) {
+            return false;
+        }
+        let token = self.bump();
+        self.layout.view_keywords.insert(token.span.start.offset);
+        true
+    }
+
     fn statement(&mut self) -> Result<Stmt> {
         self.begin_item();
         let start = self.token().span.clone();
         let exported = self.eat("export");
         let kind = match self.token().text.as_str() {
             "view" | "cached" if self.begins_view_decl() => {
-                let cached = self.eat("cached");
-                self.expect("view")?;
+                let cached = self.view_keyword("cached");
+                self.view_keyword("view");
                 let name_start = self.token().span.clone();
                 let name = self.name()?;
                 let type_parameters = self.type_parameters()?;
                 let parameters = self.parameters()?;
                 if self.is("->") {
-                    return Err(self.error("Views build UI; remove the return type."));
+                    return Err(Diagnostic::error(
+                        "P611",
+                        "Views build UI. Remove the return type.",
+                        self.token().span.clone(),
+                    ));
                 }
                 let uses = self.uses_clause()?;
                 let body = Some(self.view_block()?);
@@ -720,11 +738,11 @@ impl<'a> Parser<'a> {
                 let pattern = self.pattern()?;
                 let item_is_name =
                     self.at == item_at + 1 && matches!(pattern.kind, PatternKind::Name(_));
-                let index = self.eat("at").then(|| self.name()).transpose()?;
+                let index = self.view_keyword("at").then(|| self.name()).transpose()?;
                 self.expect("in")?;
                 let mutable = self.eat("mut");
                 let iterable = self.before_block_expr()?;
-                let key = if self.eat("by") {
+                let key = if self.view_keyword("by") {
                     self.layout
                         .space_after
                         .insert(self.tokens[self.at - 1].span.end.offset);
@@ -734,11 +752,15 @@ impl<'a> Parser<'a> {
                 };
                 if mutable || index.is_some() || key.is_some() {
                     if self.region != Region::View {
-                        return Err(self.error("Use `at`, `mut`, or `by` in a view loop only."));
+                        return Err(Diagnostic::error(
+                            "P616",
+                            "Use `at`, `mut`, or `by` in a view loop only.",
+                            self.span_from(&start),
+                        ));
                     }
                     if !item_is_name {
                         return Err(Diagnostic::error(
-                            "P002",
+                            "P616",
                             "Use a single item name in a view loop.",
                             pattern.span,
                         ));
@@ -883,7 +905,7 @@ impl<'a> Parser<'a> {
             }
             let refinement = if refinement && parser.eat("{") {
                 parser.lines();
-                let predicate = parser.expr(0)?;
+                let predicate = parser.in_region(Region::Condition, |p| p.expr(0))?;
                 parser.lines();
                 parser.expect("}")?;
                 Some(Box::new(predicate))
@@ -1113,7 +1135,7 @@ impl<'a> Parser<'a> {
     fn state_target(&mut self) -> Result<StateTarget> {
         let name = self.name()?;
         let arguments = if self.eat("(") {
-            self.expressions(")")?
+            self.in_region(Region::Condition, |p| p.expressions(")"))?
         } else {
             vec![]
         };
@@ -1189,7 +1211,7 @@ impl<'a> Parser<'a> {
             self.begin_item();
             let start = self.token().span.clone();
             let kind = self.expect("always")?.text;
-            let predicate = self.expr(0)?;
+            let predicate = self.in_region(Region::Condition, |p| p.expr(0))?;
             properties.push(ModelProperty {
                 predicate,
                 kind,
@@ -1474,7 +1496,7 @@ impl<'a> Parser<'a> {
             "view"
                 if !before_block && self.tokens.get(self.at + 1).is_some_and(|t| t.text == "{") =>
             {
-                self.bump();
+                self.view_keyword("view");
                 ExprKind::ViewBlock(self.view_block()?)
             }
             "fn" => {
