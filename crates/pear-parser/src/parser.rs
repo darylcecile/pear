@@ -30,6 +30,7 @@ pub(crate) struct Parser<'a> {
     layout: Layout,
     annotations: Vec<Annotation>,
     in_template: bool,
+    has_views: bool,
     region: Region,
 }
 
@@ -39,6 +40,7 @@ impl<'a> Parser<'a> {
             source,
             annotations: vec![],
             in_template: false,
+            has_views: false,
             region: Region::Code,
             tokens: tokens
                 .iter()
@@ -233,6 +235,7 @@ impl<'a> Parser<'a> {
             self.annotations.sort_by_key(|site| site.span.start.offset);
             Ok(Program {
                 module,
+                has_views: self.has_views,
                 statements,
                 macros,
                 annotations: std::mem::take(&mut self.annotations),
@@ -455,6 +458,7 @@ impl<'a> Parser<'a> {
         if matches!(self.region, Region::Action | Region::Condition) {
             return Err(self.child_position_error());
         }
+        self.has_views |= !self.in_template;
         self.in_region(Region::View, Self::block)
     }
 

@@ -454,8 +454,10 @@ fn expand_unit(unit: &mut ModuleUnit, declarations: &Declarations) -> Result<()>
         let statements = if source.is_empty() {
             vec![]
         } else {
-            pear_parser::parse_expansion(&source, &site.span)
-                .map_err(|mut errors| errors.remove(0))?
+            let expanded = pear_parser::parse_expansion_program(&source, &site.span)
+                .map_err(|mut errors| errors.remove(0))?;
+            program.has_views |= expanded.has_views;
+            expanded.statements
         };
         let qualified_name = format!("{}.{}", binding.module, decl.name);
         additions.push((
