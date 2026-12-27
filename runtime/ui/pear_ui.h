@@ -1,5 +1,7 @@
 /* The boundary between Pear programs and the native UI host (crates/pear-ui-host).
  * All functions run on the thread that opened the window. No function calls Pear.
+ * Open native windows on the main thread. For headless worker threads, a stack
+ * of at least 2 MiB is recommended for trees up to the full depth of 128.
  * Input buffers must be readable and aligned for the call; output buffers writable and aligned.
  * The host copies every input before it returns. Strings are UTF-8 with a length.
  * Colors: 0 = unset, (1 << 40) | token = theme color, (2 << 40) | 0xRRGGBBAA = fixed color. */
