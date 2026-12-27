@@ -296,7 +296,7 @@ impl Session {
         })
     }
 
-    pub fn next(&mut self) -> Result<bool> {
+    pub(crate) fn next(&mut self) -> Result<bool> {
         if self.pass != Pass::Done {
             return Err("finish the current UI pass before next".into());
         }

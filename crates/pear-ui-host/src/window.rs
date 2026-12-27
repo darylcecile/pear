@@ -27,6 +27,16 @@ enum UserEvent {
     Preferences(WindowId, Preferences),
     #[cfg(feature = "native-check")]
     ProbeWake(WindowId),
+    #[cfg(feature = "native-check")]
+    Probe(WindowId, Probe),
+}
+
+#[cfg(feature = "native-check")]
+#[derive(Debug)]
+enum Probe {
+    Resize(f64, f64),
+    Minimized(bool),
+    Close,
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
@@ -57,6 +67,8 @@ struct Native {
     frames: u64,
     #[cfg(feature = "native-check")]
     accessibility_updates: u64,
+    #[cfg(feature = "native-check")]
+    inputs: u64,
 }
 
 struct Display {
@@ -151,6 +163,8 @@ impl Window {
                 frames: 0,
                 #[cfg(feature = "native-check")]
                 accessibility_updates: 0,
+                #[cfg(feature = "native-check")]
+                inputs: 0,
             }));
             state.pump(Some(Duration::ZERO))?;
             if state.display().is_none() {
@@ -178,6 +192,10 @@ impl Window {
     }
 
     pub fn input(&mut self, mut input: Input) -> Result<()> {
+        #[cfg(feature = "native-check")]
+        if let Some(native) = &mut self.native {
+            native.inputs += 1;
+        }
         match input {
             Input::Resize {
                 width,
@@ -552,10 +570,17 @@ impl Window {
                 self.input(Input::Compose(None))?;
                 Input::Text(text)
             }
-            WindowEvent::Ime(Ime::Disabled) | WindowEvent::Focused(false) => {
+            WindowEvent::Ime(Ime::Disabled) => {
                 native.composing = false;
-                native.modifiers = ModifiersState::default();
                 Input::Compose(None)
+            }
+            WindowEvent::Focused(active) => {
+                if !active {
+                    native.composing = false;
+                    native.modifiers = ModifiersState::default();
+                    self.input(Input::Compose(None))?;
+                }
+                Input::Active(active)
             }
             WindowEvent::RedrawRequested => return self.draw(),
             _ => return Ok(()),
@@ -589,6 +614,22 @@ impl Window {
             }
             #[cfg(feature = "native-check")]
             UserEvent::ProbeWake(window) if window == id => self.rebuild = true,
+            #[cfg(feature = "native-check")]
+            UserEvent::Probe(window, command) if window == id => {
+                let window = self.display().unwrap().window.clone();
+                match command {
+                    Probe::Resize(width, height) => {
+                        let _ = window.request_inner_size(LogicalSize::new(width, height));
+                    }
+                    Probe::Minimized(value) => window.set_minimized(value),
+                    Probe::Close => {
+                        #[cfg(target_os = "macos")]
+                        crate::abi::native_request_close(&window)?;
+                        #[cfg(not(target_os = "macos"))]
+                        self.handle(WindowEvent::CloseRequested)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -630,12 +671,21 @@ fn keyboard(key: LogicalKey, text: Option<&str>, mods: ModifiersState) -> Option
     } else {
         mods.control_key() && !mods.alt_key()
     };
+    let word = if cfg!(target_os = "macos") {
+        mods.alt_key() && !command
+    } else {
+        mods.control_key() && !mods.alt_key()
+    };
     let key = match key {
         LogicalKey::Named(named) => match named {
             NamedKey::Tab => Key::Tab,
             NamedKey::Enter => Key::Enter,
             NamedKey::Space => Key::Space,
             NamedKey::Escape => Key::Escape,
+            NamedKey::Backspace if word => Key::WordBackspace,
+            NamedKey::Delete if word => Key::WordDelete,
+            NamedKey::ArrowLeft if word => Key::WordLeft,
+            NamedKey::ArrowRight if word => Key::WordRight,
             NamedKey::Backspace => Key::Backspace,
             NamedKey::Delete => Key::Delete,
             NamedKey::ArrowLeft => Key::Left,
@@ -690,6 +740,10 @@ pub(crate) fn key_input(name: &str) -> Result<Input> {
         "Copy" => Key::Copy,
         "Cut" => Key::Cut,
         "Paste" => Key::Paste,
+        "WordLeft" => Key::WordLeft,
+        "WordRight" => Key::WordRight,
+        "WordBackspace" => Key::WordBackspace,
+        "WordDelete" => Key::WordDelete,
         _ => return Err("unknown UI key".into()),
     };
     let command = matches!(key, Key::SelectAll | Key::Copy | Key::Cut | Key::Paste);
@@ -750,7 +804,17 @@ fn probe_until(window: &mut Window, ready: impl Fn(&Window) -> bool) -> Result<(
     while !ready(window) {
         let now = Instant::now();
         if now >= deadline {
-            return Err("native probe timed out waiting for the window event".into());
+            let native = window.native.as_ref().unwrap();
+            return Err(format!(
+                "native probe timed out: OS size={:?}, scene={:?}, dirty={}, redraw={}, requested={}, occluded={}, frames={}",
+                native.display.as_ref().unwrap().window.inner_size(),
+                window.last.as_ref().map(|s| (s.width, s.height)),
+                window.dirty,
+                window.redraw,
+                native.redraw_requested,
+                native.occluded,
+                native.frames,
+            ));
         }
         window.pump(Some(deadline - now))?;
     }
@@ -779,10 +843,7 @@ pub fn native_check(screenshot: &str) -> Result<()> {
         if sequence == 0 {
             probe_native_events(&mut window, screenshot)?;
         }
-        #[cfg(target_os = "macos")]
-        crate::abi::native_request_close(&window.display().unwrap().window)?;
-        #[cfg(not(target_os = "macos"))]
-        window.handle(WindowEvent::CloseRequested)?;
+        probe_command(&window, Probe::Close)?;
         assert!(!window.next()?);
     }
     println!("native: three sequential windows closed; own close-button action verified");
@@ -805,17 +866,20 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
 
     // The first notification subscription and first presentation may still be pending.
     probe_wait(window, Duration::from_secs(1))?;
+    let inputs = window.native.as_ref().unwrap().inputs;
     let (cpu, wall, frames) = probe_wait(window, Duration::from_secs(3))?;
+    let inputs = window.native.as_ref().unwrap().inputs - inputs;
     println!(
-        "idle: wall_s={:.3} cpu_ms={:.3} frames={frames}",
+        "idle: wall_s={:.3} cpu_ms={:.3} frames={frames} inputs={inputs}",
         wall.as_secs_f64(),
         cpu.as_secs_f64() * 1000.
     );
+    assert_eq!(inputs, 0, "native input interrupted the idle measurement");
     assert_eq!(frames, 0);
     assert!(cpu < Duration::from_millis(150));
 
     for (width, height) in [(720., 420.), (600., 380.), (680., 440.)] {
-        let _ = os.request_inner_size(LogicalSize::new(width, height));
+        probe_command(window, Probe::Resize(width, height))?;
         probe_until(window, |w| {
             let Some(scene) = &w.last else {
                 return false;
@@ -823,7 +887,8 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
             scene.width == (width * os.scale_factor()) as u32
                 && scene.height == (height * os.scale_factor()) as u32
                 && !w.redraw
-        })?;
+        })
+        .map_err(|error| format!("resize to {width}x{height}: {error}"))?;
     }
     window.handle(WindowEvent::Ime(Ime::Enabled))?;
     window.input(Input::Focus(2))?;
@@ -867,7 +932,7 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
     window.pump(Some(Duration::ZERO))?;
     window.screenshot(screenshot)?;
 
-    os.set_minimized(true);
+    probe_command(window, Probe::Minimized(true))?;
     probe_until(window, |w| w.native.as_ref().unwrap().occluded)?;
     assert!(window.wake.is_none());
     let frames = window.native.as_ref().unwrap().frames;
@@ -875,7 +940,7 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
     window.tick()?;
     assert!(window.wake.is_none());
     assert_eq!(frames, window.native.as_ref().unwrap().frames);
-    os.set_minimized(false);
+    probe_command(window, Probe::Minimized(false))?;
     probe_until(window, |w| {
         let native = w.native.as_ref().unwrap();
         !native.occluded && native.frames > frames && !w.redraw
@@ -884,6 +949,18 @@ fn probe_native_events(window: &mut Window, screenshot: &str) -> Result<()> {
         "native: OS resize/minimize/restore; synthetic IME/preferences/scale; headless clipboard verified"
     );
     Ok(())
+}
+
+#[cfg(feature = "native-check")]
+fn probe_command(window: &Window, command: Probe) -> Result<()> {
+    let native = window.native.as_ref().unwrap();
+    let id = native.display.as_ref().unwrap().window.id();
+    // AppKit can emit events synchronously from window mutations. Keep them
+    // inside the pump, where winit has an installed event handler.
+    native
+        .proxy
+        .send_event(UserEvent::Probe(id, command))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(feature = "native-check")]

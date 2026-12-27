@@ -259,6 +259,16 @@ const SHOTS: &[Shot] = &[
         },
     },
     Shot {
+        name: "controls-contrast",
+        size: [460.0, 600.0],
+        frame: controls,
+        act: |tree| {
+            tree.input(Input::HighContrast(true));
+            tab(tree, 2);
+            hover(tree, "Default");
+        },
+    },
+    Shot {
         name: "form",
         size: [420.0, 480.0],
         frame: form,
@@ -341,7 +351,8 @@ fn todos() -> Frame {
     ] {
         let check = page.check(Role::Checkbox, name, done, false);
         let danger = filled(Token::Danger, Token::OnDanger);
-        let remove = page.button(&format!("Remove {name}"), danger, false);
+        let remove = page.button("Remove", danger, false);
+        page.frame.nodes[remove as usize].label = format!("Remove {name}").into();
         rows.push(page.row(&[check, remove]));
     }
     page.finish(12.0, &rows)
