@@ -87,3 +87,24 @@ fn single_rows() {
   try assert(nodes[2].name == "Two" and nodes[2].depth == nodes[1].depth)
   ui.close(mut window)
 }
+
+view Choice() { Button("Custom") }
+
+@test("A custom view with one widget fills the same lazy row as a direct widget")
+fn custom_row_size() {
+  var window = try ui.test(view {
+    LazyColumn(row_height: 64, label: "Choices") {
+      for n in [1, 2] {
+        if n == 1 { Button("Direct") } else { Choice() }
+      }
+    }
+  })
+  let nodes = ui.tree(window)
+  try assert(len(nodes) == 3)
+  let direct = nodes[1]
+  let custom = nodes[2]
+  try assert(direct.name == "Direct" and custom.name == "Custom")
+  try assert(custom.height == 64 and custom.height == direct.height)
+  try assert(custom.width == direct.width and custom.depth == direct.depth)
+  ui.close(mut window)
+}

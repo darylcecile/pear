@@ -182,6 +182,8 @@ view App(mut groups: List[Group], choose: Bool) {{
         "repeat 2 { log(member)\nchange(mut group.members) }",
         "while member == \"Ada\" { change(mut group.members)\ncontinue }",
         "match choose { _ if check_items(mut group.members) => {}, _ => { log(member) } }",
+        "match 1.0 { 1 if check_items(mut group.members) => { return }, 1.0 => { member = \"Ada\" }, _ => {} }",
+        "match check_items(mut group.members) { true => {}, false => {} }\nlog(member)",
         "match choose { true if check_items(mut group.members) => {}, _ if check_items(mut group.members) => {}, false => { log(member) }, _ => {} }",
     ] {
         rejects(&app(stale), "P204");
@@ -234,10 +236,12 @@ fn required_widget_arguments_and_decorative_canvas() {
     );
     let canvas = |args: &str| {
         format!(
-            "import std.ui as ui\nview App() {{ Canvas(20, 30, draw: fn(mut p: ui.Painter) {{}}{args}) }}"
+            "import std.ui as ui\nview App(ornamental: Bool) {{ Canvas(20, 30, draw: fn(mut p: ui.Painter) {{}}{args}) }}"
         )
     };
     accepts(&canvas(", decorative: true"));
+    accepts(&canvas(", decorative: ornamental, label: \"Artwork\""));
+    rejects(&canvas(", decorative: ornamental"), "P614");
     rejects(&canvas(""), "P614");
 }
 

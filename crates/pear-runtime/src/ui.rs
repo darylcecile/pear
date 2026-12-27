@@ -21,6 +21,7 @@ ui_operations!(
     leave,
     slot,
     end_slot,
+    end_row,
     place,
     action,
     fired,
@@ -97,6 +98,7 @@ pub(super) fn register(
     for name in ["leave", "end_slot"] {
         op(name, args!(ui:ui Mut), Unit, None);
     }
+    op("end_row", args!(ui:ui Mut), Bool, None);
     for name in ["slot", "action"] {
         op(name, args!(ui:ui Mut,site:Nat), Nat, None);
     }

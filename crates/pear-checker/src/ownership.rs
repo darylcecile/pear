@@ -210,7 +210,7 @@ impl Checker {
         if mode != Ownership::Ref
             && let Some(changes) = &mut self.environment.row_changes
         {
-            changes.insert((expression.id, place.clone()));
+            changes.insert(place.clone());
         }
         if self
             .environment

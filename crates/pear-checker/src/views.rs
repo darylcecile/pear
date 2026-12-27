@@ -417,16 +417,11 @@ impl Lower<'_> {
                 Exit::Slot => out.push(at.command("end_slot", vec![])),
                 Exit::Row => out.push(at.command("leave", vec![])),
                 Exit::LazyRow(site) => {
-                    out.push(at.command("end_slot", vec![]));
                     out.push(at.command(
-                        "Column",
+                        "end_row",
                         vec![
                             arg(Ref, at.nat(*site)),
-                            arg(Ref, at.nat(0)),
-                            Argument {
-                                label: Some("content".into()),
-                                ..arg(Ref, at.name(&format!("$row_slot${site}")))
-                            },
+                            arg(Ref, at.name(&format!("$row_slot${site}"))),
                         ],
                     ));
                     out.push(at.command("leave", vec![]));
@@ -616,6 +611,7 @@ pub fn internal(name: &str) -> bool {
             | "leave"
             | "slot"
             | "end_slot"
+            | "end_row"
             | "place"
             | "action"
             | "fire"

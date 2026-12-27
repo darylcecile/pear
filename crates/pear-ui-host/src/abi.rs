@@ -722,6 +722,11 @@ extern "C" fn pear_ui_end_slot(ui: Handle) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn pear_ui_end_row(ui: Handle) -> i32 {
+    call(ui, -1, |h| h.session.end_row().map(i32::from))
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn pear_ui_place(ui: Handle, slot: u64) -> i32 {
     command(ui, |s| s.place(slot))
 }

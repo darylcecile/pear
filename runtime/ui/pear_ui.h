@@ -151,6 +151,8 @@ int pear_ui_reuse(PearUi *ui);
 /* Nodes go to the innermost open slot. The caller records a slot, then places it at most once. */
 uint64_t pear_ui_slot(PearUi *ui, uint64_t site); /* also enters the slot's scope; 0 = failed */
 int pear_ui_end_slot(PearUi *ui);
+/* Close a row slot: 1 = single child placed, 0 = closed slot needs a group, -1 = error. */
+int pear_ui_end_row(PearUi *ui);
 int pear_ui_place(PearUi *ui, uint64_t slot);
 uint64_t pear_ui_node(PearUi *ui, uint64_t site, const PearUiNode *node); /* 0 = failed */
 int pear_ui_paint(PearUi *ui, uint64_t node, const PearUiPaint *items, size_t count);

@@ -826,6 +826,10 @@ static PearValue *ui_build(PearContext *c, UiWindow *w, PearUiOp op, PearValue *
     if (!w->pass) return ui_fail(c, "no active UI pass");
     if (op == PEAR_UI_OP_leave) return ui_command(c, w, pear_ui_pop(w->host));
     if (op == PEAR_UI_OP_end_slot) return ui_command(c, w, pear_ui_end_slot(w->host));
+    if (op == PEAR_UI_OP_end_row) {
+        int single = pear_ui_end_row(w->host);
+        return single < 0 ? ui_error(c, w->host, 0) : pear_bool(single);
+    }
     if (op == PEAR_UI_OP_ran) return pear_bool(w->ran);
     uint64_t site = pear_as_nat(c, a[1]);
     if (pear_context_failed(c)) return NULL;
