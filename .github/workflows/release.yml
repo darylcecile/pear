@@ -59,11 +59,25 @@ jobs:
           brew install llvm@20 openssl@3 lld@20 coreutils
           echo "LLVM_SYS_201_PREFIX=$(brew --prefix llvm@20)" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
-      - name: Build the release compiler and language server
+      - name: Build the release compiler, language server and UI host
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 build --locked --release -p pear-cli -p pear-lsp --bins
           cargo +1.100.1 build --release -p pear-ui-host --locked
+      - name: Check UI lifetime and task handling under sanitizers
+        run: |
+          cc=clang-20
+          flags=()
+          if [[ $RUNNER_OS == macOS ]]; then
+            cc=/usr/bin/clang
+            flags+=(-isystem "$(brew --prefix openssl@3)/include" -L"$(brew --prefix openssl@3)/lib")
+          fi
+          "$cc" -std=c11 -Wall -Wextra -Werror -g -O1 -DPEAR_UI -fsanitize=address,undefined \
+            -fno-sanitize-recover=all -fno-omit-frame-pointer "${flags[@]}" \
+            runtime/pear_runtime.c runtime/ui/tests/ownership.c \
+            -Ltarget/release -lpear_ui_host -Wl,-rpath,"$PWD/target/release" \
+            -lcrypto -lcurl -lm -ldl -pthread -o target/ui-ownership
+          target/ui-ownership
       - name: Exercise Apple Silicon, including JIT, processes, NEON and WASI
         if: runner.os == 'macOS' && github.event_name == 'pull_request'
         env:
@@ -76,6 +90,8 @@ jobs:
           bash .groundwork/scripts/check-macos.sh
           cargo test --locked --workspace
       - name: Package the toolkit
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
         run: bash scripts/package-release.sh "$RELEASE_TAG" target/release/pear target/release/pear-lsp dist
       - name: Retain release candidates
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

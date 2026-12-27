@@ -262,6 +262,19 @@ static PearValue *ui_enter(PearContext *c, UiWindow *w, uint64_t site, uint64_t 
     return pear_unit();
 }
 
+static int ui_same_type(const PearValue *saved, const PearValue *initial) {
+    // Nat literals may initialize Int storage.
+    if (saved->tag != initial->tag) {
+        if (saved->tag == PEAR_INT && initial->tag == PEAR_NAT) return initial->as.natural <= INT64_MAX;
+        if (saved->tag == PEAR_NAT && initial->tag == PEAR_INT) return saved->as.natural <= INT64_MAX;
+        return 0;
+    }
+    if (saved->tag == PEAR_OBJECT) return !strcmp(saved->as.object.name, initial->as.object.name);
+    if (saved->tag == PEAR_RESOURCE) return saved->as.resource->kind == initial->as.resource->kind;
+    if (saved->tag == PEAR_TUPLE) return saved->as.sequence.count == initial->as.sequence.count;
+    return 1;
+}
+
 static PearValue *ui_state(PearContext *c, UiWindow *w, PearUiOp op, uint64_t site, PearValue *value) {
     UiCell *cell = ui_cell(c, w, UI_STATE, site, NULL);
     if (!cell) return NULL;
@@ -275,9 +288,7 @@ static PearValue *ui_state(PearContext *c, UiWindow *w, PearUiOp op, uint64_t si
     cell->lent = 1;
     PearValue *saved = cell->value;
     if (saved) {
-        if ((saved->tag != value->tag && !(is_number(saved) && is_number(value))) ||
-            (saved->tag == PEAR_OBJECT && strcmp(saved->as.object.name, value->as.object.name)))
-            return ui_fail(c, "UI state type mismatch");
+        if (!ui_same_type(saved, value)) return ui_fail(c, "UI state type mismatch");
         cell->value = NULL;
         pear_assign_owned(c, value, saved);
     }
@@ -300,16 +311,44 @@ static PearValue *ui_signal(PearContext *c, PearValue *value) {
     return pear_object_owned(c, "std.ui.Signal", 2, names, fields, NULL);
 }
 
+// A type alias can conceal a Signal from the view expansion. Only its
+// immutable version belongs in the cache, never a copy of its payload.
+static int ui_cache_matches(PearValue *saved, PearValue *value) {
+    if (!saved) return 0;
+    PearValue *version = signal_version(value);
+    if (version) return pear_equal(saved, version);
+    if (value->tag != PEAR_TUPLE) return pear_equal(saved, value);
+    if (saved->tag != PEAR_TUPLE || saved->as.sequence.count != value->as.sequence.count) return 0;
+    for (size_t i = 0; i < value->as.sequence.count; ++i)
+        if (!ui_cache_matches(saved->as.sequence.items[i], value->as.sequence.items[i])) return 0;
+    return 1;
+}
+
+static PearValue *ui_cache_copy(PearContext *c, PearValue *value) {
+    PearValue *version = signal_version(value);
+    if (version) return pear_clone(c, version);
+    if (value->tag != PEAR_TUPLE) return pear_clone(c, value);
+    PearValue *tuple = pear_sequence_owned(c, PEAR_TUPLE, 0, NULL);
+    if (!tuple) return NULL;
+    for (size_t i = 0; i < value->as.sequence.count; ++i) {
+        if (!append_owned(c, tuple, ui_cache_copy(c, value->as.sequence.items[i]))) {
+            pear_drop(c, tuple);
+            return NULL;
+        }
+    }
+    return tuple;
+}
+
 static PearValue *ui_reuse(PearContext *c, UiWindow *w, uint64_t site, PearValue *inputs) {
     if (w->pass == PEAR_UI_UPDATE) return pear_bool(0);
     UiCell *cell = ui_cell(c, w, UI_INPUTS, site, NULL);
     if (!cell) return NULL;
-    if (pear_equal(cell->value, inputs)) {
+    if (ui_cache_matches(cell->value, inputs)) {
         int result = pear_ui_reuse(w->host);
         if (result < 0) return ui_error(c, w->host, 0);
         return pear_bool(result);
     }
-    PearValue *snapshot = pear_clone(c, inputs);
+    PearValue *snapshot = ui_cache_copy(c, inputs);
     if (!snapshot) return NULL;
     pear_drop(c, cell->value);
     cell->value = snapshot;
@@ -836,6 +875,12 @@ static PearValue *ui_dispatch(PearContext *c, PearUiOp op, PearValue *const *a, 
     Resource *r = get_resource(c, a[0], RESOURCE_UI);
     if (!r) return NULL;
     UiWindow *w = r->state;
+    // next(false) already released the native window. Accept the matching
+    // close emitted by ui.run, but reject every subsequent operation.
+    if (!w && op == PEAR_UI_OP_close && r->position) {
+        r->position = 0;
+        return pear_unit();
+    }
     if (!w) return ui_fail(c, "UI window already closed");
     if (w->owner != c->shared) return ui_fail(c, "foreign UI window");
     if (c->shared->painter && op != PEAR_UI_OP_end_canvas)
@@ -845,6 +890,10 @@ static PearValue *ui_dispatch(PearContext *c, PearUiOp op, PearValue *const *a, 
         case PEAR_UI_OP_next: {
             int next = pear_ui_next(w->host);
             if (next < 0) return ui_error(c, w->host, 1);
+            if (!next) {
+                ui_release(c, r);
+                r->position = 1;
+            }
             return primitive_result(c, 1, pear_bool(next));
         }
         case PEAR_UI_OP_pass: return ui_pass(c, w);
@@ -881,4 +930,18 @@ PearValue *pear_ui_op(PearContext *c, PearUiOp op, size_t count, PearValue *cons
     }
     if (op == PEAR_UI_OP_keep && !taken) pear_drop(c, args[2]);
     return primitive_value(c, out);
+}
+
+PearValue *pear_ui_args(PearContext *c, PearUiOp op, size_t count, const PearUiArg *args) {
+    PearValue values[9], *refs[9];
+    if (!args || count > 9 || op == PEAR_UI_OP_keep) return ui_fail(c, "invalid UI argument list");
+    for (size_t i = 0; i < count; ++i) {
+        refs[i] = args[i].value;
+        if (refs[i]) continue;
+        if (!is_scalar(args[i].scalar.tag)) return ui_fail(c, "invalid UI scalar");
+        refs[i] = &values[i];
+        scalar_fill(refs[i], args[i].scalar);
+        refs[i]->frozen = 1;
+    }
+    return pear_ui_op(c, op, count, refs);
 }

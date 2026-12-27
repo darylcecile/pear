@@ -97,6 +97,7 @@ impl Lowered {
                     ("pear_json_lookup", "JSON"),
                     ("pear_builder_op", "BUILDER"),
                     ("pear_data_op", "DATA"),
+                    ("PEAR_DATA_REMOVE", "DATA_REMOVE"),
                 ] {
                     if identifiers.contains(&entry) {
                         families.insert(family);

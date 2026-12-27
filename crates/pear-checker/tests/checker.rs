@@ -601,6 +601,16 @@ fn rejects(text: &str, code: &str) {
 const IMAGE: &str = "class Image { construct(width: Nat) {} }\nfn read(ref image: Image) -> Nat { image.width }\nfn write(mut image: Image) { image.width = 5 }\nfn consume(take image: Image) {}\n";
 
 #[test]
+fn list_removal_requires_the_element_loan_to_end() {
+    let start = "import std.data as data\nvar items = [\"one\", \"two\"]\nlet loan = items[1]";
+    accepts(&format!("{start}\nlog(loan)\ndata.remove(mut items, 1)"));
+    rejects(
+        &format!("{start}\ndata.remove(mut items, 1)\nlog(loan)"),
+        "P204",
+    );
+}
+
+#[test]
 fn proposal_conformance_sources() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let manifest: serde_json::Value =
