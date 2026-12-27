@@ -501,6 +501,68 @@ thread_local! {
 
 const BAD_HANDLE: &str = "null or stale UI handle, or window used from the wrong thread";
 
+#[cfg(target_os = "linux")]
+pub(crate) fn is_main_thread() -> bool {
+    // SAFETY: these libc functions have no preconditions and do not access caller memory.
+    unsafe { libc::gettid() == libc::getpid() }
+}
+
+/// Process CPU consumed by all threads, for the release example and idle probe.
+#[cfg(unix)]
+pub fn process_cpu_time() -> Result<std::time::Duration> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the caller-owned rusage output on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: the successful getrusage call initialized all fields.
+    let usage = unsafe { usage.assume_init() };
+    let micros = (usage.ru_utime.tv_sec as u64 + usage.ru_stime.tv_sec as u64) * 1_000_000
+        + usage.ru_utime.tv_usec as u64
+        + usage.ru_stime.tv_usec as u64;
+    Ok(std::time::Duration::from_micros(micros))
+}
+
+#[cfg(all(feature = "native-check", target_os = "macos"))]
+pub(crate) fn native_accessibility_children(window: &winit::window::Window) -> Result<usize> {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("expected an AppKit window".into());
+    };
+    // SAFETY: winit owns a live NSView on this main thread. accesskit_winit installs
+    // its accessibilityChildren implementation before the window becomes visible.
+    let children: Option<Retained<AnyObject>> = unsafe {
+        msg_send![
+            handle.ns_view.as_ptr().cast::<AnyObject>(),
+            accessibilityChildren
+        ]
+    };
+    let Some(children) = children else {
+        return Ok(0);
+    };
+    // SAFETY: accessibilityChildren returns an NSArray; count returns NSUInteger.
+    Ok(unsafe { msg_send![&*children, count] })
+}
+
+#[cfg(all(feature = "native-check", target_os = "macos"))]
+pub(crate) fn native_request_close(window: &winit::window::Window) -> Result<()> {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return Err("expected an AppKit window".into());
+    };
+    // SAFETY: this is our live winit NSView, queried on its owning main thread.
+    let native: Option<Retained<AnyObject>> =
+        unsafe { msg_send![handle.ns_view.as_ptr().cast::<AnyObject>(), window] };
+    let native = native.ok_or("probe view has no NSWindow")?;
+    // SAFETY: performClose: is the NSWindow close-button action; nil is a valid sender.
+    unsafe { msg_send![&*native, performClose: ptr::null::<AnyObject>()] }
+    Ok(())
+}
+
 fn guard<T: Copy>(ui: Handle, failure: T, f: impl FnOnce(&mut Registry) -> Result<T>) -> T {
     let result = catch_unwind(AssertUnwindSafe(|| {
         REGISTRY.with_borrow_mut(|registry| match f(registry) {
@@ -1002,6 +1064,9 @@ mod tests {
         let handle = ui.addr();
         std::thread::spawn(move || {
             let ui = ptr::without_provenance_mut(handle);
+            // SAFETY: empty input is valid; native open must reject this non-main thread.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            assert!(unsafe { pear_ui_open(Text::default(), 400., 300., 0) }.is_null());
             assert_eq!(pear_ui_next(ui), -1);
             assert!(pear_ui_error(ui).length > 0);
             pear_ui_close(ui);

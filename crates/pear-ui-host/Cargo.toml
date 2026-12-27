@@ -8,11 +8,19 @@ description = "Native window, layout, text, drawing and accessibility for Pear U
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+native-check = []
+
+[[example]]
+name = "native"
+required-features = ["native-check"]
+
 [dependencies]
 accesskit = "0.25"
 accesskit_winit = "0.34.3"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 bytemuck = { version = "1.25", features = ["derive"] }
+libc = "0.2"
 mundy = { version = "0.2.3", default-features = false, features = ["async-io", "callback", "color-scheme", "contrast", "reduced-motion"] }
 parley = "0.14"
 png = "0.18"

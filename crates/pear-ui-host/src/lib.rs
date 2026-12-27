@@ -13,3 +13,9 @@ pub mod session;
 #[forbid(unsafe_code)]
 pub mod tree;
 mod window;
+
+#[doc(hidden)]
+pub use abi::process_cpu_time;
+#[cfg(feature = "native-check")]
+#[doc(hidden)]
+pub use window::native_check;
