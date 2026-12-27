@@ -69,6 +69,10 @@ impl Block {
         self.runs = None;
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

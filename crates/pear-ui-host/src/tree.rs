@@ -15,6 +15,7 @@ mod node;
 mod paint;
 mod place;
 mod pointer;
+mod reading;
 mod rows;
 mod scroll;
 #[cfg(test)]
@@ -170,6 +171,7 @@ impl Tree {
             Input::SetText(id, text) => self.replace_text(id, &text, events),
             Input::SetValue(id, value) => self.set_value_by_id(id, value, events),
             Input::Reveal(id) => self.reveal(id),
+            Input::Select { id, anchor, focus } => self.select_text(id, anchor, focus),
         }
     }
 

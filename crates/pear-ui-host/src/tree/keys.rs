@@ -178,11 +178,21 @@ impl Tree {
     }
 
     pub(super) fn replace_text(&mut self, id: Id, text: &str, events: &mut Vec<Event>) {
-        let field = self
-            .find(id)
-            .filter(|index| self.nodes[*index].is_field() && self.nodes[*index].enabled());
-        if let Some(index) = field {
+        if let Some(index) = self.enabled_field(id) {
             self.edit_value(index, events, |editor, _| editor.replace(text));
+        }
+    }
+
+    fn enabled_field(&self, id: Id) -> Option<usize> {
+        self.find(id)
+            .filter(|index| self.nodes[*index].is_field() && self.nodes[*index].enabled())
+    }
+
+    pub(super) fn select_text(&mut self, id: Id, anchor: usize, focus: usize) {
+        if let Some(index) = self.enabled_field(id) {
+            self.change_selection(index, |editor, layout| {
+                editor.select_range(layout, anchor, focus);
+            });
         }
     }
 

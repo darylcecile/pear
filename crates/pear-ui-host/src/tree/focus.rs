@@ -181,7 +181,8 @@ pub(super) fn caret_rect(node: &Node, scale: f32) -> Option<Rect> {
     let caret = editor.selection().focus().geometry(layout, CARET * scale);
     let [x, y] = text_origin(node, scale);
     Some(Rect {
-        x: (x + caret.x0 as f32) / scale,
+        // Between two characters, and not on the second one.
+        x: (x + caret.x0 as f32) / scale - CARET / 2.0,
         y: (y + caret.y0 as f32) / scale,
         w: CARET,
         h: caret.height() as f32 / scale,

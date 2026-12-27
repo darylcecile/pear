@@ -253,9 +253,9 @@ const SHOTS: &[Shot] = &[
         size: [460.0, 600.0],
         frame: controls,
         act: |tree| {
-            tab(tree, 10);
             hover(tree, "Default");
             tree.input(Input::PointerDown);
+            tab(tree, 10);
         },
     },
     Shot {
@@ -274,7 +274,7 @@ const SHOTS: &[Shot] = &[
         frame: scroll,
         act: |tree| {
             hover(tree, "Row 3");
-            tree.input(Input::Wheel { dx: 0.0, dy: 90.0 });
+            tree.input(Input::Wheel { dx: 0.0, dy: -90.0 });
         },
     },
     Shot {
@@ -283,7 +283,7 @@ const SHOTS: &[Shot] = &[
         frame: lazy,
         act: |tree| {
             hover(tree, "Row 3");
-            tree.input(Input::Wheel { dx: 0.0, dy: 40.0 });
+            tree.input(Input::Wheel { dx: 0.0, dy: -40.0 });
         },
     },
     Shot {
@@ -449,6 +449,7 @@ fn choice(page: &mut Page, index: usize) -> u32 {
     let style = Style {
         radius: Some(6.0),
         border: Some(0.0),
+        justify: Some(Align::Start),
         look: painted(Some(Token::Surface), None),
         hover: painted(Some(Token::Raised), None),
         ..spaced(10.0, 0.0)
@@ -464,7 +465,11 @@ fn scroll() -> Frame {
     let mut page = Page::default();
     let title = page.heading("Scroll", 2);
     let rows: Vec<u32> = (1..=20).map(|index| choice(&mut page, index)).collect();
-    let list = page.group(Kind::Column, Style::default(), &rows);
+    let wide = Style {
+        align: Some(Align::Stretch),
+        ..Style::default()
+    };
+    let list = page.group(Kind::Column, wide, &rows);
     let style = Style {
         padding_x: Some(6.0),
         padding_y: Some(6.0),
@@ -532,6 +537,7 @@ fn drawing() -> Frame {
     let chart = page.canvas(372.0, 120.0, chart());
     let text = page.text("Behind");
     let back = Style {
+        width: Some(372.0),
         height: Some(80.0),
         ..card()
     };

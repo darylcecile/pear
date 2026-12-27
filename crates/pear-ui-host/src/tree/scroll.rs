@@ -56,21 +56,22 @@ pub(super) struct Bar {
     pub ratio: f64,
 }
 
-/// `view` is the visible box of the scrolling node.
-pub(super) fn bar(view: Rect, scroll: &Scroll, axis: Axis) -> Option<Bar> {
+/// `view` is the visible box of the scrolling node. The bar stops before its round corners.
+pub(super) fn bar(view: Rect, radius: f32, scroll: &Scroll, axis: Axis) -> Option<Bar> {
     let max = scroll.max[axis as usize];
     let (start, length) = match axis {
         Axis::X => (view.x, view.w),
         Axis::Y => (view.y, view.h),
     };
-    let room = length - 2.0 * MARGIN;
+    let margin = MARGIN.max(radius / 2.0);
+    let room = length - 2.0 * margin;
     if max < 0.5 || room < SHORTEST {
         return None;
     }
     let share = f64::from(length) / (f64::from(length) + max);
     let size = (f64::from(room) * share).max(f64::from(SHORTEST)) as f32;
     let free = f64::from(room - size).max(1.0);
-    let at = start + MARGIN + (free * scroll.offset[axis as usize] / max) as f32;
+    let at = start + margin + (free * scroll.offset[axis as usize] / max) as f32;
     let (track, thumb) = match axis {
         Axis::X => (
             [view.x, view.y + view.h - BAR, view.w, BAR],

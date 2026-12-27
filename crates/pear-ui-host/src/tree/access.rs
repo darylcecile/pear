@@ -1,8 +1,8 @@
 //! The tree as assistive technology and tests see it, after the last settled commit.
-use super::Tree;
 use super::node::{Control, Node};
 use super::scroll::intersect;
 use super::theme::{fade, over};
+use super::{Tree, reading};
 use crate::model::{Accessible, Kind, Role, Token};
 use crate::scene::{Rect, Rgba};
 
@@ -113,6 +113,7 @@ impl Tree {
             colors: has_text.then(|| (fade(context.color, context.opacity), context.background)),
             text_size: node.metrics.font.size,
             weight: node.metrics.font.weight as u32,
+            edit: reading::characters(node, self.scale),
         }
     }
 

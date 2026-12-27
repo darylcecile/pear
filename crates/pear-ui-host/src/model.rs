@@ -220,6 +220,12 @@ pub enum Input {
     SetValue(Id, f64),
     /// Scroll a node into view without moving focus.
     Reveal(Id),
+    /// Select text of an input. Byte offsets in `Accessible::value`.
+    Select {
+        id: Id,
+        anchor: usize,
+        focus: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,4 +288,38 @@ pub struct Accessible {
     pub colors: Option<(Rgba, Rgba)>,
     pub text_size: f32,
     pub weight: u32,
+    /// The characters and the selection of an input.
+    pub edit: Option<EditText>,
+}
+
+/// Where the characters of an input are. Offsets are bytes in `Accessible::value`, so a password
+/// has the offsets of its bullets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditText {
+    /// The fixed end of the selection.
+    pub anchor: usize,
+    /// The caret.
+    pub focus: usize,
+    /// In reading order. An empty line has a run without characters.
+    pub runs: Vec<TextRun>,
+}
+
+/// At most 255 characters of one visual line and one direction. A character is a grapheme, and
+/// a newline is the last character of its line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextRun {
+    /// Runs with the same number are on the same line.
+    pub line: u32,
+    pub start: usize,
+    pub end: usize,
+    pub rtl: bool,
+    /// Logical pixels in the window. Text can be outside of the visible part of the input.
+    pub bounds: Rect,
+    /// The bytes of each character.
+    pub lengths: Vec<u8>,
+    /// From the left edge of `bounds`, or from its right edge if `rtl`.
+    pub positions: Vec<f32>,
+    pub widths: Vec<f32>,
+    /// The characters that start a word.
+    pub words: Vec<u8>,
 }
