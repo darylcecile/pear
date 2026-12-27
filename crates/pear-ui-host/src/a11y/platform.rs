@@ -1,10 +1,12 @@
 //! The accesskit tree and the requests that assistive technology sends back.
+use super::runs;
 use super::view::{Info, View, view};
 use crate::model::{Accessible, Flags, Input, Role};
 use accesskit::{
     Action, ActionData, ActionRequest, Affine, Live, Node, NodeId, Rect, Role as Platform, Toggled,
     TreeId, TreeInfo, TreeUpdate,
 };
+use std::collections::HashSet;
 
 pub(super) const ROOT: NodeId = NodeId(0);
 
@@ -12,8 +14,28 @@ pub(super) fn update(items: &[Accessible], title: &str, scale: f32) -> TreeUpdat
     let view = view(items);
     let mut nodes = Vec::with_capacity(view.kept.len() + 1);
     nodes.push((ROOT, window(&view, title, scale)));
+    let mut taken: HashSet<u64> = items.iter().map(|item| item.id).collect();
+    taken.insert(ROOT.0);
     for &i in &view.kept {
-        nodes.push((NodeId(items[i].id), node(&view, i)));
+        let mut node = node(&view, i);
+        let runs = (view.info[i].role == Role::TextInput)
+            .then(|| runs::build(&items[i], &mut taken))
+            .flatten();
+        let Some(runs) = runs else {
+            nodes.push((NodeId(items[i].id), node));
+            continue;
+        };
+        for (id, _) in &runs.nodes {
+            node.push_child(*id);
+        }
+        if let Some(selection) = runs.selection {
+            node.set_text_selection(selection);
+        }
+        if !view.info[i].inactive {
+            node.add_action(Action::SetTextSelection);
+        }
+        nodes.push((NodeId(items[i].id), node));
+        nodes.extend(runs.nodes);
     }
     let focus = view
         .kept_items()
@@ -188,6 +210,9 @@ pub(super) fn request(request: &ActionRequest, items: &[Accessible]) -> Option<I
         Action::Click if item.flags.click => Some(Input::Click(id)),
         Action::Focus if item.flags.focus => Some(Input::Focus(id)),
         Action::SetValue => set_value(item, info.role, request.data.as_ref()),
+        Action::SetTextSelection if info.role == Role::TextInput => {
+            runs::select(item, request.data.as_ref())
+        }
         Action::Increment if info.role == Role::Slider => step(item, 1.0),
         Action::Decrement if info.role == Role::Slider => step(item, -1.0),
         _ => None,

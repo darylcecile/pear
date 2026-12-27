@@ -5,6 +5,7 @@ use crate::model::{Accessible, Id, Input};
 
 mod audit;
 mod platform;
+mod runs;
 mod text;
 mod view;
 
