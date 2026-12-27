@@ -984,7 +984,12 @@ provide Position = Start() {
 let list = try json.field_at(doc, root, "a")
 let item = try json.item_at(doc, list, 0)
 log(try json.number_text_at(doc, item))
+let lookup = json.field_at
+match lookup(doc, root, "missing") { Ok(_) => log("unexpected"); Err(error) => log(error.message) }
+match json.item_at(doc, list, 1) { Ok(_) => log("unexpected"); Err(error) => log(error.message) }
+match json.field_at(doc, list, "a") { Ok(_) => log("unexpected"); Err(error) => log(error.message) }
 try json.replace_at(mut doc, item, "2.50")
+match json.item_at(doc, list, 0) { Ok(_) => log("unexpected"); Err(error) => log(error.message) }
 match json.emit_at(doc, item) { Ok(text) => log(text); Err(error) => log("stale") }
 log(try json.emit_at(doc, json.root(doc)))
 var parser = json.parser()
@@ -992,6 +997,7 @@ log(try json.feed(mut parser, "[1".bytes(), false))
 log(json.parser_status(parser))
 log(try json.feed(mut parser, ",2]tail".bytes(), false))
 let decoded = try json.finish(mut parser)
+match json.field_at(decoded, json.root(doc), "a") { Ok(_) => log("unexpected"); Err(error) => log(error.message) }
 log(try json.emit_at(decoded, json.root(decoded)))
 log(try json.number_text_at(decoded, try json.next_at(decoded, try json.item_at(decoded, json.root(decoded), 0))))
 let duplicate = "{\"x\":-0,\"\\u0078\":2.50}"
@@ -1007,7 +1013,10 @@ match json.feed(mut limited, "[0]".bytes(), true) { Ok(n) => log(n); Err(error) 
     assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
     assert_eq!(
         jit.stdout,
-        "map\n123456789012345678901234567890\nstale\n{\"a\":[2.50]}\n2\nneed_more\n3\n[1,2]\n2\n-0\n2.50\ntoo deep\n"
+        "map\n123456789012345678901234567890\n\
+         JSON member not found\nJSON member not found\nJSON cursor has wrong kind\n\
+         invalid or stale JSON cursor\nstale\n{\"a\":[2.50]}\n2\nneed_more\n3\n\
+         invalid or stale JSON cursor\n[1,2]\n2\n-0\n2.50\ntoo deep\n"
     );
     assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
     assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);

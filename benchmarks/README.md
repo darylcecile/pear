@@ -40,6 +40,21 @@ The harness does not claim native or Wasm execution timings. Native executables
 are run only to check correctness, outside the compilation timer.
 The acceptance test checks Wasm output separately.
 
+## JSON cursor lookup
+
+```sh
+pear compile benchmarks/json_lookup.pr -O 2 -o target/json-lookup
+time target/json-lookup
+```
+
+The program parses one document, then repeats a field lookup, an array
+lookup and checked integer conversion 100,000 times. Each run must print
+`300000`. Keep compilation outside the timer. For comparisons, warm up each
+executable, interleave at least 30 runs per build, and retain the raw times.
+Report median CPU and elapsed time separately. Compare the same input through
+`examples/price_pipeline.pr` to include parsing, worker scheduling and I/O.
+Neither workload measures end-to-end `pear-jq` throughput.
+
 ## Native compilation
 
 For representative compiler performance, use a release-built CLI and harness:

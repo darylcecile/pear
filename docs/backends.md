@@ -44,6 +44,14 @@ Core builtin values use the exact runtime signature table.
 Effect callable values use compiled dispatch functions, so aliases keep their
 provider and typed-result checks.
 
+The checked `runtime.doc_field` and `runtime.doc_item` operations call the same
+lookup helper as dynamic JSON dispatch. Its symbol keeps the JSON runtime
+reachable. If a function only passes its read-only parameters to one of these
+operations under `try`, with identical success and failure types, it can return
+the fresh owned Result unchanged. The compiler still checks for runtime faults
+and releases any temporary arguments. For example, `json.field_at` needs no
+frame, but `json.item_at` still tracks its boxed index.
+
 Startup time includes tool discovery, lowering, runtime compilation and entry
 compilation. Execution time starts at the generated entry call. It includes
 lazy function compilation and final cleanup. It is not process startup time.

@@ -269,6 +269,29 @@ static int document_cursor_index(const Document *d, const PearValue *cursor, siz
     *out = cursor->as.cursor.node;
     return 1;
 }
+PearValue *pear_json_lookup(PearContext *c, PearJsonLookup operation, size_t count, PearValue *const *args) {
+    if (!pear_ready(c) || !arity(c, count, 3)) return NULL;
+    Resource *resource = get_resource(c, args[0], RESOURCE_DOCUMENT);
+    if (!resource) return NULL;
+    Document *d = resource->state;
+    size_t node;
+    if (!document_cursor_index(d, args[1], &node)) return document_error(c, "invalid or stale JSON cursor");
+    DocumentNode *n = &d->nodes[node];
+    int field = operation == PEAR_JSON_FIELD;
+    if (n->kind != (field ? 'm' : 'l')) return document_error(c, "JSON cursor has wrong kind");
+    if (field && !require(c, args[2], PEAR_STRING)) return NULL;
+    uint64_t index = field ? 0 : pear_as_nat(c, args[2]);
+    if (pear_context_failed(c)) return NULL;
+    size_t child = SIZE_MAX;
+    for (size_t i = n->first; i != SIZE_MAX; i = d->nodes[i].next) {
+        if (field ? pear_equal(d->nodes[i].key, args[2]) : index-- == 0) {
+            child = i;
+            if (!field || d->options.duplicates != DOC_LAST) break;
+        }
+    }
+    return child == SIZE_MAX ? document_error(c, "JSON member not found") :
+           primitive_result(c, 1, document_cursor(c, d, child));
+}
 static PearValue *document_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     DocumentOptions options = {128, DOC_REJECT};
     int parser_options = !strcmp(op, "parser_options");
@@ -343,8 +366,9 @@ static PearValue *document_call(PearContext *c, const char *op, size_t count, Pe
         if (status == DOC_INVALID) return document_error(c, "invalid JSON input");
         return primitive_result(c, 1, pear_nat(used));
     }
-    size_t expected = !strcmp(op, "doc_root") ? 1 :
-                      !strcmp(op, "doc_field") || !strcmp(op, "doc_item") || !strcmp(op, "doc_replace") ? 3 : 2;
+    if (!strcmp(op, "doc_field")) return pear_json_lookup(c, PEAR_JSON_FIELD, count, args);
+    if (!strcmp(op, "doc_item")) return pear_json_lookup(c, PEAR_JSON_ITEM, count, args);
+    size_t expected = !strcmp(op, "doc_root") ? 1 : !strcmp(op, "doc_replace") ? 3 : 2;
     if (!arity(c, count, expected)) return NULL;
     Resource *resource = get_resource(c, args[0], RESOURCE_DOCUMENT);
     if (!resource) return NULL;
@@ -356,22 +380,6 @@ static PearValue *document_call(PearContext *c, const char *op, size_t count, Pe
     if (!strcmp(op, "doc_next")) {
         return n->next == SIZE_MAX ? document_error(c, "no next JSON member") :
                primitive_result(c, 1, document_cursor(c, d, n->next));
-    }
-    if (!strcmp(op, "doc_field") || !strcmp(op, "doc_item")) {
-        int field = !strcmp(op, "doc_field");
-        if (n->kind != (field ? 'm' : 'l')) return document_error(c, "JSON cursor has wrong kind");
-        if (field && !require(c, args[2], PEAR_STRING)) return NULL;
-        uint64_t index = field ? 0 : pear_as_nat(c, args[2]);
-        if (pear_context_failed(c)) return NULL;
-        size_t child = SIZE_MAX;
-        for (size_t i = n->first; i != SIZE_MAX; i = d->nodes[i].next) {
-            if (field ? pear_equal(d->nodes[i].key, args[2]) : index-- == 0) {
-                child = i;
-                if (!field || d->options.duplicates != DOC_LAST) break;
-            }
-        }
-        return child == SIZE_MAX ? document_error(c, "JSON member not found") :
-               primitive_result(c, 1, document_cursor(c, d, child));
     }
     if (!strcmp(op, "doc_replace")) {
         if (!mutable(c, args[0]) || !require(c, args[2], PEAR_STRING)) return NULL;
