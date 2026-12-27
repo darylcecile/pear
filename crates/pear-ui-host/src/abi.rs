@@ -149,12 +149,11 @@ fn check<T>(p: *const T) -> Result<()> {
     Ok(())
 }
 
-// The length limits also bound byte sizes below isize::MAX on both targets.
 unsafe fn slice<'a, T>(p: *const T, n: usize, limit: usize) -> Result<&'a [T]> {
     if n == 0 {
         return Ok(&[]);
     }
-    if n > limit {
+    if n > limit || n > isize::MAX as usize / std::mem::size_of::<T>().max(1) {
         return Err(format!("UI input length exceeds {limit}"));
     }
     check(p)?;
@@ -177,6 +176,7 @@ unsafe fn write<T>(p: *mut T, value: T) -> Result<()> {
 
 impl Text {
     unsafe fn copy<T: for<'a> From<&'a str>>(self) -> Result<T> {
+        // SAFETY: the C caller supplies this readable byte range; slice checks its length.
         let bytes = unsafe { slice(self.data, self.length, MAX_TEXT)? };
         std::str::from_utf8(bytes)
             .map(T::from)
@@ -188,6 +188,7 @@ impl Text {
         if self.length == 0 {
             return Ok(EMPTY.clone());
         }
+        // SAFETY: the input text follows the same readable-buffer contract as copy.
         unsafe { self.copy() }
     }
 }
@@ -382,6 +383,7 @@ impl CNode {
             static DEFAULT: LazyLock<Arc<Style>> = LazyLock::new(Arc::default);
             DEFAULT.clone()
         } else {
+            // SAFETY: the optional C style points to an initialized CStyle for this call.
             Arc::new(unsafe { read(self.style)? }.convert()?)
         };
         Ok(NodeSpec {
@@ -399,9 +401,13 @@ impl CNode {
                 password: flag(64),
                 decorative: flag(128),
             },
+            // SAFETY: all four caller-owned strings are readable for this call and copied.
             text: unsafe { self.text.shared()? },
+            // SAFETY: same caller-owned string contract as text.
             label: unsafe { self.label.shared()? },
+            // SAFETY: same caller-owned string contract as text.
             description: unsafe { self.description.shared()? },
+            // SAFETY: same caller-owned string contract as text.
             hint: unsafe { self.hint.shared()? },
             style,
             range,
@@ -436,6 +442,7 @@ impl CPaint {
         {
             return Err("invalid UI paint dimensions".into());
         }
+        // SAFETY: the caller supplies the paint text buffer for this call.
         let text = unsafe { text.shared()? };
         Ok(match kind {
             0 if w >= 0. && h >= 0. => Paint::Rect {
@@ -554,6 +561,7 @@ unsafe extern "C" fn pear_ui_open(title: Text, width: f32, height: f32, flags: u
         if flags > 1 {
             return Err("invalid UI window flags".into());
         }
+        // SAFETY: the caller supplies readable title bytes; copy validates length and UTF-8.
         let title: String = unsafe { title.copy()? };
         if title.contains('\0') {
             return Err("window title cannot contain NUL".into());
@@ -651,7 +659,9 @@ extern "C" fn pear_ui_place(ui: Handle, slot: u64) -> i32 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pear_ui_node(ui: Handle, site: u64, node: *const CNode) -> u64 {
     call(ui, 0, |h| {
+        // SAFETY: the caller supplies one CNode; read rejects null and misaligned pointers.
         let raw = unsafe { read(node)? };
+        // SAFETY: nested strings and optional style have the C input-buffer lifetime.
         h.session.node(site, unsafe { raw.convert()? }, raw.content)
     })
 }
@@ -664,6 +674,7 @@ unsafe extern "C" fn pear_ui_paint(
     count: usize,
 ) -> i32 {
     command(ui, |s| {
+        // SAFETY: the caller supplies count initialized commands, bounded by slice.
         let items = unsafe { slice(items, count, MAX_PAINT)? };
         let mut total = 0;
         let mut paint = Vec::with_capacity(items.len());
@@ -672,6 +683,7 @@ unsafe extern "C" fn pear_ui_paint(
                 return Err("Canvas exceeds 1 MiB of text".into());
             }
             total += item.text.length;
+            // SAFETY: paint strings belong to the caller and remain readable for this call.
             paint.push(unsafe { item.convert()? });
         }
         s.paint(node, paint)
@@ -691,6 +703,7 @@ unsafe extern "C" fn pear_ui_window(
         check(first)?;
         check(end)?;
         let (a, b) = s.rows(site, count, height)?;
+        // SAFETY: the caller supplies two writable u64 outputs; alignment was checked.
         unsafe {
             write(first, a)?;
             write(end, b)
@@ -723,6 +736,7 @@ unsafe extern "C" fn pear_ui_event(ui: Handle, node: u64, event: *mut CEvent) ->
             }
         };
         let result = i32::from(out.kind != 0);
+        // SAFETY: event is a checked, caller-owned writable CEvent output.
         unsafe { write(event, out)? };
         Ok(result)
     })
@@ -775,6 +789,7 @@ unsafe extern "C" fn pear_ui_accessible(
         let out = &mut h.snapshots;
         out.accessible = h.session.window.tree.accessible();
         out.list = out.accessible.iter().map(CAccessible::from).collect();
+        // SAFETY: outputs were checked and are caller-writable; snapshots own all returned bytes.
         unsafe {
             write(items, out.list.as_ptr())?;
             write(count, out.list.len())?;
@@ -804,6 +819,7 @@ unsafe extern "C" fn pear_ui_audit(
                 name: i.name.as_str().into(),
             })
             .collect();
+        // SAFETY: outputs were checked and are caller-writable; snapshots own all returned bytes.
         unsafe {
             write(issues, out.audit.as_ptr())?;
             write(count, out.audit.len())?;
@@ -822,12 +838,16 @@ unsafe extern "C" fn pear_ui_send(
     y: f64,
 ) -> i32 {
     command(ui, |s| {
+        // SAFETY: the caller supplies readable UTF-8 input for this call.
         let text: String = unsafe { text.copy()? };
         if !x.is_finite() || !y.is_finite() {
             return Err("UI input values must be finite".into());
         }
         if (node != 0 || matches!(kind, 0 | 1 | 3)) && !s.has_node(node) {
             return Err("unknown or stale UI input target".into());
+        }
+        if kind == 1 && !s.text_target(node) {
+            return Err("UI text input requires an enabled, focusable Input target".into());
         }
         let input = match kind {
             0 => Input::Click(node),
@@ -851,6 +871,7 @@ unsafe extern "C" fn pear_ui_send(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pear_ui_screenshot(ui: Handle, path: Text) -> i32 {
     command(ui, |s| {
+        // SAFETY: the caller supplies readable path bytes; no pointer escapes this call.
         s.window.screenshot(&unsafe { path.copy::<String>()? })
     })
 }
@@ -864,6 +885,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn open() -> Handle {
+        // SAFETY: the title is a valid static string.
         let ui = unsafe { pear_ui_open("test".into(), 400., 300., 1) };
         assert!(!ui.is_null());
         ui
@@ -881,6 +903,8 @@ mod tests {
             data: invalid_utf8.as_ptr(),
             length: 1,
         };
+        // SAFETY: malformed pointers are null/length cases rejected before dereference;
+        // all non-null buffers refer to live local values.
         unsafe {
             for text in [
                 invalid,
@@ -1006,6 +1030,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(pear_ui_pass(ui), 2);
+        // SAFETY: node is initialized and its empty strings have zero length.
         let id = unsafe { pear_ui_node(ui, 3, &node) };
         assert_ne!(id, 0);
         assert_eq!(pear_ui_pass(ui), 0);
@@ -1019,6 +1044,7 @@ mod tests {
         );
         assert_eq!(pear_ui_pass(ui), 1);
         let mut event = CEvent::default();
+        // SAFETY: node and outputs are live locals; event text is read before the next pass.
         unsafe {
             assert_eq!(pear_ui_node(ui, 3, &node), id);
             assert_eq!(pear_ui_event(ui, id, &mut event), 1);

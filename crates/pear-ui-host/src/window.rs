@@ -50,6 +50,9 @@ struct Native {
     clipboard: Option<arboard::Clipboard>,
     error: Option<String>,
     closed: bool,
+    occluded: bool,
+    redraw_requested: bool,
+    frames: u64,
 }
 
 struct Display {
@@ -76,6 +79,7 @@ pub(crate) struct Window {
     start: Instant,
     wake: Option<Instant>,
     dirty: bool,
+    redraw: bool,
     rebuild: bool,
     last: Option<Scene>,
     offscreen: Option<Renderer>,
@@ -103,6 +107,7 @@ impl Window {
             start: Instant::now(),
             wake: None,
             dirty: false,
+            redraw: false,
             rebuild: true,
             last: None,
             offscreen: None,
@@ -111,6 +116,10 @@ impl Window {
         if headless {
             state.tree.input(Input::ReduceMotion(true));
         } else {
+            #[cfg(target_os = "macos")]
+            if objc2::MainThreadMarker::new().is_none() {
+                return Err("native UI windows must open on the main thread".into());
+            }
             let events = match PARKED.with(RefCell::take) {
                 Some(events) => events,
                 None => EventLoop::with_user_event()
@@ -129,6 +138,9 @@ impl Window {
                 clipboard: None,
                 error: None,
                 closed: false,
+                occluded: false,
+                redraw_requested: false,
+                frames: 0,
             }));
             state.pump(Some(Duration::ZERO))?;
             if state.display().is_none() {
@@ -187,6 +199,7 @@ impl Window {
             }
         }
         self.dirty = true;
+        self.request_redraw();
         Ok(())
     }
 
@@ -215,7 +228,29 @@ impl Window {
         self.tree.commit(frame);
         self.rebuild = false;
         self.dirty = true;
-        self.tick()
+        self.tick()?;
+        if self.redraw {
+            self.request_redraw();
+            if self.native.is_some() {
+                self.pump(Some(Duration::ZERO))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn scene(&self) -> Option<&Scene> {
+        self.last.as_ref()
+    }
+
+    fn request_redraw(&mut self) {
+        if let Some(native) = &mut self.native
+            && !native.occluded
+            && !native.redraw_requested
+            && let Some(display) = &native.display
+        {
+            native.redraw_requested = true;
+            display.window.request_redraw();
+        }
     }
 
     fn accessibility(&mut self) {
@@ -252,24 +287,47 @@ impl Window {
                     LogicalSize::new(rect.w.max(1.), rect.h.max(1.)),
                 );
             }
-            if let Some(scene) = &tick.scene {
-                display.window.pre_present_notify();
-                display.renderer.draw(scene)?;
-            }
             if self.dirty {
                 self.accessibility();
             }
         }
         if tick.scene.is_some() {
             self.last = tick.scene;
+            self.redraw = true;
+        }
+        if self.native.as_ref().is_some_and(|n| n.occluded) {
+            self.wake = None;
         }
         self.dirty = false;
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        let requested = self.native.as_mut().unwrap().redraw_requested;
+        self.native.as_mut().unwrap().redraw_requested = false;
+        if self.dirty || self.wake.is_some_and(|t| t <= Instant::now()) {
+            self.tick()?;
+        }
+        let native = self.native.as_mut().unwrap();
+        if native.occluded || (!self.redraw && requested) {
+            return Ok(());
+        }
+        if let Some(scene) = &self.last {
+            let display = native.display.as_mut().unwrap();
+            display.window.pre_present_notify();
+            display.renderer.draw(scene)?;
+            native.frames += 1;
+            self.redraw = false;
+        }
         Ok(())
     }
 
     pub fn screenshot(&mut self, path: &str) -> Result<()> {
         if self.dirty {
             self.tick()?;
+            if self.redraw {
+                self.request_redraw();
+            }
         }
         let scene = self
             .last
@@ -324,6 +382,9 @@ impl Window {
             )?;
             if self.wake.is_some_and(|t| t <= Instant::now()) {
                 self.tick()?;
+                if self.redraw {
+                    self.request_redraw();
+                }
             }
         }
         Ok(true)
@@ -378,16 +439,39 @@ impl Window {
                 native.closed = true;
                 return Ok(());
             }
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                let size = display.window.inner_size().to_logical::<f32>(scale as f64);
+            WindowEvent::Resized(size) => {
+                let size = size.to_logical::<f32>(scale as f64);
                 if size.width < 1. || size.height < 1. {
+                    native.occluded = true;
+                    self.wake = None;
                     return Ok(());
                 }
+                native.occluded = false;
                 Input::Resize {
                     width: size.width,
                     height: size.height,
                     scale,
                 }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = display.window.inner_size().to_logical::<f32>(scale_factor);
+                Input::Resize {
+                    width: size.width.max(1.),
+                    height: size.height.max(1.),
+                    scale: scale_factor as f32,
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                native.occluded = occluded;
+                if occluded {
+                    self.wake = None;
+                    native.redraw_requested = false;
+                } else {
+                    self.dirty = true;
+                    self.redraw = true;
+                    self.request_redraw();
+                }
+                return Ok(());
             }
             WindowEvent::ThemeChanged(theme) => Input::DarkMode(theme == Theme::Dark),
             WindowEvent::CursorMoved { position, .. } => Input::PointerMove {
@@ -443,11 +527,7 @@ impl Window {
                 native.modifiers = ModifiersState::default();
                 Input::Compose(None)
             }
-            WindowEvent::RedrawRequested
-                if self.dirty || self.wake.is_some_and(|t| t <= Instant::now()) =>
-            {
-                return self.tick();
-            }
+            WindowEvent::RedrawRequested => return self.draw(),
             _ => return Ok(()),
         };
         self.input(input)

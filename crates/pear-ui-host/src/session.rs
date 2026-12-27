@@ -30,7 +30,7 @@ enum Identity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Pass {
+pub enum Pass {
     Done = 0,
     Update = 1,
     Build = 2,
@@ -263,8 +263,8 @@ fn paint_text(items: &[Paint]) -> usize {
         .sum()
 }
 
-pub(crate) struct Session {
-    pub window: Window,
+pub struct Session {
+    pub(crate) window: Window,
     root: Id,
     ids: HashMap<Identity, Id>,
     retained: Retained,
@@ -275,7 +275,12 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new(window: Window) -> Result<Self> {
+    /// A display-free host using the same passes, layout and scene generation.
+    pub fn headless(width: f32, height: f32) -> Result<Self> {
+        Self::new(Window::new(String::new(), width, height, true)?)
+    }
+
+    pub(crate) fn new(window: Window) -> Result<Self> {
         Ok(Self {
             window,
             root: fresh()?,
@@ -308,21 +313,34 @@ impl Session {
             });
             self.retained = retained;
             self.window.commit(frame)?;
-        } else {
-            while let Some(event) = self.window.pop_event() {
-                if self.retained.nodes.contains_key(&event.node) {
-                    self.current = Some(event);
-                    break;
-                }
+            self.current = self.next_event();
+            if self.current.is_none() {
+                return Ok(Pass::Done);
             }
-            self.pass = if self.current.is_some() {
-                Pass::Update
-            } else {
-                Pass::Build
-            };
-            self.draft.enter(self.root, None)?;
+        } else if self.pass == Pass::Done {
+            self.current = self.next_event();
         }
+        self.pass = if self.current.is_some() {
+            Pass::Update
+        } else {
+            Pass::Build
+        };
+        self.draft.enter(self.root, None)?;
         Ok(self.pass)
+    }
+
+    fn next_event(&mut self) -> Option<Event> {
+        while let Some(event) = self.window.pop_event() {
+            if self.retained.nodes.contains_key(&event.node) {
+                return Some(event);
+            }
+        }
+        None
+    }
+
+    /// Last scene produced by commit/tick. Reading it does not draw a frame.
+    pub fn scene(&self) -> Option<&crate::scene::Scene> {
+        self.window.scene()
     }
 
     fn intern(&mut self, key: Identity) -> Result<Id> {
@@ -398,6 +416,14 @@ impl Session {
 
     pub fn node(&mut self, site: u64, mut node: NodeSpec, content: Id) -> Result<Id> {
         let id = self.intern(Identity::Node(self.writable()?, site))?;
+        if self
+            .retained
+            .nodes
+            .get(&id)
+            .is_some_and(|old| old.kind != node.kind)
+        {
+            return Err("UI node kind changed at the same site; use a distinct site or key".into());
+        }
         node.id = id;
         self.draft.append(node, content)?;
         Ok(id)
@@ -417,7 +443,14 @@ impl Session {
         if self.draft.nodes[index].kind != Kind::Canvas {
             return Err("paint requires a Canvas node".into());
         }
-        self.draft.charge(paint_text(&items), items.len())?;
+        let old = &self.draft.nodes[index].paint;
+        let text = self.draft.text_bytes - paint_text(old) + paint_text(&items);
+        let count = self.draft.paint_count - old.len() + items.len();
+        if text > MAX_FRAME_TEXT || count > MAX_PAINT {
+            return Err("UI paint exceeds the pass text or command limit".into());
+        }
+        self.draft.text_bytes = text;
+        self.draft.paint_count = count;
         self.draft.nodes[index].paint = items.into();
         Ok(())
     }
@@ -436,6 +469,13 @@ impl Session {
 
     pub fn has_node(&self, id: Id) -> bool {
         self.retained.nodes.contains_key(&id)
+    }
+
+    pub(crate) fn text_target(&self, id: Id) -> bool {
+        self.retained
+            .nodes
+            .get(&id)
+            .is_some_and(|n| n.kind == Kind::Input && n.flags.focus && !n.flags.disabled)
     }
 }
 
@@ -588,8 +628,9 @@ mod tests {
         for id in [b, a, b] {
             s.window.enqueue(click(id)).unwrap();
         }
+        let mut pass = s.pass().unwrap();
         for target in [b, a, b] {
-            assert_eq!(s.pass().unwrap(), Pass::Update);
+            assert_eq!(pass, Pass::Update);
             s.slot(1).unwrap();
             assert!(!s.reuse().unwrap());
             for key in [1, 2] {
@@ -603,16 +644,45 @@ mod tests {
                 assert_eq!(s.event(id).unwrap(), None);
                 s.pop().unwrap();
             }
+            assert_eq!(s.pass().unwrap(), Pass::Build);
+            assert!(s.reuse().unwrap());
+            assert_eq!(s.event(a).unwrap(), None);
+            pass = s.pass().unwrap();
         }
+        assert_eq!(pass, Pass::Done);
         assert_eq!(s.pass().unwrap(), Pass::Build);
-        assert!(s.reuse().unwrap());
-        assert_eq!(s.event(a).unwrap(), None);
         s.window.enqueue(click(b)).unwrap();
         assert_eq!(s.pass().unwrap(), Pass::Done);
-        assert_eq!(s.pass().unwrap(), Pass::Update);
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+    }
+
+    #[test]
+    fn build_between_events_drops_removed_target_and_rejects_changed_kind() {
+        let mut s = session();
         s.pass().unwrap();
-        s.window.enqueue(click(a)).unwrap();
+        let a = keyed(&mut s, 1);
+        let b = keyed(&mut s, 2);
+        s.pass().unwrap();
+        for node in [a.1, b.1] {
+            s.window
+                .enqueue(Event {
+                    node,
+                    kind: EventKind::Click,
+                })
+                .unwrap();
+        }
+        assert_eq!(s.pass().unwrap(), Pass::Update);
+        s.push(3, 1).unwrap();
+        let mut changed = button();
+        changed.kind = Kind::Input;
+        assert!(s.node(4, changed, 0).unwrap_err().contains("kind changed"));
+        assert_eq!(s.node(4, button(), 0).unwrap(), a.1);
+        assert_eq!(s.event(a.1).unwrap(), Some(&EventKind::Click));
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert_eq!(keyed(&mut s, 1), a);
         assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert!(s.alive(a.0));
+        assert!(!s.alive(b.0));
         assert_eq!(s.pass().unwrap(), Pass::Build);
     }
 
