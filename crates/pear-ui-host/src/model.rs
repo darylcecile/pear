@@ -216,6 +216,8 @@ pub enum Input {
     Focus(Id),
     SetText(Id, String),
     SetValue(Id, f64),
+    /// Scroll a node into view without moving focus.
+    Reveal(Id),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
