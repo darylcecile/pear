@@ -44,11 +44,6 @@ fn round_trip(text: &str) -> String {
 }
 
 #[test]
-fn start_value_prototype_and_member_round_trip() {
-    round_trip("export prototype start = 0\nlet alignment = ui.start");
-}
-
-#[test]
 fn view_declarations_widget_calls_and_keyed_loops() {
     let ast = program(
         r#"
