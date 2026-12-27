@@ -227,6 +227,25 @@ impl Editor {
         allowed.then(|| self.value[range].to_owned())
     }
 
+    /// Display indexes of the fixed end and of the caret.
+    pub fn ends(&self) -> (usize, usize) {
+        match self.moved {
+            Some(index) => (index, index),
+            None => (
+                self.selection.anchor().index(),
+                self.selection.focus().index(),
+            ),
+        }
+    }
+
+    pub fn select_range(&mut self, layout: &Layout<()>, anchor: usize, focus: usize) {
+        let cursor = |index| {
+            let index = floor_boundary(&self.display, index);
+            Cursor::from_byte_index(layout, index, Affinity::Downstream)
+        };
+        self.selection = Selection::new(cursor(anchor), cursor(focus));
+    }
+
     pub fn select_all(&mut self, layout: &Layout<()>) {
         self.selection = Selection::new(
             Cursor::from_byte_index(layout, 0, Affinity::Downstream),

@@ -132,8 +132,9 @@ pub(super) fn bars(node: &Node) -> [Option<(Axis, Bar)>; 2] {
         return [None; 2];
     };
     let view = grow(node.rect, -node.metrics.border);
-    let down = bar(view, scroll, Axis::Y);
-    let across = bar(view, scroll, Axis::X).filter(|_| !node.is_field());
+    let radius = node.shown.now.radius - node.metrics.border;
+    let down = bar(view, radius, scroll, Axis::Y);
+    let across = bar(view, radius, scroll, Axis::X).filter(|_| !node.is_field());
     [
         down.map(|bar| (Axis::Y, bar)),
         across.map(|bar| (Axis::X, bar)),

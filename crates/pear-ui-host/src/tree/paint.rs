@@ -167,13 +167,19 @@ impl Tree {
         }
     }
 
-    /// Draws the scroll bars of the subtrees that end before `index`.
+    /// Draws the borders and the bars of the scrolling subtrees that end before `index`.
     fn close_levels(&self, brush: &mut Brush, levels: &mut Vec<Level>, index: usize) {
         while let Some(level) = levels.pop_if(|level| level.end <= index) {
             brush.opacity = level.opacity;
             let node = &self.nodes[level.index];
             if node.scroll.is_none() {
                 continue;
+            }
+            if !node.is_field() {
+                let look = node.shown.now;
+                brush.clip_to(node.clip);
+                let (border, clear) = (node.metrics.border, Rgba::default());
+                brush.frame(node.rect, look.radius, clear, border, look.border);
             }
             brush.clip_to(view_clip(node));
             for (axis, bar) in bars(node).into_iter().flatten() {
@@ -240,6 +246,8 @@ fn draw_box(brush: &mut Brush, node: &Node, focus: bool, ring: bool) {
             RING.max(node.metrics.border),
             brush.theme.token(Token::Focus),
         ),
+        // The content of a scrolling box goes below its border.
+        false if node.scroll.is_some() && !node.is_field() => (0.0, look.border),
         false => (node.metrics.border, look.border),
     };
     brush.frame(node.rect, look.radius, look.fill, border, color);
@@ -271,11 +279,11 @@ fn draw_field(brush: &mut Brush, node: &mut Node, color: Rgba, focus: bool, care
     let origin = text_origin(node, scale);
     let caret = caret_rect(node, scale).filter(|_| caret);
     // Text can use the vertical padding, but not the horizontal one.
-    let border = grow(node.rect, -node.metrics.border);
+    let inside = grow(node.rect, -RING.max(node.metrics.border));
     let text = Rect {
         x: node.inner().x - 1.0,
         w: node.inner().w + 2.0,
-        ..border
+        ..inside
     };
     brush.clip_to(intersect(node.clip, text));
     let empty = node.block.is_empty();
@@ -283,32 +291,41 @@ fn draw_field(brush: &mut Brush, node: &mut Node, color: Rgba, focus: bool, care
         let muted = fade(brush.theme.token(Token::Muted), brush.opacity);
         brush.glyphs(hint.runs(origin, muted));
     }
-    if let (Some(editor), Some(layout), true) = (&node.editor, node.block.layout(), focus) {
-        let place = |b: &parley::BoundingBox| Rect {
-            x: origin[0] + b.x0 as f32,
-            y: origin[1] + b.y0 as f32,
-            w: b.width() as f32,
-            h: b.height() as f32,
-        };
-        let accent = fade(brush.theme.token(Token::Accent), SELECTION);
-        for (part, _) in editor.selection().geometry(layout) {
-            brush.quad(place(&part), 0.0, accent, 0.0, accent);
-        }
-        let composed = editor.composition(layout);
-        for (part, _) in composed.iter().flat_map(|part| part.geometry(layout)) {
-            let part = place(&part);
-            let line = Rect {
-                y: part.y + part.h - scale.round(),
-                h: scale.round().max(1.0),
-                ..part
-            };
-            brush.quad(line, 0.0, color, 0.0, color);
-        }
+    if focus {
+        draw_selection(brush, node, origin, color);
     }
     let text = fade(color, brush.opacity);
     brush.glyphs(node.block.runs(origin, text));
     if let Some(caret) = caret {
         brush.fill(caret, 0.0, color);
+    }
+}
+
+/// The selected text, and a line below the text of a composition.
+fn draw_selection(brush: &mut Brush, node: &Node, [x, y]: [f32; 2], color: Rgba) {
+    let (Some(editor), Some(layout)) = (&node.editor, node.block.layout()) else {
+        return;
+    };
+    let place = |part: &parley::BoundingBox| Rect {
+        x: x + part.x0 as f32,
+        y: y + part.y0 as f32,
+        w: part.width() as f32,
+        h: part.height() as f32,
+    };
+    let accent = fade(brush.theme.token(Token::Accent), SELECTION);
+    for (part, _) in editor.selection().geometry(layout) {
+        brush.quad(place(&part), 0.0, accent, 0.0, accent);
+    }
+    let thick = brush.scale.round().max(1.0);
+    let composed = editor.composition(layout);
+    for (part, _) in composed.iter().flat_map(|part| part.geometry(layout)) {
+        let part = place(&part);
+        let line = Rect {
+            y: part.y + part.h - thick,
+            h: thick,
+            ..part
+        };
+        brush.quad(line, 0.0, color, 0.0, color);
     }
 }
 
