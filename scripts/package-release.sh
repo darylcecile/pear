@@ -44,6 +44,13 @@ cp "$lsp" "$toolkit/bin/pear-lsp"
 cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_scalar.h,pear_cli.c,pear_std.c,pear_packed.c,pear_document.c,pear_batch.c,pear_native.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
   "$toolkit/share/pear/runtime/"
 cp -R "$root/runtime/desktop" "$toolkit/share/pear/runtime/"
+cp -R "$root/runtime/ui" "$toolkit/share/pear/runtime/"
+ui_lib=$(dirname "$binary")/libpear_ui_host
+case "$platform" in
+  linux-*) shared=so ;;
+  macos-*) shared=dylib ;;
+esac
+cp "$ui_lib.a" "$ui_lib.$shared" "$toolkit/share/pear/runtime/ui/"
 "$clang" "${flags[@]}" \
   -c "$toolkit/share/pear/runtime/pear_runtime.c" -o "$stage/pear_runtime.o"
 ar rcs "$toolkit/lib/libpear_runtime.a" "$stage/pear_runtime.o"

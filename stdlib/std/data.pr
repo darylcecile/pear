@@ -76,6 +76,11 @@ export fn append[T](mut items: List[T], value: T) {
   runtime.append(mut items, value)
 }
 
+/// Remove and release the item at index, preserving order. Traps if out of bounds.
+export fn remove[T](mut items: List[T], index: Nat) {
+  runtime.remove(mut items, index)
+}
+
 export fn contains[T, K](items: T, key: K) -> Bool {
   runtime.contains(items, key)
 }

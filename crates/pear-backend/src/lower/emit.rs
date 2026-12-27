@@ -45,7 +45,11 @@ enum Called {
 /// Only checked private operations with owned returns. Fallible entries
 /// must produce a fresh Result, never a view into an argument.
 fn direct_primitive(name: &str) -> Option<(&'static str, &'static str)> {
-    Some(match name.strip_prefix("pear.runtime.")? {
+    let name = name.strip_prefix("pear.runtime.")?;
+    if let Some((_, operation)) = pear_runtime::ui_primitive(name) {
+        return Some(("pear_ui_op", operation));
+    }
+    Some(match name {
         "json.doc_field" => ("pear_json_lookup", "PEAR_JSON_FIELD"),
         "json.doc_item" => ("pear_json_lookup", "PEAR_JSON_ITEM"),
         "json.doc_root" => ("pear_json_lookup", "PEAR_JSON_ROOT"),
@@ -67,6 +71,7 @@ fn direct_primitive(name: &str) -> Option<(&'static str, &'static str)> {
         "data.put" => ("pear_data_op", "PEAR_DATA_PUT"),
         "data.contains" => ("pear_data_op", "PEAR_DATA_CONTAINS"),
         "data.append" => ("pear_data_op", "PEAR_DATA_APPEND"),
+        "data.remove" => ("pear_data_op", "PEAR_DATA_REMOVE"),
         "data.text" => ("pear_data_op", "PEAR_DATA_TEXT"),
         "data.slice_bytes" => ("pear_data_op", "PEAR_DATA_SLICE_BYTES"),
         "data.packed_ints_get" => ("pear_data_op", "PEAR_DATA_PACKED_INT"),
@@ -286,6 +291,7 @@ fn remove_unused_frames(declarations: &mut String, code: &mut String, scopes: &[
 
 fn free_expr(expression: &Expr, bound: &BTreeSet<String>, free: &mut BTreeSet<String>) {
     match &expression.kind {
+        ExprKind::ViewBlock(body) => free_block(body, &mut bound.clone(), free),
         ExprKind::Name(name) => {
             if !bound.contains(name) {
                 free.insert(name.clone());
@@ -425,6 +431,27 @@ fn free_block(block: &Block, bound: &mut BTreeSet<String>, free: &mut BTreeSet<S
                 free_block(body, &mut bound.clone(), free);
             }
             StmtKind::Scope(body) => free_block(body, &mut bound.clone(), free),
+            StmtKind::Widget { call, children } => {
+                free_expr(call, bound, free);
+                free_block(children, &mut bound.clone(), free);
+            }
+            StmtKind::ViewFor {
+                item,
+                index,
+                iterable,
+                key,
+                body,
+                ..
+            } => {
+                free_expr(iterable, bound, free);
+                let mut bound = bound.clone();
+                bound.insert(item.clone());
+                bound.extend(index.iter().cloned());
+                if let Some(key) = key {
+                    free_expr(key, &bound, free);
+                }
+                free_block(body, &mut bound, free);
+            }
             _ => {}
         }
     }
@@ -1455,6 +1482,9 @@ impl Emitter<'_, '_> {
             return Ok(self.owned(format!("pear_box({})", value.code)));
         }
         match &expression.kind {
+            ExprKind::ViewBlock(_) => Err(error(
+                "internal error: view block reached the backend before lowering",
+            )),
             ExprKind::Literal(literal) => {
                 let ty = self.catalog.checked.types.get(&expression.id).cloned();
                 Ok(self.literal(literal, ty.as_ref()))
@@ -2333,6 +2363,11 @@ impl Emitter<'_, '_> {
 
     fn statement(&mut self, statement: &Stmt, global: bool) -> Result<()> {
         match &statement.kind {
+            StmtKind::View(_) | StmtKind::Widget { .. } | StmtKind::ViewFor { .. } => {
+                return Err(error(
+                    "internal error: view statement reached the backend before lowering",
+                ));
+            }
             StmtKind::Expression(expression) => {
                 if is_place(expression) {
                     self.expr(expression)?;

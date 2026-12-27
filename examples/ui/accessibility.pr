@@ -1,0 +1,45 @@
+import std.testing.{ assert, test }
+import std.ui as ui
+
+view Signup() {
+  var updates = false
+  var message = ""
+  Column(gap: 12) {
+    Heading("Newsletter")
+    Checkbox(mut updates, label: "Send me updates")
+    Button("Save", on_click: fn() {
+      message = if updates { "Updates are on." } else { "Updates are off." }
+    })
+    Status(message)
+  }
+}
+
+// Keep one ui.draw call for the window, so each draw finds the saved state.
+fn redraw(mut window: ui.Ui) {
+  ui.draw(mut window, view { Signup() })
+}
+
+@test("Every control has a name")
+fn names() {
+  var window = try ui.open("Test", headless: true)
+  redraw(mut window)
+  for issue in ui.audit(window) {
+    log(issue.code + ": " + issue.message)
+  }
+  try assert(len(ui.audit(window)) == 0)
+  ui.close(mut window)
+}
+
+@test("Saving reports the choice")
+fn save() {
+  var window = try ui.open("Test", headless: true)
+  redraw(mut window)
+  let updates = ui.find(window, "checkbox", "Send me updates")
+  try assert(updates != 0, "The checkbox was not found")
+  ui.click(mut window, updates)
+  redraw(mut window)
+  ui.click(mut window, ui.find(window, "button", "Save"))
+  redraw(mut window)
+  try assert(ui.find(window, "status", "Updates are on.") != 0)
+  ui.close(mut window)
+}

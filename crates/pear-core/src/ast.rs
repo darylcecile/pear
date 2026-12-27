@@ -162,6 +162,8 @@ pub enum ExprKind {
         body: Block,
         return_type: Option<TypeExpr>,
     },
+    /// UI passed as an argument. View lowering removes this node before checking.
+    ViewBlock(Block),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -271,6 +273,28 @@ pub enum StmtKind {
     Effect(EffectDecl),
     State(StateDecl),
     Model(ModelDecl),
+    /// View lowering turns this declaration into a function before checking.
+    View(ViewDecl),
+    /// A call with a child block. View lowering removes this node before checking.
+    Widget {
+        call: Expr,
+        children: Block,
+    },
+    /// A view loop with `mut`, `at`, or `by`. View lowering removes this node before checking.
+    ViewFor {
+        item: String,
+        index: Option<String>,
+        iterable: Expr,
+        mutable: bool,
+        key: Option<Expr>,
+        body: Block,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViewDecl {
+    pub function: FunctionDecl,
+    pub cached: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -176,6 +176,75 @@ pub(crate) fn desktop(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn ui_host(shared: bool) -> Result<PathBuf> {
+    let name = format!(
+        "libpear_ui_host.{}",
+        if shared {
+            env::consts::DLL_EXTENSION
+        } else {
+            "a"
+        }
+    );
+    let runtime = runtime_dir();
+    let packaged = runtime.join("ui").join(&name);
+    if packaged.is_file() {
+        return Ok(packaged);
+    }
+    // An installed CLI must not silently pick up an unrelated build or a library from cwd.
+    if runtime == Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime") {
+        let exe = io_current_exe()?;
+        let bin = exe.parent().unwrap_or(&exe);
+        let root = env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runtime.join("../target"));
+        for dir in [
+            bin.to_owned(),
+            bin.parent().unwrap_or(bin).to_owned(),
+            root.join("release"),
+            root.join("debug"),
+        ] {
+            let path = dir.join(&name);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    Err(error(format!(
+        "std.ui requires {name}; reinstall the matching toolkit or build `cargo build --release -p pear-ui-host --locked`"
+    )))
+}
+
+fn io_current_exe() -> Result<PathBuf> {
+    std::env::current_exe().map_err(|e| error(format!("cannot locate the Pear executable: {e}")))
+}
+
+pub(crate) fn link_ui(command: &mut Command, host: &Path) {
+    command.arg(host);
+    #[cfg(target_os = "macos")]
+    {
+        command.args(["-lc++", "-lobjc", "-liconv"]);
+        for framework in [
+            "AppKit",
+            "Foundation",
+            "CoreFoundation",
+            "CoreGraphics",
+            "CoreText",
+            "CoreVideo",
+            "Metal",
+            "QuartzCore",
+            "IOSurface",
+            "IOKit",
+            "ApplicationServices",
+            "SystemConfiguration",
+            "Security",
+        ] {
+            command.args(["-framework", framework]);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    command.args(["-lgcc_s", "-lutil", "-lrt"]);
+}
+
 pub(crate) fn compile_wasm(tools: &Toolchain, objects: &[PathBuf], output: &Path) -> Result<()> {
     let root = tools
         .wasi_sysroot

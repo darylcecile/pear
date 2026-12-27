@@ -60,10 +60,22 @@ PearValue *pear_builder_op(PearContext *context, PearBuilderOp operation,
                            size_t count, PearValue *const *args);
 typedef enum PearDataOp {
     PEAR_DATA_GET, PEAR_DATA_PUT, PEAR_DATA_CONTAINS, PEAR_DATA_APPEND,
-    PEAR_DATA_TEXT, PEAR_DATA_SLICE_BYTES, PEAR_DATA_PACKED_INT, PEAR_DATA_PACKED_NAT
+    PEAR_DATA_TEXT, PEAR_DATA_SLICE_BYTES, PEAR_DATA_PACKED_INT, PEAR_DATA_PACKED_NAT, PEAR_DATA_REMOVE
 } PearDataOp;
 PearValue *pear_data_op(PearContext *context, PearDataOp operation,
                         size_t count, PearValue *const *args);
+#define PEAR_UI_OPS(X) \
+    X(open,4) X(close,1) X(next,1) X(pass,1) X(enter,3) X(leave,1) X(slot,2) X(end_slot,1) \
+    X(place,2) X(action,2) X(fired,2) X(fire,2) X(ran,1) X(restore,3) X(keep,3) X(key,1) \
+    X(rows,4) X(reuse,3) X(column,5) X(row,5) X(stack,4) X(scroll,5) X(lazy_column,6) \
+    X(spacer,3) X(divider,3) X(text,4) X(heading,5) X(status,4) X(progress,5) X(button,6) \
+    X(input,9) X(checkbox,5) X(switch_control,5) X(slider,8) X(canvas,7) X(end_canvas,2) \
+    X(rect,8) X(circle,6) X(line,7) X(paint_text,6) X(rgb,4) X(signal,1) X(tree,1) X(audit,1) \
+    X(find,3) X(click,2) X(type_text,3) X(press_key,2) X(screenshot,2) X(root_required,0) X(read_signal,1)
+#define PEAR_UI_ENUM(name,count) PEAR_UI_OP_##name,
+typedef enum { PEAR_UI_OPS(PEAR_UI_ENUM) PEAR_UI_OP_COUNT } PearUiOp;
+#undef PEAR_UI_ENUM
+PearValue *pear_ui_op(PearContext *context, PearUiOp op, size_t count, PearValue *const *args);
 /* Ask the JIT resolver for the direct entry of a compiled function. */
 void *pear_resolve_direct(PearContext *context, const char *name);
 

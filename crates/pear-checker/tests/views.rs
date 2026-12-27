@@ -1,0 +1,259 @@
+use pear_checker::{check, lower_views};
+use pear_core::{
+    SourceFile,
+    ast::*,
+    contracts::{CheckedProgram, ModuleUnit},
+};
+use std::collections::BTreeMap;
+
+fn unit(text: &str) -> ModuleUnit {
+    let source = SourceFile::new("views.pr", text);
+    let program = pear_parser::parse(&source)
+        .unwrap_or_else(|errors| panic!("parse failed for {text}:\n{errors:#?}"));
+    ModuleUnit { source, program }
+}
+
+fn accepts(text: &str) -> CheckedProgram {
+    let result = check(unit(text), BTreeMap::new());
+    assert!(result.is_ok(), "{text}\n{:#?}", result.diagnostics);
+    result
+}
+
+fn rejects(text: &str, code: &str) {
+    let result = check(unit(text), BTreeMap::new());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == code && d.span.file == "views.pr"),
+        "expected {code} for {text}\n{:#?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn todos() {
+    accepts(
+        r#"
+import std.data as data
+import std.ui as ui
+class Todo {
+  var done: Bool = false
+  construct(id: Nat, name: String) {}
+}
+view Todos(mut todos: List[Todo]) {
+  var draft = ""
+  Column(gap: 12) {
+    Heading("My todos")
+    Row(gap: 8) {
+      Input(mut draft, label: "New todo", hint: "What next?")
+      Button("Add", on_click: fn() {
+        let id = len(todos)
+        data.append(mut todos, Todo(id, draft))
+        draft = ""
+      })
+    }
+    for todo at i in mut todos by todo.id {
+      Row(gap: 8) {
+        Checkbox(mut todo.done, label: todo.name)
+        Button("Remove", on_click: fn() { data.remove(mut todos, i) })
+      }
+    }
+    if len(todos) == 0 { Text("All done!") }
+  }
+}
+var todos: List[Todo] = []
+try ui.run("Todos", view { Todos(mut todos) })
+"#,
+    );
+}
+
+#[test]
+fn slots_and_actions_are_scoped_and_forwardable() {
+    accepts(
+        r#"
+view Card(title: String, content: View, footer: View) {
+  Column() { Heading(title)
+    content()
+    footer()
+  }
+}
+view Stepper(mut value: Nat, on_limit: Action) {
+  Button("+", on_click: fn() {
+    if value == 10 { on_limit() } else { value += 1 }
+  })
+}
+view Wrapper(mut n: Nat, done: Action, content: View) {
+  Card("Number", content: content, footer: view {
+    Stepper(mut n, on_limit: done)
+  })
+}
+view App() {
+  var n = 0
+  Wrapper(mut n, done: fn() { n = 0 }) {
+    Text(n.to_string())
+  }
+}
+"#,
+    );
+    for text in [
+        "view Bad(content: View) { let saved = content }",
+        "view Bad(on_click: Action) { on_click() }",
+        "view Bad(content: View) { Button(\"x\", on_click: fn() { content() }) }",
+        "view Bad() { Text(\"x\") { Text(\"wrong\") } }",
+        "view Bad() { Button(\"x\", on_click: view {}) }",
+    ] {
+        rejects(text, "P614");
+    }
+}
+
+#[test]
+fn borrows_are_checked_by_the_ordinary_checker() {
+    let pair = "view Pair(mut a: String, mut b: String) { Input(mut a, label: \"A\")\nInput(mut b, label: \"B\") }\n";
+    accepts(&format!(
+        "{pair}view App(mut a: String, mut b: String) {{ Pair(mut a, mut b) }}"
+    ));
+    rejects(
+        &format!("{pair}view App(mut s: String) {{ Pair(mut s, mut s) }}"),
+        "P204",
+    );
+    rejects(
+        "view App(mut s: String) { Input(s, label: \"Name\") }",
+        "P202",
+    );
+    rejects(
+        "view App(s: String) { Input(mut s, label: \"Name\") }",
+        "P202",
+    );
+}
+
+#[test]
+fn build_is_pure_but_actions_can_change_values() {
+    accepts(
+        "view App(mut count: Nat) { if true { var tmp = 0\ntmp += 1 }\nButton(\"+\", on_click: fn() { count += 1 }) }",
+    );
+    for text in [
+        "view App(mut n: Nat) { n += 1 }",
+        "view App() { var n = 0\nn += 1 }",
+        "var n = 0\nview App() { n += 1 }",
+        "var n = 0\nfn change() { n += 1 }\nfn indirect() { change() }\nview App() { indirect() }",
+        "fn change(mut n: Nat) { n += 1 }\nview App(mut n: Nat) { change(mut n) }",
+        "import std.data as data\nview App(mut xs: List[Nat]) { for x at i in mut xs { data.remove(mut xs, i) } }",
+    ] {
+        rejects(text, "P610");
+    }
+}
+
+#[test]
+fn effect_declarations_apply_to_actions_only() {
+    let effect = "effect Report { fn report() }\nfn note() { Report.report() }\n";
+    accepts(&format!(
+        "{effect}view App() uses Report {{ Button(\"+\", on_click: fn() {{ note() }}) }}"
+    ));
+    rejects(
+        &format!("{effect}view App() uses Report {{ note() }}"),
+        "P610",
+    );
+    rejects(
+        &format!("{effect}view App() {{ Button(\"+\", on_click: fn() {{ note() }}) }}"),
+        "P619",
+    );
+}
+
+#[test]
+fn state_survives_early_exits_and_cannot_escape() {
+    let result = accepts(
+        r#"
+view App(mut items: List[Nat]) {
+  var count = 0
+  for item at i in mut items by item {
+    if item == 0 { continue }
+    if i > 8 { break }
+    Button("+", on_click: fn() { count += 1
+      if count == 5 { return }
+    })
+  }
+  var name = ""
+  Input(mut name, label: "Name")
+}
+"#,
+    );
+    assert!(result.symbols.values().any(|v| v == "std.ui.keep"));
+    rejects(
+        "view App() { var n = 1\nButton(\"+\", on_click: fn() { let n = 3\nreturn }) }",
+        "P613",
+    );
+    rejects(
+        "view App() { var n = 1\nButton(\"+\", on_click: fn() { n = try Ok(2) }) }",
+        "P615",
+    );
+}
+
+#[test]
+fn lazy_rows_cached_views_and_manual_roots() {
+    let result = accepts(
+        r#"
+import std.ui as kit
+cached view Label(n: Nat) { Text(n.to_string()) }
+view App(nums: List[Nat]) {
+  LazyColumn(row_height: 24) {
+    for n in nums by n { Label(n) }
+  }
+}
+var window = try kit.test(view { App([1,2,3]) })
+kit.draw(mut window, view { App([4,5]) })
+kit.close(mut window)
+"#,
+    );
+    for name in ["std.ui.rows", "std.ui.reuse", "std.ui.pass"] {
+        assert!(result.symbols.values().any(|v| v == name));
+    }
+    rejects("cached view Bad(mut n: Nat) {}", "P612");
+    rejects("cached view Bad(on_click: Action) {}", "P612");
+    rejects(
+        "view Bad() { LazyColumn(row_height: 24) { Text(\"no loop\") } }",
+        "P616",
+    );
+}
+
+#[test]
+fn imports_recursion_and_local_names() {
+    let entry =
+        unit("import widgets as w\nfn Text(n: Nat) {}\nview App() { Text(1)\nw.Card[Nat](1, 0) }");
+    let widget = unit(
+        "module widgets\nexport view Card[T](n: T, depth: Nat) { if depth > 0 { Card(n, depth - 1) }\nText(\"done\") }",
+    );
+    let result = check(entry, BTreeMap::from([("widgets".into(), widget)]));
+    assert!(result.is_ok(), "{:#?}", result.diagnostics);
+    assert!(result.symbols.values().any(|s| s == "__main__.Text"));
+    assert!(result.symbols.values().any(|s| s == "std.ui.Text"));
+}
+
+#[test]
+fn lowering_is_idempotent_and_hidden_operations_are_not_callable() {
+    for text in [
+        "fn view(x: Nat) -> Nat { x }\nlet n = view(2)",
+        "view App() { Text(\"ok\") }",
+    ] {
+        let mut entry = unit(text);
+        let mut modules = BTreeMap::new();
+        let original = entry.clone();
+        lower_views(&mut entry, &mut modules).unwrap();
+        if text.starts_with("fn") {
+            assert_eq!(entry, original);
+            assert!(modules.is_empty());
+        }
+        assert!(
+            !entry
+                .program
+                .statements
+                .iter()
+                .any(|s| matches!(s.kind, StmtKind::View(_)))
+        );
+        let lowered = entry.clone();
+        lower_views(&mut entry, &mut modules).unwrap();
+        assert_eq!(lowered, entry);
+    }
+    rejects("import std.ui as gui\nlet leak = gui.restore", "P618");
+    rejects("view App() {}\nlet raw = App", "P618");
+}

@@ -1,0 +1,42 @@
+import std.data as data
+import std.ui as ui
+import std.ui.{ Style, theme }
+
+class Todo {
+  var done: Bool = false
+
+  construct(id: Nat, name: String) {}
+}
+
+let page = Style(padding: 24)
+let danger = Style(background: theme.danger, color: theme.on_danger)
+
+view Todos(mut todos: List[Todo], mut next_id: Nat) {
+  var draft = ""
+  Column(gap: 12, style: page) {
+    Heading("My todos")
+    Row(gap: 8) {
+      Input(mut draft, label: "New todo", hint: "What next?")
+      Button("Add", disabled: draft == "", on_click: fn() {
+        data.append(mut todos, Todo(next_id, draft))
+        next_id += 1
+        draft = ""
+      })
+    }
+    for todo at i in mut todos by todo.id {
+      Row(gap: 8) {
+        Checkbox(mut todo.done, label: todo.name)
+        Button("Remove " + todo.name, style: danger, on_click: fn() {
+          data.remove(mut todos, i)
+        })
+      }
+    }
+    if len(todos) == 0 {
+      Status("All done!")
+    }
+  }
+}
+
+var todos: List[Todo] = []
+var next_id = 0
+try ui.run("Todos", view { Todos(mut todos, mut next_id) })

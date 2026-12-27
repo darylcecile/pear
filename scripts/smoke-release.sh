@@ -59,6 +59,18 @@ cp "$toolkit/share/pear/runtime/"*.{c,h,inc} "$legacy/share/pear/runtime/"
 ln -s "$legacy/bin/pear" "$work/pear"
 "$work/pear" run fib.pr > "$work/legacy-fib.txt"
 grep -qx '55' "$work/legacy-fib.txt"
+cat > headless.pr <<'EOF'
+import std.ui as ui
+view Welcome() { Heading("Welcome") }
+var window = try ui.test(view { Welcome() })
+log(ui.find(window, "heading", "Welcome") != 0)
+ui.close(mut window)
+EOF
+"$pear" run headless.pr > "$work/headless-jit.txt"
+"$pear" compile headless.pr --target native -o ./headless
+./headless > "$work/headless-native.txt"
+grep -qx 'true' "$work/headless-jit.txt"
+grep -qx 'true' "$work/headless-native.txt"
 printf 'import std.desktop as desk\nlog("desktop")\n' > desktop.pr
 if "$work/pear" run desktop.pr > "$work/legacy-desktop.txt" 2>&1; then
   echo "Expected the older toolkit to reject desktop programs" >&2

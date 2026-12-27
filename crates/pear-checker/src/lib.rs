@@ -9,9 +9,11 @@ mod ownership;
 mod refinement;
 mod resolver;
 mod statements;
+mod views;
 
 pub use macros::{expand_macros, is_test};
 pub use resolver::{load_modules, standard_module, standard_module_names};
+pub use views::lower_views;
 
 use pear_core::{
     Diagnostic, Severity, Span,
@@ -100,6 +102,7 @@ struct Checker {
     contextual_literals: BTreeSet<NodeId>,
     trusted_modules: BTreeSet<String>,
     prelude_exports: BTreeMap<String, String>,
+    has_ui: bool,
 }
 
 pub fn check(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>) -> CheckedProgram {
@@ -218,13 +221,26 @@ impl Checker {
             contextual_literals: BTreeSet::new(),
             trusted_modules,
             prelude_exports: BTreeMap::new(),
+            has_ui: false,
         }
     }
 
     fn run(mut self) -> CheckedProgram {
-        if let Err(diagnostics) = expand_macros(&mut self.result.entry, &mut self.result.modules) {
+        if let Err(diagnostics) = expand_macros(&mut self.result.entry, &mut self.result.modules)
+            .and_then(|()| lower_views(&mut self.result.entry, &mut self.result.modules))
+        {
             self.result.diagnostics = diagnostics;
             return self.result;
+        }
+        self.has_ui = self.result.modules.contains_key("std.ui");
+        if self.has_ui && !self.trusted_modules.contains("std.ui") {
+            self.trusted_modules.extend(
+                self.result
+                    .modules
+                    .iter()
+                    .filter(|(_, unit)| resolver::trusted_standard(unit))
+                    .map(|(name, _)| name.clone()),
+            );
         }
         let mut units = self.result.modules.clone();
         let entry_name = module_name(&self.result.entry);
@@ -300,6 +316,9 @@ impl Checker {
         }
         self.emit = true;
         self.check_units(&units);
+        if self.has_ui {
+            views::check_purity(&mut self, &units);
+        }
         self.populate_linear_types();
         self.result.state_fields = self.state_fields.clone();
         self.result.fields = self
@@ -389,6 +408,9 @@ impl Checker {
     }
 
     fn symbol(&mut self, expression: &Expr, name: String) {
+        if self.has_ui && self.emit {
+            views::check_access(self, expression, &name);
+        }
         self.result.symbols.insert(expression.id, name);
     }
 

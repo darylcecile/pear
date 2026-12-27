@@ -1,0 +1,63 @@
+//! What the tree asks the renderer to draw. Coordinates are physical pixels, back to front.
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Straight-alpha sRGB, each channel from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rgba(pub [f32; 4]);
+
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    pub width: u32,
+    pub height: u32,
+    pub background: Rgba,
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    /// Pixels outside this rectangle are not drawn.
+    pub clip: Rect,
+    pub shape: Shape,
+}
+
+#[derive(Clone, Debug)]
+pub enum Shape {
+    Quad {
+        rect: Rect,
+        radius: f32,
+        fill: Rgba,
+        border: f32,
+        border_color: Rgba,
+    },
+    Shadow {
+        rect: Rect,
+        radius: f32,
+        blur: f32,
+        color: Rgba,
+    },
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        width: f32,
+        color: Rgba,
+    },
+    Glyphs(GlyphRun),
+}
+
+#[derive(Clone, Debug)]
+pub struct GlyphRun {
+    pub font: parley::FontData,
+    pub size: f32,
+    pub coords: Arc<[i16]>,
+    pub color: Rgba,
+    /// Glyph id and baseline origin.
+    pub glyphs: Arc<[(u32, [f32; 2])]>,
+}

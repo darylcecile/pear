@@ -27,6 +27,10 @@ impl Checker {
 
     fn check_expression(&mut self, expression: &Expr) -> Type {
         let ty = match &expression.kind {
+            ExprKind::ViewBlock(_) => {
+                self.error("P699", "Internal error: view block reached checking before lowering.", &expression.span);
+                Type::Unknown
+            }
             ExprKind::Literal(literal) => match literal {
                 Literal::Unit => Type::Unit,
                 Literal::Bool(_) => Type::Bool,

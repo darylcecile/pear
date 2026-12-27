@@ -3032,6 +3032,18 @@ PearValue *pear_data_op(PearContext *c, PearDataOp op, size_t count, PearValue *
         PearValue *item = pear_clone(c, args[1]);
         return item && append_owned(c, args[0], item) ? primitive_value(c, pear_unit()) : NULL;
     }
+    if (op == PEAR_DATA_REMOVE) {
+        PearValue *list = args[0];
+        size_t i;
+        if (!mutable(c, list) || !require(c, list, PEAR_LIST) ||
+            !numeric_index(c, args[1], list->as.sequence.count, &i)) return NULL;
+        PearValue **items = list->as.sequence.items, *removed = items[i];
+        size_t last = --list->as.sequence.count;
+        memmove(items + i, items + i + 1, (last - i) * sizeof(*items));
+        items[last] = NULL;
+        pear_drop(c, removed);
+        return primitive_value(c, pear_unit());
+    }
     if (op == PEAR_DATA_CONTAINS) return primitive_value(c, pear_binary(c, "in", args[1], args[0]));
     if (op == PEAR_DATA_GET) {
         if (!require(c, args[0], PEAR_MAP)) return NULL;
@@ -3051,6 +3063,7 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
     if (!strcmp(op, "put")) return pear_data_op(c, PEAR_DATA_PUT, count, args);
     if (!strcmp(op, "contains")) return pear_data_op(c, PEAR_DATA_CONTAINS, count, args);
     if (!strcmp(op, "append")) return pear_data_op(c, PEAR_DATA_APPEND, count, args);
+    if (!strcmp(op, "remove")) return pear_data_op(c, PEAR_DATA_REMOVE, count, args);
     if (!strcmp(op, "text")) return pear_data_op(c, PEAR_DATA_TEXT, count, args);
     if (!strcmp(op, "slice_bytes")) return pear_data_op(c, PEAR_DATA_SLICE_BYTES, count, args);
     if (!strcmp(op, "list") || !strcmp(op, "map") || !strcmp(op, "set")) {

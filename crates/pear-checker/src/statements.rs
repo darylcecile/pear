@@ -448,6 +448,9 @@ impl Checker {
             StmtKind::Class(class) => self.check_class(class, &statement.span),
             StmtKind::State(state) => self.check_state(state, &statement.span),
             StmtKind::Model(model) => self.check_model(model, &statement.span),
+            StmtKind::Widget { .. } | StmtKind::ViewFor { .. } | StmtKind::View(_) => {
+                self.error("P699", "Internal error: view statement reached checking before lowering.", &statement.span);
+            }
             StmtKind::Import(_)
             | StmtKind::Function(_)
             | StmtKind::TypePrototype { .. }

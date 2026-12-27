@@ -1,0 +1,56 @@
+import std.ui as ui
+import std.ui.{ Painter, Style, theme }
+
+let card = Style(padding: 16, background: theme.surface, border: 1.0, border_color: theme.border, radius: 12)
+
+// Level 1: combine widgets. The caller supplies the content.
+view Card(title: String, content: View) {
+  Column(gap: 12, style: card) {
+    Heading(title, level: 2)
+    content()
+  }
+}
+
+// Level 2: change the caller's value and report an event.
+view Stepper(mut value: Nat, label: String, limit: Nat, on_limit: Action) {
+  Row(gap: 8) {
+    Button("Fewer " + label, disabled: value == 0, on_click: fn() {
+      value -= 1
+    })
+    Text(value.to_string())
+    Button("More " + label, disabled: value >= limit, on_click: fn() {
+      value += 1
+      if value == limit {
+        on_limit()
+      }
+    })
+  }
+}
+
+// Level 3: draw the pixels. The label names the drawing for a screen reader.
+view Meter(level: Float, label: String) {
+  Canvas(width: 200, height: 16, label: label, draw: fn(mut p: Painter) {
+    p.rect(0, 0, 200, 16, theme.track, radius: 8)
+    p.rect(0, 0, 200.0 * level, 16, theme.accent, radius: 8)
+  })
+}
+
+view Basket() {
+  var pears = 0
+  var ripeness = 0.5
+  var message = ""
+  Column(gap: 16, style: Style(padding: 24)) {
+    Card("Basket") {
+      Stepper(mut pears, "pears", limit: 6, on_limit: fn() {
+        message = "The basket is full."
+      })
+      Status(message)
+    }
+    Card("Ripeness") {
+      Slider(mut ripeness, label: "Ripeness")
+      Meter(ripeness, "Ripeness meter")
+    }
+  }
+}
+
+try ui.run("Basket", view { Basket() })

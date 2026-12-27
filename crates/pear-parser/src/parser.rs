@@ -11,6 +11,15 @@ pub(crate) struct Layout {
     pub opens: BTreeSet<usize>,
     pub closes: BTreeSet<usize>,
     pub tight_after: BTreeSet<usize>,
+    pub space_after: BTreeSet<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Region {
+    Code,
+    View,
+    Action,
+    Condition,
 }
 
 pub(crate) struct Parser<'a> {
@@ -21,6 +30,7 @@ pub(crate) struct Parser<'a> {
     layout: Layout,
     annotations: Vec<Annotation>,
     in_template: bool,
+    region: Region,
 }
 
 impl<'a> Parser<'a> {
@@ -29,6 +39,7 @@ impl<'a> Parser<'a> {
             source,
             annotations: vec![],
             in_template: false,
+            region: Region::Code,
             tokens: tokens
                 .iter()
                 .filter_map(|token| match token.kind {
@@ -84,6 +95,8 @@ impl<'a> Parser<'a> {
     fn expect(&mut self, text: &str) -> Result<Token> {
         if self.is(text) {
             Ok(self.bump())
+        } else if self.is("{") && self.at > 0 && self.tokens[self.at - 1].text == ")" {
+            Err(self.child_position_error())
         } else {
             Err(self.error(format!("Expected {text}.")))
         }
@@ -130,6 +143,8 @@ impl<'a> Parser<'a> {
         if self.end() || self.is("}") || self.is(";") || self.token().kind == Kind::Newline {
             self.separators();
             Ok(())
+        } else if self.is("{") && self.at > 0 && self.tokens[self.at - 1].text == ")" {
+            Err(self.child_position_error())
         } else if self.at > 0 && self.tokens[self.at - 1].text == "}" {
             Ok(())
         } else {
@@ -203,6 +218,9 @@ impl<'a> Parser<'a> {
                     if !annotations.is_empty() {
                         let (kind, name) = match &statement.kind {
                             StmtKind::Function(f) => (AnnotationTarget::Function, &f.name),
+                            StmtKind::View(view) => {
+                                (AnnotationTarget::Function, &view.function.name)
+                            }
                             StmtKind::Class(c) => (AnnotationTarget::Class, &c.name),
                             _ => return Err(self.error("Annotate a function or class.")),
                         };
@@ -422,11 +440,87 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn in_region<T>(
+        &mut self,
+        region: Region,
+        parse: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let saved = std::mem::replace(&mut self.region, region);
+        let result = parse(self);
+        self.region = saved;
+        result
+    }
+
+    fn view_block(&mut self) -> Result<Block> {
+        if matches!(self.region, Region::Action | Region::Condition) {
+            return Err(self.child_position_error());
+        }
+        self.in_region(Region::View, Self::block)
+    }
+
+    fn child_position_error(&self) -> Diagnostic {
+        self.error("Put the call and its child block in a separate statement inside a view, not in an action or condition.")
+    }
+
+    fn call_statement(&mut self, value: Expr) -> Result<StmtKind> {
+        if self.is("{") && matches!(value.kind, ExprKind::Call { .. }) {
+            if self.region != Region::View {
+                return Err(self.child_position_error());
+            }
+            Ok(StmtKind::Widget {
+                call: value,
+                children: self.block()?,
+            })
+        } else {
+            Ok(StmtKind::Expression(value))
+        }
+    }
+
+    fn begins_view_decl(&self) -> bool {
+        let at = self.at + usize::from(self.is("cached"));
+        self.tokens.get(at).is_some_and(|t| t.text == "view")
+            && self
+                .tokens
+                .get(at + 1)
+                .is_some_and(|t| t.kind == Kind::Word && !reserved(&t.text))
+            && self
+                .tokens
+                .get(at + 2)
+                .is_some_and(|t| matches!(t.text.as_str(), "(" | "["))
+    }
+
     fn statement(&mut self) -> Result<Stmt> {
         self.begin_item();
         let start = self.token().span.clone();
         let exported = self.eat("export");
         let kind = match self.token().text.as_str() {
+            "view" | "cached" if self.begins_view_decl() => {
+                let cached = self.eat("cached");
+                self.expect("view")?;
+                let name_start = self.token().span.clone();
+                let name = self.name()?;
+                let type_parameters = self.type_parameters()?;
+                let parameters = self.parameters()?;
+                if self.is("->") {
+                    return Err(self.error("Views build UI; remove the return type."));
+                }
+                let uses = self.uses_clause()?;
+                let body = Some(self.view_block()?);
+                StmtKind::View(ViewDecl {
+                    function: FunctionDecl {
+                        name,
+                        parameters,
+                        type_parameters,
+                        uses,
+                        body,
+                        exported,
+                        return_type: None,
+                        fails: vec![],
+                        span: self.span_from(&name_start),
+                    },
+                    cached,
+                })
+            }
             "fn" if exported
                 || !self
                     .tokens
@@ -517,9 +611,8 @@ impl<'a> Parser<'a> {
                 StmtKind::State(self.state(exported)?)
             }
             _ if exported => {
-                return Err(
-                    self.error("Export a function, type, class, prototype, effect, or state.")
-                );
+                return Err(self
+                    .error("Export a function, view, type, class, prototype, effect, or state."));
             }
             "model" => {
                 self.bump();
@@ -606,7 +699,7 @@ impl<'a> Parser<'a> {
             }
             "repeat" | "while" => {
                 let keyword = self.bump().text;
-                let condition = self.expr(0)?;
+                let condition = self.before_block_expr()?;
                 let body = self.block()?;
                 if keyword == "repeat" {
                     StmtKind::Repeat {
@@ -619,13 +712,47 @@ impl<'a> Parser<'a> {
             }
             "for" => {
                 self.bump();
+                let item_at = self.at;
                 let pattern = self.pattern()?;
+                let item_is_name =
+                    self.at == item_at + 1 && matches!(pattern.kind, PatternKind::Name(_));
+                let index = self.eat("at").then(|| self.name()).transpose()?;
                 self.expect("in")?;
-                let iterable = self.expr(0)?;
-                StmtKind::For {
-                    pattern,
-                    iterable,
-                    body: self.block()?,
+                let mutable = self.eat("mut");
+                let iterable = self.before_block_expr()?;
+                let key = if self.eat("by") {
+                    self.layout
+                        .space_after
+                        .insert(self.tokens[self.at - 1].span.end.offset);
+                    Some(self.before_block_expr()?)
+                } else {
+                    None
+                };
+                if mutable || index.is_some() || key.is_some() {
+                    if self.region != Region::View {
+                        return Err(self.error("Use `at`, `mut`, or `by` in a view loop only."));
+                    }
+                    if !item_is_name {
+                        return Err(Diagnostic::error(
+                            "P002",
+                            "Use a single item name in a view loop.",
+                            pattern.span,
+                        ));
+                    }
+                    StmtKind::ViewFor {
+                        item: self.tokens[item_at].text.clone(),
+                        index,
+                        mutable,
+                        iterable,
+                        key,
+                        body: self.block()?,
+                    }
+                } else {
+                    StmtKind::For {
+                        pattern,
+                        iterable,
+                        body: self.block()?,
+                    }
                 }
             }
             "break" => {
@@ -645,7 +772,7 @@ impl<'a> Parser<'a> {
                 let effect = self.qualified_name()?;
                 self.expect("=")?;
                 self.lines();
-                let provider = self.expr(0)?;
+                let provider = self.before_block_expr()?;
                 StmtKind::Provide {
                     effect,
                     provider,
@@ -670,7 +797,7 @@ impl<'a> Parser<'a> {
                         operator,
                     }
                 } else {
-                    StmtKind::Expression(target)
+                    self.call_statement(target)?
                 }
             }
         };
@@ -845,17 +972,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let mut uses = vec![];
+        let uses = self.uses_clause()?;
         let mut fails = vec![];
-        if self.eat("uses") {
-            loop {
-                self.lines();
-                uses.push(self.qualified_name()?);
-                if !self.eat(",") {
-                    break;
-                }
-            }
-        }
         if self.eat("fails") {
             loop {
                 fails.push(self.type_expr(false)?);
@@ -867,7 +985,7 @@ impl<'a> Parser<'a> {
         let saved = self.at;
         self.lines();
         let body = if self.is("{") {
-            Some(self.block()?)
+            Some(self.in_region(Region::Code, Self::block)?)
         } else {
             self.at = saved;
             None
@@ -883,6 +1001,20 @@ impl<'a> Parser<'a> {
             type_parameters,
             span: self.span_from(&start),
         })
+    }
+
+    fn uses_clause(&mut self) -> Result<Vec<String>> {
+        let mut uses = vec![];
+        if self.eat("uses") {
+            loop {
+                self.lines();
+                uses.push(self.qualified_name()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        Ok(uses)
     }
 
     fn class(&mut self, exported: bool) -> Result<ClassDecl> {
@@ -1012,7 +1144,7 @@ impl<'a> Parser<'a> {
                 vec![]
             };
             let guard = if self.eat("if") {
-                Some(self.expr(0)?)
+                Some(self.in_region(Region::Condition, |p| p.expr(0))?)
             } else {
                 None
             };
@@ -1075,7 +1207,7 @@ impl<'a> Parser<'a> {
     }
 
     fn if_parts(&mut self) -> Result<(Expr, Block, Option<Block>)> {
-        let condition = self.expr(0)?;
+        let condition = self.before_block_expr()?;
         let then_block = self.block()?;
         let saved = self.at;
         self.lines();
@@ -1202,11 +1334,17 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self, minimum: u8) -> Result<Expr> {
-        self.nested(|parser| parser.expression(minimum))
+        self.nested(|parser| parser.expression(minimum, false))
     }
 
-    fn expression(&mut self, minimum: u8) -> Result<Expr> {
-        let mut left = self.prefix()?;
+    // `if view { ... }` uses the existing identifier as its condition. The
+    // brace is a delimiter here but not inside an argument or parentheses.
+    fn before_block_expr(&mut self) -> Result<Expr> {
+        self.in_region(Region::Condition, |p| p.nested(|p| p.expression(0, true)))
+    }
+
+    fn expression(&mut self, minimum: u8, before_block: bool) -> Result<Expr> {
+        let mut left = self.prefix(before_block)?;
         let mut comparison = false;
         let mut operations = 0;
         loop {
@@ -1238,11 +1376,12 @@ impl<'a> Parser<'a> {
                 );
             }
             self.lines();
-            let right = self.expr(if right_associative {
+            let minimum = if right_associative {
                 precedence
             } else {
                 precedence + 1
-            })?;
+            };
+            let right = self.nested(|p| p.expression(minimum, before_block))?;
             let span = Span {
                 end: right.span.end,
                 ..left.span.clone()
@@ -1285,13 +1424,13 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    fn prefix(&mut self) -> Result<Expr> {
+    fn prefix(&mut self, before_block: bool) -> Result<Expr> {
         let start = self.token().span.clone();
         let kind = match self.token().text.as_str() {
             "try" | "spawn" | "await" => {
                 let keyword = self.bump().text;
                 self.lines();
-                let operand = Box::new(self.expr(9)?);
+                let operand = Box::new(self.nested(|p| p.expression(9, before_block))?);
                 match keyword.as_str() {
                     "try" => ExprKind::Try(operand),
                     "spawn" => ExprKind::Spawn(operand),
@@ -1324,10 +1463,16 @@ impl<'a> Parser<'a> {
                     } else {
                         operator.text
                     },
-                    operand: Box::new(self.expr(minimum)?),
+                    operand: Box::new(self.nested(|p| p.expression(minimum, before_block))?),
                 }
             }
             "true" | "false" => ExprKind::Literal(self.literal()?),
+            "view"
+                if !before_block && self.tokens.get(self.at + 1).is_some_and(|t| t.text == "{") =>
+            {
+                self.bump();
+                ExprKind::ViewBlock(self.view_block()?)
+            }
             "fn" => {
                 self.bump();
                 let parameters = self.parameters()?;
@@ -1339,7 +1484,14 @@ impl<'a> Parser<'a> {
                 ExprKind::Lambda {
                     parameters,
                     return_type,
-                    body: self.block()?,
+                    body: self.in_region(
+                        if self.region == Region::Code {
+                            Region::Code
+                        } else {
+                            Region::Action
+                        },
+                        Self::block,
+                    )?,
                 }
             }
             "if" => {
@@ -1353,7 +1505,7 @@ impl<'a> Parser<'a> {
             }
             "match" => {
                 self.bump();
-                let value = self.expr(0)?;
+                let value = self.before_block_expr()?;
                 self.lines();
                 self.open()?;
                 self.separators();
@@ -1363,7 +1515,7 @@ impl<'a> Parser<'a> {
                     let start = self.token().span.clone();
                     let pattern = self.pattern()?;
                     let guard = if self.eat("if") {
-                        Some(self.expr(0)?)
+                        Some(self.in_region(Region::Condition, |p| p.expr(0))?)
                     } else {
                         None
                     };
@@ -1373,9 +1525,11 @@ impl<'a> Parser<'a> {
                         self.block()?
                     } else {
                         let value = self.expr(0)?;
-                        let span = value.span.clone();
+                        let start = value.span.clone();
+                        let kind = self.call_statement(value)?;
+                        let span = self.span_from(&start);
                         Block {
-                            statements: vec![Stmt::new(StmtKind::Expression(value), span.clone())],
+                            statements: vec![Stmt::new(kind, span.clone())],
                             span,
                         }
                     };
@@ -1437,11 +1591,21 @@ impl<'a> Parser<'a> {
                 ExprKind::Set(self.expressions("}")?)
             }
             "{" => {
+                let detached_call = self.at > 0
+                    && self.tokens[..self.at]
+                        .iter()
+                        .rev()
+                        .skip_while(|t| t.kind == Kind::Newline)
+                        .next()
+                        .is_some_and(|t| t.text == ")" || t.text == "}");
                 self.bump();
                 self.lines();
                 let mut entries = vec![];
                 while !self.is("}") {
                     let key = self.expr(0)?;
+                    if detached_call && !self.is(":") && matches!(key.kind, ExprKind::Call { .. }) {
+                        return Err(self.error("Put the opening brace of a child block on the same line as its call, inside a view. For a map, use key: value."));
+                    }
                     self.expect(":")?;
                     self.lines();
                     entries.push((key, self.expr(0)?));

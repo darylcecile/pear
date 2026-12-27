@@ -1,0 +1,23 @@
+[package]
+name = "pear-ui-host"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.96"
+description = "Native window, layout, text, drawing and accessibility for Pear UI."
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+accesskit = "0.25"
+accesskit_winit = "0.34.3"
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+mundy = { version = "0.2.3", default-features = false, features = ["async-io", "callback", "color-scheme", "contrast", "reduced-motion"] }
+parley = "0.14"
+png = "0.18"
+pollster = "1.0"
+swash = "0.2.11"
+taffy = "0.17"
+wgpu = "31"
+winit = "0.30"

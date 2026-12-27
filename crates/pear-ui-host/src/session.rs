@@ -1,0 +1,639 @@
+//! Update and build passes, identity, slots, reuse and input validation.
+#![forbid(unsafe_code)]
+
+use crate::model::{Event, EventKind, Frame, Id, Kind, NodeSpec, Paint};
+use crate::window::Window;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) type Result<T> = std::result::Result<T, String>;
+pub(crate) const MAX_TEXT: usize = 1 << 20;
+pub(crate) const MAX_PAINT: usize = 100_000;
+const MAX_FRAME_TEXT: usize = 16 << 20;
+const MAX_NODES: usize = 65_536;
+const MAX_SCOPES: usize = MAX_NODES * 2;
+const MAX_DEPTH: usize = 128;
+
+// Also distinguish handles from different windows. Never wrap, even on exhaustion.
+fn fresh() -> Result<Id> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| "UI identity space exhausted".into())
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum Identity {
+    Scope(Id, u64, u64),
+    Slot(Id, u64),
+    Node(Id, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    Done = 0,
+    Update = 1,
+    Build = 2,
+}
+
+// Each scope is a slice of this flat log. Replaying the slice remaps node
+// indices and keeps even empty descendants alive without walking a call tree.
+#[derive(Clone, Copy)]
+enum Op {
+    Enter(Id, Option<Id>),
+    Leave,
+    Place(Id),
+    Node(Id, Id),
+}
+
+#[derive(Default)]
+struct Retained {
+    ops: Vec<Op>,
+    scopes: HashMap<Id, Range<usize>>,
+    nodes: HashMap<Id, NodeSpec>,
+}
+
+struct Scope {
+    id: Id,
+    slot: Option<Id>,
+    reused: bool,
+}
+
+#[derive(Default)]
+struct Draft {
+    stack: Vec<Scope>,
+    log: Retained,
+    // Only closed, unplaced slots appear here. A slot handle is fresh
+    // every pass, unlike its interned scope.
+    slots: HashMap<Id, Vec<u32>>,
+    outputs: Vec<Vec<u32>>,
+    nodes: Vec<NodeSpec>,
+    indices: HashMap<Id, usize>,
+    text_bytes: usize,
+    paint_count: usize,
+}
+
+impl Draft {
+    fn enter(&mut self, id: Id, slot: Option<Id>) -> Result<()> {
+        if self.stack.len() > MAX_DEPTH {
+            return Err("UI scope depth exceeds 128".into());
+        }
+        if self.log.scopes.len() >= MAX_SCOPES {
+            return Err("too many UI scopes in one pass".into());
+        }
+        if self.log.scopes.contains_key(&id) {
+            return Err("duplicate UI scope: use a distinct key for each row".into());
+        }
+        if slot.is_some() || self.stack.is_empty() {
+            self.outputs.push(Vec::new());
+        }
+        self.log.ops.push(Op::Enter(id, slot));
+        self.log.scopes.insert(id, self.log.ops.len()..0);
+        self.stack.push(Scope {
+            id,
+            slot,
+            reused: false,
+        });
+        Ok(())
+    }
+
+    fn leave(&mut self, slot: bool) -> Result<()> {
+        if self.stack.len() <= 1 || self.stack.last().unwrap().slot.is_some() != slot {
+            return Err("unbalanced UI scope or slot".into());
+        }
+        let scope = self.stack.pop().unwrap();
+        if let Some(handle) = scope.slot {
+            self.slots.insert(handle, self.outputs.pop().unwrap());
+        }
+        self.log.scopes.get_mut(&scope.id).unwrap().end = self.log.ops.len();
+        self.log.ops.push(Op::Leave);
+        Ok(())
+    }
+
+    fn take_slot(&mut self, slot: Id) -> Result<Vec<u32>> {
+        self.slots
+            .remove(&slot)
+            .ok_or_else(|| "UI slot is open, stale, or already placed".into())
+    }
+
+    fn place(&mut self, slot: Id) -> Result<()> {
+        let contents = self.take_slot(slot)?;
+        let target = self.outputs.last_mut().unwrap();
+        if target.is_empty() {
+            *target = contents;
+        } else {
+            target.extend(contents);
+        }
+        self.log.ops.push(Op::Place(slot));
+        Ok(())
+    }
+
+    fn charge(&mut self, text: usize, paint: usize) -> Result<()> {
+        if self.text_bytes + text > MAX_FRAME_TEXT {
+            return Err("UI pass exceeds 16 MiB of text".into());
+        }
+        if self.paint_count + paint > MAX_PAINT {
+            return Err("too many UI paint commands".into());
+        }
+        self.text_bytes += text;
+        self.paint_count += paint;
+        Ok(())
+    }
+
+    fn append(&mut self, mut node: NodeSpec, content: Id) -> Result<()> {
+        let index = self.nodes.len();
+        if index >= MAX_NODES {
+            return Err("UI pass exceeds 65536 nodes".into());
+        }
+        if self.indices.contains_key(&node.id) {
+            return Err("duplicate UI node: use a distinct key for each row".into());
+        }
+        self.charge(
+            node.text.len()
+                + node.label.len()
+                + node.description.len()
+                + node.hint.len()
+                + paint_text(&node.paint),
+            node.paint.len(),
+        )?;
+        if content != 0 {
+            node.children = self.take_slot(content)?;
+        }
+        self.indices.insert(node.id, index);
+        self.outputs.last_mut().unwrap().push(index as u32);
+        self.log.ops.push(Op::Node(node.id, content));
+        self.nodes.push(node);
+        Ok(())
+    }
+
+    fn reuse(&mut self, old: &Retained, scope: Id) -> Result<bool> {
+        let Some(range) = old.scopes.get(&scope) else {
+            return Ok(false);
+        };
+        if self.log.scopes[&scope].start != self.log.ops.len() {
+            return Err("reuse must be the first operation in a UI scope".into());
+        }
+        let ops = &old.ops[range.clone()];
+        // Do not freeze a visible-row window or replay a dependency on
+        // content supplied by a caller. Discarded slots have no saved nodes.
+        let mut local = HashSet::new();
+        for &op in ops {
+            match op {
+                Op::Enter(_, Some(slot)) => {
+                    local.insert(slot);
+                }
+                Op::Place(slot) if !local.remove(&slot) => return Ok(false),
+                Op::Node(id, slot)
+                    if (slot != 0 && !local.remove(&slot))
+                        || old.nodes.get(&id).is_none_or(|n| n.kind == Kind::Lazy) =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+        if !local.is_empty() {
+            return Ok(false);
+        }
+        for &op in ops {
+            match op {
+                Op::Enter(id, slot) => self.enter(id, slot)?,
+                Op::Leave => self.leave(self.stack.last().unwrap().slot.is_some())?,
+                Op::Place(slot) => self.place(slot)?,
+                Op::Node(id, slot) => self.append(old.nodes[&id].clone(), slot)?,
+            }
+        }
+        self.stack.last_mut().unwrap().reused = true;
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Result<(Frame, Retained)> {
+        if self.stack.len() != 1 {
+            return Err("unclosed UI scope or slot at end of build".into());
+        }
+        let root = self.stack[0].id;
+        self.log.scopes.get_mut(&root).unwrap().end = self.log.ops.len();
+        let roots = self.outputs.pop().unwrap();
+        // Nodes are recorded children first, so two linear scans suffice to
+        // prune unplaced slots, check depth and compact all child indices.
+        let mut depths = vec![0; self.nodes.len()];
+        for &index in &roots {
+            depths[index as usize] = 1;
+        }
+        for (index, node) in self.nodes.iter().enumerate().rev() {
+            let depth = depths[index];
+            if depth > MAX_DEPTH {
+                return Err("UI tree depth exceeds 128".into());
+            }
+            if depth != 0 {
+                for &child in &node.children {
+                    depths[child as usize] = depth + 1;
+                }
+            }
+        }
+        let mut frame = Frame::default();
+        for (index, mut node) in self.nodes.into_iter().enumerate() {
+            if depths[index] == 0 {
+                continue;
+            }
+            depths[index] = frame.nodes.len();
+            for child in &mut node.children {
+                *child = depths[*child as usize] as u32;
+            }
+            let children = std::mem::take(&mut node.children);
+            self.log.nodes.insert(node.id, node.clone());
+            node.children = children;
+            frame.nodes.push(node);
+        }
+        frame.roots = roots
+            .into_iter()
+            .map(|i| depths[i as usize] as u32)
+            .collect();
+        Ok((frame, self.log))
+    }
+}
+
+fn paint_text(items: &[Paint]) -> usize {
+    items
+        .iter()
+        .map(|p| match p {
+            Paint::Text { text, .. } => text.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+pub(crate) struct Session {
+    pub window: Window,
+    root: Id,
+    ids: HashMap<Identity, Id>,
+    retained: Retained,
+    draft: Draft,
+    pass: Pass,
+    current: Option<Event>,
+    delivered: bool,
+}
+
+impl Session {
+    pub fn new(window: Window) -> Result<Self> {
+        Ok(Self {
+            window,
+            root: fresh()?,
+            ids: HashMap::new(),
+            retained: Retained::default(),
+            draft: Draft::default(),
+            pass: Pass::Done,
+            current: None,
+            delivered: false,
+        })
+    }
+
+    pub fn next(&mut self) -> Result<bool> {
+        if self.pass != Pass::Done {
+            return Err("finish the current UI pass before next".into());
+        }
+        self.window.next()
+    }
+
+    pub fn pass(&mut self) -> Result<Pass> {
+        // An update may end anywhere, including inside a slot.
+        let draft = std::mem::take(&mut self.draft);
+        self.current = None;
+        self.delivered = false;
+        if self.pass == Pass::Build {
+            self.pass = Pass::Done;
+            let (frame, retained) = draft.finish()?;
+            self.ids.retain(|_, id| {
+                retained.scopes.contains_key(id) || retained.nodes.contains_key(id)
+            });
+            self.retained = retained;
+            self.window.commit(frame)?;
+        } else {
+            while let Some(event) = self.window.pop_event() {
+                if self.retained.nodes.contains_key(&event.node) {
+                    self.current = Some(event);
+                    break;
+                }
+            }
+            self.pass = if self.current.is_some() {
+                Pass::Update
+            } else {
+                Pass::Build
+            };
+            self.draft.enter(self.root, None)?;
+        }
+        Ok(self.pass)
+    }
+
+    fn intern(&mut self, key: Identity) -> Result<Id> {
+        if let Some(&id) = self.ids.get(&key) {
+            return Ok(id);
+        }
+        if self.ids.len() >= 2 * (MAX_NODES + MAX_SCOPES) {
+            return Err("too many different UI identities before commit".into());
+        }
+        let id = fresh()?;
+        self.ids.insert(key, id);
+        Ok(id)
+    }
+
+    pub fn scope(&self) -> Result<Id> {
+        self.draft
+            .stack
+            .last()
+            .map(|s| s.id)
+            .ok_or_else(|| "no active UI pass".into())
+    }
+
+    fn writable(&self) -> Result<Id> {
+        let id = self.scope()?;
+        if self.draft.stack.last().unwrap().reused {
+            return Err("cannot add contents to a reused UI scope".into());
+        }
+        Ok(id)
+    }
+
+    pub fn alive(&self, id: Id) -> bool {
+        self.retained.scopes.contains_key(&id)
+    }
+
+    pub fn reuse(&mut self) -> Result<bool> {
+        let scope = self.writable()?;
+        if self.pass == Pass::Update {
+            return Ok(false);
+        }
+        self.draft.reuse(&self.retained, scope)
+    }
+
+    pub fn push(&mut self, site: u64, key: u64) -> Result<()> {
+        let id = self.intern(Identity::Scope(self.writable()?, site, key))?;
+        self.draft.enter(id, None)
+    }
+
+    pub fn pop(&mut self) -> Result<()> {
+        self.draft.leave(false)
+    }
+
+    pub fn slot(&mut self, site: u64) -> Result<Id> {
+        let scope = self.intern(Identity::Slot(self.writable()?, site))?;
+        let handle = fresh()?;
+        self.draft.enter(scope, Some(handle))?;
+        Ok(handle)
+    }
+
+    pub fn end_slot(&mut self) -> Result<()> {
+        self.draft.leave(true)
+    }
+
+    pub fn place(&mut self, slot: Id) -> Result<()> {
+        self.writable()?;
+        self.draft.place(slot)
+    }
+
+    pub fn rows(&mut self, site: u64, count: u64, height: f64) -> Result<(u64, u64)> {
+        validate_rows(count, height)?;
+        let id = self.intern(Identity::Node(self.writable()?, site))?;
+        Ok(self.window.tree.visible_rows(id, count, height as f32))
+    }
+
+    pub fn node(&mut self, site: u64, mut node: NodeSpec, content: Id) -> Result<Id> {
+        let id = self.intern(Identity::Node(self.writable()?, site))?;
+        node.id = id;
+        self.draft.append(node, content)?;
+        Ok(id)
+    }
+
+    fn index(&self, id: Id) -> Result<usize> {
+        self.draft
+            .indices
+            .get(&id)
+            .copied()
+            .ok_or_else(|| "unknown or stale UI node".into())
+    }
+
+    pub fn paint(&mut self, id: Id, items: Vec<Paint>) -> Result<()> {
+        self.writable()?;
+        let index = self.index(id)?;
+        if self.draft.nodes[index].kind != Kind::Canvas {
+            return Err("paint requires a Canvas node".into());
+        }
+        self.draft.charge(paint_text(&items), items.len())?;
+        self.draft.nodes[index].paint = items.into();
+        Ok(())
+    }
+
+    pub fn event(&mut self, id: Id) -> Result<Option<&EventKind>> {
+        self.index(id)?;
+        if !self.delivered
+            && let Some(event) = &self.current
+            && event.node == id
+        {
+            self.delivered = true;
+            return Ok(Some(&event.kind));
+        }
+        Ok(None)
+    }
+
+    pub fn has_node(&self, id: Id) -> bool {
+        self.retained.nodes.contains_key(&id)
+    }
+}
+
+pub(crate) fn validate_rows(count: u64, height: f64) -> Result<()> {
+    if count > u32::MAX as u64 || !(1.0..=1_000_000.0).contains(&height) {
+        return Err("invalid lazy list count or row height".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Flags, Role};
+
+    fn session() -> Session {
+        Session::new(Window::new("Test".into(), 640., 400., true).unwrap()).unwrap()
+    }
+
+    fn button() -> NodeSpec {
+        NodeSpec {
+            id: 0,
+            kind: Kind::Text,
+            role: Role::Button,
+            flags: Flags {
+                focus: true,
+                click: true,
+                ..Flags::default()
+            },
+            level: 0,
+            text: "Click".into(),
+            label: "".into(),
+            hint: "".into(),
+            description: "".into(),
+            style: Default::default(),
+            range: Default::default(),
+            paint: Default::default(),
+            children: Vec::new(),
+        }
+    }
+
+    fn keyed(s: &mut Session, key: u64) -> (Id, Id) {
+        s.push(3, key).unwrap();
+        let scope = s.scope().unwrap();
+        let node = s.node(4, button(), 0).unwrap();
+        s.pop().unwrap();
+        (scope, node)
+    }
+
+    #[test]
+    fn insert_reorder_remove_and_reinsert() {
+        let mut s = session();
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        let a = keyed(&mut s, u64::MAX);
+        let b = keyed(&mut s, 0);
+        assert_ne!(a, b);
+        assert!(!s.alive(a.0));
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert_eq!(keyed(&mut s, 0), b);
+        let c = keyed(&mut s, 100);
+        assert_eq!(keyed(&mut s, u64::MAX), a);
+        assert!(s.push(3, 0).unwrap_err().contains("duplicate"));
+        s.pass().unwrap();
+        s.pass().unwrap();
+        assert_eq!(keyed(&mut s, 100), c);
+        assert!(s.alive(a.0));
+        s.pass().unwrap();
+        assert!(!s.alive(a.0));
+        assert!(!s.has_node(b.1));
+        assert_eq!(s.ids.len(), 2);
+        s.pass().unwrap();
+        let anew = keyed(&mut s, u64::MAX);
+        assert_ne!(a.0, anew.0);
+        assert_ne!(a.1, anew.1);
+    }
+
+    #[test]
+    fn discard_unplaced_nodes_and_reject_bad_slot_handles() {
+        let mut s = session();
+        s.pass().unwrap();
+        let slot = s.slot(1).unwrap();
+        assert!(s.place(slot).is_err());
+        assert!(s.pop().is_err());
+        let visible = s.node(2, button(), 0).unwrap();
+        s.end_slot().unwrap();
+        s.place(slot).unwrap();
+        assert!(s.place(slot).is_err());
+        let lost = s.slot(2).unwrap();
+        let hidden = s.node(2, button(), 0).unwrap();
+        s.end_slot().unwrap();
+        s.pass().unwrap();
+        assert!(s.has_node(visible));
+        assert!(!s.has_node(hidden));
+        s.pass().unwrap();
+        let next = s.slot(2).unwrap();
+        s.end_slot().unwrap();
+        assert_ne!(next, lost);
+        assert!(s.place(lost).is_err());
+        s.place(next).unwrap();
+    }
+
+    #[test]
+    fn reused_subtree_remaps_indices_and_keeps_empty_scopes() {
+        let mut s = session();
+        s.pass().unwrap();
+        s.push(1, 0).unwrap();
+        assert!(!s.reuse().unwrap());
+        let slot = s.slot(1).unwrap();
+        s.push(3, 8).unwrap();
+        let empty = s.scope().unwrap();
+        s.pop().unwrap();
+        let child = s.node(4, button(), 0).unwrap();
+        s.end_slot().unwrap();
+        let mut parent = button();
+        parent.kind = Kind::Column;
+        let container = s.node(1, parent, slot).unwrap();
+        s.pop().unwrap();
+        s.pass().unwrap();
+        for _ in 0..2 {
+            s.pass().unwrap();
+            s.node(2, button(), 0).unwrap();
+            s.push(1, 0).unwrap();
+            assert!(s.reuse().unwrap());
+            assert!(s.reuse().is_err());
+            assert_eq!(s.draft.nodes[2].children, [1]);
+            assert_eq!(s.draft.nodes[1].id, child);
+            assert_eq!(s.draft.nodes[2].id, container);
+            s.pop().unwrap();
+            s.pass().unwrap();
+            assert!(s.alive(empty));
+        }
+    }
+
+    #[test]
+    fn each_event_has_one_target_and_allows_early_return() {
+        let mut s = session();
+        assert!(s.next().unwrap());
+        s.pass().unwrap();
+        let slot = s.slot(1).unwrap();
+        let a = keyed(&mut s, 1).1;
+        let b = keyed(&mut s, 2).1;
+        s.end_slot().unwrap();
+        s.place(slot).unwrap();
+        s.pass().unwrap();
+        let click = |node| Event {
+            node,
+            kind: EventKind::Click,
+        };
+        for id in [b, a, b] {
+            s.window.enqueue(click(id)).unwrap();
+        }
+        for target in [b, a, b] {
+            assert_eq!(s.pass().unwrap(), Pass::Update);
+            s.slot(1).unwrap();
+            assert!(!s.reuse().unwrap());
+            for key in [1, 2] {
+                s.push(3, key).unwrap();
+                let id = s.node(4, button(), 0).unwrap();
+                if id == target {
+                    assert_eq!(s.event(id).unwrap(), Some(&EventKind::Click));
+                    assert_eq!(s.event(id).unwrap(), None);
+                    break;
+                }
+                assert_eq!(s.event(id).unwrap(), None);
+                s.pop().unwrap();
+            }
+        }
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+        assert!(s.reuse().unwrap());
+        assert_eq!(s.event(a).unwrap(), None);
+        s.window.enqueue(click(b)).unwrap();
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert_eq!(s.pass().unwrap(), Pass::Update);
+        s.pass().unwrap();
+        s.window.enqueue(click(a)).unwrap();
+        assert_eq!(s.pass().unwrap(), Pass::Done);
+        assert_eq!(s.pass().unwrap(), Pass::Build);
+    }
+
+    #[test]
+    fn reject_unbalanced_build_and_deep_slot_chain_without_recursing() {
+        let mut s = session();
+        s.pass().unwrap();
+        for _ in 0..MAX_DEPTH {
+            s.push(1, 0).unwrap();
+        }
+        assert!(s.push(1, 0).is_err());
+        assert!(s.pass().unwrap_err().contains("unclosed"));
+        s.pass().unwrap();
+        let mut previous = 0;
+        for i in 0..=MAX_DEPTH as u64 {
+            let slot = s.slot(i).unwrap();
+            s.node(1, button(), previous).unwrap();
+            s.end_slot().unwrap();
+            previous = slot;
+        }
+        s.place(previous).unwrap();
+        assert!(s.pass().unwrap_err().contains("depth"));
+    }
+}

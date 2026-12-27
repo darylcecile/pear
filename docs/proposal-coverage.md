@@ -301,6 +301,8 @@ This accounting does not measure Pear source lines or branches.
   assertions, and committee acceptance. Unspecified stages and unresolved
   generic schemas remain fail-closed. Replay cannot reconstruct functions,
   tasks, or OS resources.
+- [`std.ui`](ui.md) and `view` are additions to the original proposal.
+  No evidence in this record covers them.
 - Model checking proves supported finite safety properties only.
   Unsupported expressions and limits return `incomplete`.
 - Script arguments have no language binding; the backend rejects supplied

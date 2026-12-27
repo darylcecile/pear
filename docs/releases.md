@@ -68,6 +68,7 @@ sudo apt-get install --no-install-recommends -y \
 ```
 
 For `std.desktop` only, also install `pkg-config` and `libgtk-3-dev`.
+`std.ui` does not need them. It needs a display and a graphics driver to show a window.
 
 In the download directory, set `archive` to the downloaded filename:
 
@@ -109,6 +110,9 @@ The bundle contains:
 - `lib/libpear_runtime.a`: the compiled native C runtime.
 - `share/pear/runtime/`: runtime C and header files. Pear compiles these for
   each target and caches the result; it does not use a build-machine path.
+- `share/pear/runtime/ui/`: the UI host as a static and a shared library.
+  Pear links the static library into a compiled program that imports
+  [`std.ui`](ui.md). `pear run` loads the shared library.
 - `share/pear/stdlib/`: readable copies of the embedded standard modules.
 - `share/pear/examples/` and `share/pear/docs/`: examples and reference docs.
 - `BUILD-INFO.txt`: compiler version, source commit and snapshot tag.

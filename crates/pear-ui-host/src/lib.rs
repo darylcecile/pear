@@ -1,0 +1,15 @@
+//! The native UI host. `runtime/ui/pear_ui.h` is its only interface to Pear programs.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[forbid(unsafe_code)]
+pub mod a11y;
+mod abi;
+#[forbid(unsafe_code)]
+pub mod model;
+pub mod render;
+#[forbid(unsafe_code)]
+pub mod scene;
+pub mod session;
+#[forbid(unsafe_code)]
+pub mod tree;
+mod window;

@@ -20,6 +20,20 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    pub fn with_ui_host(mut self, host: Option<&Path>) -> Result<Self> {
+        if let Some(host) = host {
+            let digests = self.root.join("tool-digests-v1");
+            for path in [
+                runtime_dir().join("ui/pear_ui.h"),
+                runtime_dir().join("ui/bindings.c"),
+                host.into(),
+            ] {
+                self.identity.update(tool_digest(&path, &digests)?.0);
+            }
+        }
+        Ok(self)
+    }
+
     pub fn new(tools: &Toolchain, options: &BuildOptions, desktop: bool) -> Result<Self> {
         let root = options.cache_dir.join("llvm-artifacts");
         io(fs::create_dir_all(&root))?;

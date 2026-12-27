@@ -85,6 +85,9 @@ fn needs_space(previous: &Token, token: &Token, layout: &Layout) -> bool {
     if previous.kind == Kind::Comment {
         return true;
     }
+    if layout.space_after.contains(&previous.span.end.offset) {
+        return true;
+    }
     if matches!(right, ")" | "]" | "," | ":" | ".") || matches!(left, "(" | "[" | "." | "#" | "@") {
         return false;
     }

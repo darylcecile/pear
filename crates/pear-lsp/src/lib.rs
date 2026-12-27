@@ -190,6 +190,9 @@ fn library_members(
                 StmtKind::Function(f) if f.exported => {
                     members.insert(f.name.clone(), function_signature(f, &module.source));
                 }
+                StmtKind::View(view) if view.function.exported => {
+                    members.insert(view.function.name.clone(), view_signature(view, &module.source));
+                }
                 StmtKind::Class(class) if class.exported => {
                     members.insert(class.name.clone(), format!("class {}", class.name));
                 }
@@ -225,7 +228,9 @@ fn check_source(
         Ok(modules) => modules,
         Err(diagnostics) => return (diagnostics, BTreeMap::new(), None),
     };
-    if let Err(diagnostics) = pear_checker::expand_macros(&mut entry, &mut modules) {
+    if let Err(diagnostics) = pear_checker::expand_macros(&mut entry, &mut modules)
+        .and_then(|()| pear_checker::lower_views(&mut entry, &mut modules))
+    {
         return (diagnostics, BTreeMap::new(), None);
     }
     let checked = pear_checker::check(entry, modules);
@@ -1255,6 +1260,11 @@ fn collect_statements(
             StmtKind::Function(function) => {
                 collect_function(uri, source, function, container, declarations);
             }
+            StmtKind::View(view) => {
+                let f = &view.function;
+                add_declaration(uri, source, &f.name, view_signature(view, source), 3, &f.span, container, declarations);
+                collect_function_locals(uri, source, f, declarations);
+            }
             StmtKind::Type(declaration) => {
                 add_declaration(
                     uri,
@@ -1368,13 +1378,33 @@ fn collect_statements(
             StmtKind::Binding {
                 pattern,
                 annotation,
-                ..
+                value, ..
             } => {
                 let detail = annotation
                     .as_ref()
                     .map(type_name)
                     .unwrap_or_else(|| "local value".into());
                 collect_pattern(uri, source, pattern, &detail, container, declarations);
+                collect_expr_blocks(value, &mut |block| collect_block(uri, source, block, container, declarations));
+            }
+            StmtKind::Expression(value) | StmtKind::Return(Some(value)) | StmtKind::Assignment { value, .. } => {
+                collect_expr_blocks(value, &mut |block| collect_block(uri, source, block, container, declarations));
+            }
+            StmtKind::Widget { call, children } => {
+                collect_expr_blocks(call, &mut |block| collect_block(uri, source, block, container, declarations));
+                collect_block(uri, source, children, container, declarations);
+            }
+            StmtKind::ViewFor { item, index, iterable, body, .. } => {
+                let offset = statement.span.start.offset;
+                if let Some(header) = source.text.get(offset..iterable.span.start.offset) {
+                    let names = lexical_spans(header).into_iter().filter(|(_, _, kind)| *kind != COMMENT).skip(1).step_by(2);
+                    for ((start, end, _), (name, detail)) in names.zip(std::iter::once((item, "loop value")).chain(index.iter().map(|i| (i, "loop index: Nat")))) {
+                        if let Ok(span) = source.span(offset + start, offset + end) {
+                            add_declaration(uri, source, name, detail.into(), 6, &span, container, declarations);
+                        }
+                    }
+                }
+                collect_block(uri, source, body, container, declarations);
             }
             StmtKind::For { pattern, body, .. } => {
                 collect_pattern(uri, source, pattern, "loop value", container, declarations);
@@ -1401,6 +1431,42 @@ fn collect_statements(
     }
 }
 
+fn collect_expr_blocks(expr: &ast::Expr, visit: &mut impl FnMut(&Block)) {
+    use ast::ExprKind::*;
+    match &expr.kind {
+        ViewBlock(body) | Lambda { body, .. } => visit(body),
+        If { condition, then_block, else_block } => {
+            collect_expr_blocks(condition, visit);
+            visit(then_block);
+            if let Some(body) = else_block { visit(body); }
+        }
+        Match { value, arms } => {
+            collect_expr_blocks(value, visit);
+            for arm in arms { visit(&arm.body); }
+        }
+        Call { callee, arguments, .. } => {
+            collect_expr_blocks(callee, visit);
+            for arg in arguments { collect_expr_blocks(&arg.value, visit); }
+        }
+        Tuple(items) | List(items) | Set(items) | CompareChain { operands: items, .. } => {
+            for item in items { collect_expr_blocks(item, visit); }
+        }
+        Map(entries) => {
+            for (k, v) in entries { collect_expr_blocks(k, visit); collect_expr_blocks(v, visit); }
+        }
+        Binary { left, right, .. } | Index { value: left, index: right } => {
+            collect_expr_blocks(left, visit);
+            collect_expr_blocks(right, visit);
+        }
+        Unary { operand, .. } | Try(operand) | Await(operand) | Spawn(operand) | Member { value: operand, .. } => collect_expr_blocks(operand, visit),
+        With { value, fields } => {
+            collect_expr_blocks(value, visit);
+            for (_, field) in fields { collect_expr_blocks(field, visit); }
+        }
+        Literal(_) | Name(_) => {}
+    }
+}
+
 fn collect_function(
     uri: &str,
     source: &SourceFile,
@@ -1418,6 +1484,10 @@ fn collect_function(
         container,
         declarations,
     );
+    collect_function_locals(uri, source, function, declarations);
+}
+
+fn collect_function_locals(uri: &str, source: &SourceFile, function: &ast::FunctionDecl, declarations: &mut Vec<Declaration>) {
     let start = declarations.len();
     for parameter in &function.parameters {
         add_declaration(
@@ -1515,6 +1585,14 @@ fn find_name_range(source: &SourceFile, span: &Span, name: &str) -> Option<Value
 }
 
 fn function_signature(function: &ast::FunctionDecl, source: &SourceFile) -> String {
+    declaration_signature(function, source, "fn")
+}
+
+fn view_signature(view: &ast::ViewDecl, source: &SourceFile) -> String {
+    declaration_signature(&view.function, source, if view.cached { "cached view" } else { "view" })
+}
+
+fn declaration_signature(function: &ast::FunctionDecl, source: &SourceFile, keyword: &str) -> String {
     let params = function
         .parameters
         .iter()
@@ -1532,17 +1610,16 @@ fn function_signature(function: &ast::FunctionDecl, source: &SourceFile) -> Stri
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let result = function
-        .return_type
-        .as_ref()
-        .map(type_name)
-        .unwrap_or_else(|| "Unit".into());
     let generics = if function.type_parameters.is_empty() {
         String::new()
     } else {
         format!("[{}]", function.type_parameters.join(", "))
     };
-    let mut text = format!("fn {}{generics}({params}) -> {result}", function.name);
+    let mut text = format!("{keyword} {}{generics}({params})", function.name);
+    if keyword == "fn" {
+        text.push_str(" -> ");
+        text.push_str(&function.return_type.as_ref().map(type_name).unwrap_or_else(|| "Unit".into()));
+    }
     if !function.uses.is_empty() {
         text.push_str(&format!(" uses {}", function.uses.join(", ")));
     }

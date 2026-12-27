@@ -3,7 +3,7 @@
 
 use crate::{COMMENT, lexical_spans};
 use pear_core::{
-    ast::{Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Stmt, StmtKind},
+    ast::{Block, Expr, ExprKind, FunctionDecl, Literal, NodeId, Pattern, Stmt, StmtKind, ViewDecl},
     contracts::{CheckedProgram, ModuleUnit},
     types::{FunctionType, Type},
 };
@@ -387,6 +387,7 @@ impl Collector<'_> {
                 }
             }
             StmtKind::Repeat { count: value, body }
+            | StmtKind::Widget { call: value, children: body }
             | StmtKind::While {
                 condition: value,
                 body,
@@ -405,7 +406,14 @@ impl Collector<'_> {
                 self.block(body);
             }
             StmtKind::Scope(body) => self.block(body),
-            StmtKind::Function(function) => self.function(function),
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => self.function(function),
+            StmtKind::ViewFor { iterable, key, body, .. } => {
+                self.expression(iterable);
+                if let Some(key) = key {
+                    self.expression(key);
+                }
+                self.block(body);
+            }
             StmtKind::Class(class) => {
                 for field in &class.fields {
                     if let Some(default) = &field.default {
@@ -577,6 +585,7 @@ impl Collector<'_> {
                 }
                 self.block(body);
             }
+            ExprKind::ViewBlock(body) => self.block(body),
             ExprKind::Literal(_) => {}
         }
     }
@@ -595,7 +604,7 @@ fn inferred_clauses(
     };
     for statement in &unit.program.statements {
         match &statement.kind {
-            StmtKind::Function(function) => add(format!("{module}.{}", function.name), function),
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => add(format!("{module}.{}", function.name), function),
             StmtKind::Class(class) => {
                 if let Some(constructor) = &class.constructor {
                     add(format!("{module}.{}", class.name), constructor);
@@ -678,7 +687,7 @@ fn collect_sites(
     };
     for statement in &unit.program.statements {
         match &statement.kind {
-            StmtKind::Function(function) => {
+            StmtKind::Function(function) | StmtKind::View(ViewDecl { function, .. }) => {
                 add(
                     format!("{module}.{}", function.name),
                     &function.span,
