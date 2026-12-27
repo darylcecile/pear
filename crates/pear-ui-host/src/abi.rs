@@ -939,6 +939,9 @@ unsafe extern "C" fn pear_ui_send(
         };
         if matches!(kind, 1 | 2) && node != 0 {
             s.window.input(Input::Focus(node))?;
+            if s.window.tree.focused() != Some(node) {
+                return Err("UI input target could not receive focus".into());
+            }
         }
         s.window.input(input)
     })
