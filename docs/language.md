@@ -834,6 +834,7 @@ view Names(names: List[String]) {
 | `Name(...) { }` in a view | Call a component and give it a child block. |
 | `view { }` as an argument | Pass a block to a `View` parameter. |
 | `fn() { }` as an `Action` argument | Pass code that runs on an event. |
+| `view Name() uses Files { }` | Let the actions of the view use an effect. The build part cannot use it. |
 | `for x at i in mut xs by key { }` in a view | Repeat rows. `at`, `mut` and `by` are optional. |
 
 `view`, `cached`, `at` and `by` are not keywords. They have a special meaning

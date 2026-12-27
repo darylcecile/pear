@@ -1,15 +1,17 @@
 # Build a user interface
 
-Use `std.ui` to make a window from small components.
-You describe what the window shows for the current data.
-Pear updates the window when the data changes.
+Use `std.ui` to make a window from small components called views.
+A view tells what the window shows for the current data.
+When the data changes, Pear builds the view again and updates the window.
 
-[First app](#your-first-app) · [Widgets](#widgets) · [Child blocks](#child-blocks) ·
-[Components](#custom-components) · [State](#state) · [Lists](#lists) ·
-[Styles](#styles) · [Accessibility](#accessibility) · [Tests](#test-without-a-display) ·
-[More control](#more-control) · [Rules](#rules-for-views) · [Limits](#limits-and-platforms)
+[First window](#your-first-window) · [State and actions](#state-and-actions) ·
+[Lists and keys](#lists-and-keys) · [Layout and styles](#layout-and-styles) ·
+[Widgets](#built-in-widgets) · [Components](#custom-components) ·
+[Animation](#animation) · [Performance](#performance) ·
+[Accessibility](#accessibility) · [Manual loop](#run-your-own-loop) ·
+[Platforms](#platforms-and-limits) · [Errors](#error-codes)
 
-## Your first app
+## Your first window
 
 Save this program as `main.pr`. Run `pear run main.pr`.
 
@@ -31,132 +33,79 @@ try ui.run("Counter", view { Counter() })
 Select **Add**. The text changes to `Count: 1`.
 
 - `view` declares a component. A view has no return type.
-- Each call in the view adds a widget. The order of the calls is the order on the screen.
-- `on_click` receives an **action**. The action runs when the user selects the button.
-- `ui.run` opens the window. It returns when the user closes the window.
+- Each widget call adds a widget. The order of the calls is the order in the window.
+- Widget names such as `Column` and `Button` need no import in a view.
+- `try ui.run(title, view { Counter() })` opens the window.
+  It returns when the user closes the window.
+  The block must contain exactly one view or widget call.
 
-The block after `view` in `ui.run` must contain one view call.
+## State and actions
 
-## Widgets
+A `var` at the top level of a view is **saved state**.
+It keeps its value while the view stays in the window.
+Pear releases it when the view goes away.
+Two uses of the same view have separate state.
+A `var` in a nested block, such as an `if` block, is temporary.
 
-You can use these names in a view without an import.
+An **action** is a `fn() { }` that you give to `on_click`, `on_submit`
+or an `Action` parameter. Only an action can change data.
+The view itself only reads data. This is how Pear handles a click:
 
-| Purpose | Widgets |
-| --- | --- |
-| Arrange | `Column`, `Row`, `Stack`, `Scroll`, `LazyColumn`, `Spacer`, `Divider` |
-| Show | `Text`, `Heading`, `Status`, `Progress` |
-| Input | `Button`, `Input`, `Checkbox`, `Switch`, `Slider` |
-| Draw | `Canvas` |
+1. The user selects a button.
+2. Pear runs the view to find the button's action, and runs the action once.
+3. Pear runs the view again with the new data.
+4. Pear compares the new widgets with the last ones. It draws only the changes.
 
-[ui.pr](../stdlib/std/ui.pr) lists every argument and default.
-Ignore the first two parameters there, `ui` and `site`. Pear supplies them.
-If you declare a view with the same name, Pear uses your view.
+A view can run many times for one event. An action runs once.
 
-Input widgets change your variable. Pass the variable with `mut`:
+To share data between views, keep the data in the parent.
+Lend it with `mut` to the view that changes it:
 
 ```pear
-view Settings() {
+view Field(mut name: String) {
+  Input(mut name, label: "Name", hint: "Your name")
+}
+
+view Greeting() {
   var name = ""
-  var dark = false
-  var volume = 0.5
   Column(gap: 8) {
-    Input(mut name, label: "Name", hint: "Your name")
-    Switch(mut dark, label: "Dark mode")
-    Slider(mut volume, label: "Volume")
-    Progress(volume, label: "Current volume")
+    Field(mut name)
+    Text(if name == "" { "Hello!" } else { "Hello, " + name + "!" })
   }
 }
 ```
 
-## Child blocks
-
-A layout widget takes its children in a block.
-You can use `if`, `match` and `for` in the block.
-
-Your own view can also take a block. Add a parameter `content: View`.
-Call `content()` where the children must appear.
+An action that uses an effect, such as a file, needs `uses` on the view.
+You cannot use `try` in a view or an action.
+Use `match` in the action and show the result:
 
 ```pear
-view Section(title: String, content: View) {
-  Column(gap: 8) {
-    Heading(title, level: 2)
-    content()
-  }
-}
+import std.files as files
+import std.files.{ Files }
 
-view Page(signed_in: Bool) {
-  Section("Account") {
-    if signed_in { Text("Welcome back.") } else { Text("Sign in first.") }
-  }
-}
-```
-
-To pass a second block, use a named argument: `footer: view { Text("End") }`.
-
-## Custom components
-
-Start at level 1. Go to the next level only if you need it.
-
-1. **Combine.** Put widgets in a view. Use `content: View` for children.
-2. **Act.** Take a `mut` parameter to change the caller's data.
-   Take an `Action` to report an event.
-3. **Draw.** Use `Canvas` to draw shapes and text.
-
-`Section` above is at level 1. This component is at level 2:
-
-```pear
-view Stepper(mut value: Nat, limit: Nat, on_limit: Action) {
-  Button("More", disabled: value >= limit, on_click: fn() {
-    value += 1
-    if value == limit { on_limit() }
-  })
-}
-
-view Order() {
-  var pears = 0
+view Notes() uses Files {
+  var note = ""
   var message = ""
   Column(gap: 8) {
-    Stepper(mut pears, limit: 6, on_limit: fn() { message = "The basket is full." })
+    Input(mut note, label: "Note", multiline: true)
+    Button("Save", on_click: fn() {
+      match files.write("note.txt", note) {
+        Ok(_) => { message = "Saved." }
+        Err(error) => { message = "Could not save the note." }
+      }
+    })
     Status(message)
   }
 }
 ```
 
-Call `on_limit()` only in an action. You can also pass it on: `on_click: on_limit`.
-A `View` or `Action` parameter of your own view cannot have a default value.
+## Lists and keys
 
-`Canvas` calls your function with a painter. The painter has `rect`, `circle`,
-`line` and `text`. The point `(0, 0)` is the top left corner.
-
-```pear
-import std.ui.{ Painter, theme }
-
-view Meter(level: Float) {
-  Canvas(width: 200, height: 16, label: "Ripeness meter", draw: fn(mut p: Painter) {
-    p.rect(0, 0, 200, 16, theme.track, radius: 8)
-    p.rect(0, 0, 200.0 * level, 16, theme.accent, radius: 8)
-  })
-}
-```
-
-See [the complete component example](../examples/ui/components.pr).
-
-## State
-
-A `var` at the top level of a view is saved state.
-It keeps its value while the component stays in the window.
-Pear releases the value when the component goes away.
-Two uses of the same view have separate state.
-
-A `var` in a nested block is temporary. Each build creates it again.
-
-Keep data in the parent if two components need it.
-Pass it with `mut` to the component that changes it.
-
-## Lists
+Use `for` in a view to make one row for each item:
 
 ```pear
 import std.data as data
+import std.ui.{ Style }
 
 class Todo {
   var done: Bool = false
@@ -164,146 +113,284 @@ class Todo {
 }
 
 view Todos(mut todos: List[Todo]) {
-  Column(gap: 8) {
+  Column(gap: 4) {
     for todo at i in mut todos by todo.id {
       Row(gap: 8) {
-        Checkbox(mut todo.done, label: todo.name)
-        Button("Remove " + todo.name, on_click: fn() { data.remove(mut todos, i) })
+        Checkbox(mut todo.done, label: todo.name, style: Style(grow: 1))
+        Button("Remove", name: "Remove " + todo.name, on_click: fn() {
+          data.remove(mut todos, i)
+        })
       }
     }
   }
 }
 ```
 
-- `mut todos` lets the row change its item.
+- `mut todos` lets each row change its item, here `todo.done`.
 - `at i` gives the index. It starts at 0.
-- `by todo.id` gives the row a key. State and focus follow the key when rows move.
+- `by todo.id` gives each row a **key**. Saved state and keyboard focus
+  follow the key when rows move. Each key must be different.
 
-Each part is optional. These forms work only in a view.
-Use a key if you can add, remove or sort rows. Each key must be different.
-Do not use the index as a key.
+`at`, `mut` and `by` are optional. They work only in a view.
+Use a key if the user can add, remove or sort rows. Do not use the index as a key.
+
+The button shows `Remove`, but a screen reader says `Remove Buy pears`.
+Without `name`, every row has a button with the same name,
+and [`ui.audit`](#check-with-uiaudit) reports `duplicate-name`.
+
+![The todo example: a text field, an Add button and three todos with quiet Remove buttons](images/ui-todos.png)
+
 See [the complete todo app](../examples/ui/todos.pr).
 
-## Styles
+## Layout and styles
 
-Pass a `Style` to change the size, space or color of a widget.
-A field that you do not set keeps the default of the widget.
+| Widget | Use it to |
+| --- | --- |
+| `Column`, `Row` | Put children from top to bottom, or from left to right. `gap` sets the space between them. |
+| `Stack` | Put children on top of each other. The last child is on top. |
+| `Scroll` | Let the user scroll its children. |
+| `Spacer` | Fill the free space between neighbors. |
+| `Divider` | Draw a line between groups. Screen readers ignore it. |
+
+Each widget takes a `style: Style`. A field that you do not set keeps the
+widget default. These fields are the most useful:
+
+- Size: `width`, `height`, `min_width`, `max_width`, `min_height`, `max_height`, `grow`.
+- Space: `padding`, `padding_x`, `padding_y`, `gap`.
+- Placement: `align` places children across the layout; `justify` places them
+  along it. Both take `ui.begin`, `ui.center` or `ui.end`. `ui.stretch` works
+  only for `align`. `ui.between` works only for `justify`.
+- Paint: `background`, `color`, `border`, `border_color`, `radius`, `shadow`, `opacity`.
+- Text: `text_size`, `weight`.
+- States: `hover`, `press` and `focus` each take a `Look`. A look changes only
+  colors and opacity.
+
+This row keeps the button at the right edge. The input takes the free space:
+
+```pear
+import std.ui as ui
+import std.ui.{ Look, Style, theme }
+
+let line = Style(align: ui.center)
+let fill = Style(grow: 1)
+let quiet = Style(background: theme.background, color: theme.muted, border: 0,
+  hover: Look(background: theme.surface, color: theme.danger))
+
+view Search(mut text: String, on_clear: Action) {
+  Row(gap: 8, style: line) {
+    Input(mut text, label: "Search", style: fill)
+    Button("Clear", style: quiet, disabled: text == "", on_click: on_clear)
+  }
+}
+```
+
+Use `with` to make a variant of a style:
 
 ```pear
 import std.ui.{ Look, Style, theme }
 
-let main_button = Style(padding_x: 16, radius: 8, animate_ms: 120,
-  background: theme.accent, color: theme.on_accent,
-  hover: Look(opacity: 0.9), press: Look(opacity: 0.7),
-  focus: Look(border_color: theme.focus))
-let delete_button = main_button with {
-  background: theme.danger, color: theme.on_danger
-}
+let primary = Style(padding_x: 16, radius: 8,
+  background: theme.accent, color: theme.on_accent, hover: Look(opacity: 0.9))
+let delete = primary with { background: theme.danger, color: theme.on_danger }
 
 view Choices(on_save: Action, on_delete: Action) {
   Row(gap: 8) {
-    Button("Save", style: main_button, on_click: on_save)
-    Button("Delete", style: delete_button, on_click: on_delete)
+    Button("Save", style: primary, on_click: on_save)
+    Button("Delete", style: delete, on_click: on_delete)
   }
 }
 ```
 
-Prefer `theme` colors. They follow the light, dark and high contrast settings.
-The names are `background`, `surface`, `raised`, `text`, `muted`, `accent`,
-`on_accent`, `danger`, `on_danger`, `border`, `focus` and `track`.
-Use `ui.rgb(63, 112, 24)` for a fixed color.
+Use `theme` colors. They follow the system light, dark and high contrast
+settings. The names are `background`, `surface`, `raised`, `text`, `muted`,
+`accent`, `on_accent`, `danger`, `on_danger`, `border`, `focus` and `track`.
+`ui.rgb(63, 112, 24)` gives a fixed color. It does not change with the settings.
+If you set only `background`, Pear picks a text color with enough contrast.
 
-`hover`, `press` and `focus` each take a `Look`. A look changes colors and
-opacity, not size. `animate_ms` sets the time for a change, in milliseconds.
-If the user asks for reduced motion, the change is immediate.
-Looks and animations do not run your view code.
+## Built-in widgets
 
-`align` places children across the layout. `justify` places them along it.
-Use `0` for start, `1` for center, `2` for end, `3` for stretch
-and `4` for equal space between children.
+| Widget | Use it to | Main arguments |
+| --- | --- | --- |
+| `Text` | Show plain text. | `value` |
+| `Heading` | Show a title. | `value`, `level` 1 to 6 |
+| `Status` | Show a message that changes. Screen readers announce it. | `value` |
+| `Progress` | Show progress from 0 to 1. | `value`, `label` |
+| `Button` | Run an action. | `label`, `on_click`, `disabled`, `name` |
+| `Input` | Edit text. | `mut value`, `label`, `hint`, `password`, `multiline`, `on_submit` |
+| `Checkbox`, `Switch` | Turn a choice on or off. | `mut value`, `label` |
+| `Slider` | Pick a number in a range. | `mut value`, `label`, `minimum`, `maximum`, `step` |
+| `Canvas` | Draw shapes and text. | `width`, `height`, `label`, `draw`, `decorative` |
+| `LazyColumn` | Show a long list. See [Performance](#performance). | `row_height`, `label` |
 
-## Accessibility
-
-Built-in widgets give screen readers a role, a name and a value.
-You supply the name:
-
-- `Input`, `Checkbox`, `Switch`, `Slider`, `Progress` and `Canvas` need a `label`.
-  The program does not compile without it.
-- Give each button a clear name. In a list, `Remove milk` is better than `Remove`.
-- Use `Heading` for titles. Set `level` to show the structure.
-- Use `Status` for a message that changes. A screen reader announces it.
-- Set `decorative: true` on a `Canvas` that gives no information.
-- Do not use color alone to give information.
-
-The user can operate the built-in widgets with the keyboard.
-**Tab** goes to the next control in reading order. **Shift+Tab** goes back.
-**Enter** or **Space** selects a button. The arrow keys move a slider.
-
-`ui.tree(window)` lists what a screen reader receives. Each item has a
-`role`, `name`, `value`, `level` and `focused` field, and more.
-`ui.audit(window)` lists problems. Each item has a `code`, `message` and `name`.
-An empty list does not prove that the app is accessible.
-Also test with a keyboard and a screen reader.
-
-## Test without a display
-
-A headless window needs no display. Open one with `headless: true`.
+[ui.pr](../stdlib/std/ui.pr) lists every argument and default.
+Ignore the first two parameters there, `ui` and `site`. Pear supplies them.
+If you declare a view with the same name as a widget, Pear uses your view.
 
 ```pear
-import std.testing.{ assert, test }
-import std.ui as ui
-
-view Greeting() {
+view Settings() {
   var name = ""
+  var password = ""
+  var alerts = true
+  var volume = 0.5
   var message = ""
   Column(gap: 8) {
-    Input(mut name, label: "Name")
-    Button("Greet", on_click: fn() { message = "Hello, " + name })
+    Input(mut name, label: "Name", hint: "Your name")
+    Input(mut password, label: "Password", password: true, on_submit: fn() {
+      message = "Signed in."
+    })
+    Switch(mut alerts, label: "Alerts")
+    Slider(mut volume, label: "Volume", minimum: 0, maximum: 1, step: 0.1)
+    Progress(volume, label: "Volume level")
     Status(message)
   }
 }
+```
 
-fn redraw(mut window: ui.Ui) {
-  ui.draw(mut window, view { Greeting() })
+**Enter** in an input runs `on_submit`. In a `multiline` input, **Enter**
+adds a new line, and **Cmd+Enter** on macOS or **Ctrl+Enter** on Linux runs `on_submit`.
+Text is plain. A `Text` cannot mix fonts, colors or links in one string.
+
+## Custom components
+
+Start at level 1. Go to the next level only when you need it.
+
+### Level 1: combine widgets
+
+Put widgets in a view. Add a `content: View` parameter to take a child block.
+Call `content()` where the children go.
+
+```pear
+import std.ui.{ Style, theme }
+
+let card = Style(padding: 16, radius: 12, border: 1,
+  background: theme.surface, border_color: theme.border)
+
+view Card(title: String, content: View) {
+  Column(gap: 12, style: card) {
+    Heading(title, level: 2)
+    content()
+  }
 }
 
-@test("The app greets the user")
-fn greets() {
-  var window = try ui.open("Test", headless: true)
-  redraw(mut window)
-  for item in ui.tree(window) {
-    if item.name == "Name" { ui.type_text(mut window, item.id, "Ana") }
+view Profile(signed_in: Bool) {
+  Card("Account") {
+    if signed_in { Text("Welcome back.") } else { Text("Sign in first.") }
   }
-  redraw(mut window)
-  ui.click(mut window, ui.find(window, "button", "Greet"))
-  redraw(mut window)
-  try assert(ui.find(window, "status", "Hello, Ana") != 0)
-  try assert(len(ui.audit(window)) == 0)
-  ui.close(mut window)
 }
 ```
 
-- `ui.find` takes a role and a name. It returns `0` if there is no match.
-- `ui.click` and `ui.type_text` take the ID. `ui.press_key(mut window, "Tab")` sends a key.
-- Draw again after each input. The action runs during that draw.
-- Use one `ui.draw` call for the window, as in `redraw`.
-  A different `ui.draw` call has different state.
-- `ui.screenshot(window, "app.png")` writes the last frame to a file.
+To pass a second block, use a named argument: `footer: view { Text("End") }`.
 
-`ui.test(view { Greeting() })` opens a headless window and draws once.
-Use it to check only the first screen.
-See [the accessibility test](../examples/ui/accessibility.pr) and
-[how to run tests](testing.md).
+### Level 2: own state and events
 
-## More control
+A component can keep its own `var`, change the caller's data through `mut`,
+and report an event through an `Action` parameter.
 
-You do not need these features for most apps.
+```pear
+import std.ui as ui
+import std.ui.{ Style }
 
-### Skip unchanged work
+view Stepper(mut value: Nat, label: String, limit: Nat, on_limit: Action) {
+  Row(gap: 12, style: Style(align: ui.center)) {
+    Button("−", name: "Fewer " + label, disabled: value == 0, on_click: fn() {
+      value -= 1
+    })
+    Text(value.to_string() + " " + label)
+    Button("+", name: "More " + label, disabled: value >= limit, on_click: fn() {
+      value += 1
+      if value == limit { on_limit() }
+    })
+  }
+}
 
-Pear can reuse a `cached view` if its inputs did not change.
-A cached view cannot take `mut`, `View` or `Action` parameters.
-It cannot contain actions.
+view Basket() {
+  var pears = 2
+  var message = ""
+  Column(gap: 8) {
+    Stepper(mut pears, "pears", limit: 6, on_limit: fn() {
+      message = "The basket is full."
+    })
+    Status(message)
+  }
+}
+```
+
+The buttons show `−` and `+`. Screen readers say `Fewer pears` and `More pears`.
+Call an `Action` parameter only in an action, or pass it on: `on_click: on_limit`.
+A `View` or `Action` parameter of your own view cannot have a default value.
+
+### Level 3: draw with Canvas
+
+`Canvas` calls your `draw` function with a `Painter`. The painter has `rect`,
+`circle`, `line` and `text`. The point `(0, 0)` is the top left corner.
+Give the canvas a `label`, or set `decorative: true` if it gives no information.
+
+```pear
+import std.ui.{ Painter, theme }
+
+view Meter(level: Float, label: String) {
+  Canvas(width: 240, height: 12, label: label, draw: fn(mut p: Painter) {
+    p.rect(0, 0, 240, 12, theme.track, radius: 6)
+    p.rect(0, 0, 240.0 * level, 12, theme.accent, radius: 6)
+  })
+}
+```
+
+See [all three levels in one window](../examples/ui/components.pr).
+
+## Animation
+
+Hover, press and focus colors fade in 120 milliseconds by default.
+A press shows at once. Set `animate_ms` in a style to change the time.
+`animate_ms` also moves a widget smoothly to its new position and size:
+
+```pear
+import std.ui.{ Look, Style, theme }
+
+let row = Style(padding: 8, radius: 6, animate_ms: 200,
+  hover: Look(background: theme.surface))
+
+view Messages(lines: List[String]) {
+  Column(gap: 4) {
+    for line in lines by line { Row(style: row) { Text(line) } }
+  }
+}
+```
+
+When a line is added at the top, the other rows slide down.
+Animations run in the host. They do not run your view code.
+If the user turns on reduced motion, every change is immediate,
+and the text cursor does not blink.
+
+## Performance
+
+Most views need nothing special. Pear builds the widgets again on each change,
+but the host keeps the last result. It repeats layout and drawing only for
+widgets that changed. Hover, focus, scrolling and animation run no Pear code.
+
+Use these tools only when a view is measurably slow:
+
+| Problem | Tool |
+| --- | --- |
+| A list has many rows, such as a log with 10,000 lines. | `LazyColumn` |
+| A part of the window is expensive to build and its inputs seldom change. | `cached view` |
+| A cached view receives large data, such as a long list. | `ui.signal` |
+
+`LazyColumn` builds only the rows near the visible area.
+All rows have the same `row_height`. The block must contain exactly one `for`
+loop over a `List`.
+
+```pear
+view Log(lines: List[String]) {
+  LazyColumn(row_height: 24, label: "Log") {
+    for line in lines { Text(line) }
+  }
+}
+```
+
+A `cached view` reuses its last result while its inputs stay equal.
+It cannot take `mut`, `View` or `Action` parameters, contain actions,
+or call a function that reads a global variable.
 
 ```pear
 cached view Total(count: Nat) {
@@ -311,8 +398,8 @@ cached view Total(count: Nat) {
 }
 ```
 
-A `Signal` holds a value and a version. Use it to pass large data to a cached
-view. Pear then compares the version, not the data.
+A `Signal` holds a value and a version. A cached view compares the version,
+not the value. Change a signal only with `ui.set`, in an action.
 
 ```pear
 import std.ui as ui
@@ -332,22 +419,105 @@ view People() {
 }
 ```
 
-### Show a long list
+See the [performance targets](performance.md#user-interface-targets).
 
-`LazyColumn` builds only the rows near the visible area.
-All rows have the same height. The block must contain one `for` loop over a list.
+## Accessibility
+
+### What you get without work
+
+- Each widget has a role, a name and a value. The host gives this information
+  to the system screen reader through AccessKit.
+- **Tab** moves to the next control in reading order. **Shift+Tab** moves back.
+  A focus ring shows the focused control.
+- **Enter** or **Space** selects a button, checkbox or switch.
+  The arrow keys move a slider by one `step`. **Page Up** and **Page Down**
+  move it by 10 steps. **Home** and **End** go to the limits.
+- Text fields support selection, **Copy**, **Cut**, **Paste** and **Select All**.
+- The theme follows the system dark mode, high contrast and reduced motion settings.
+
+### Names
+
+- `Input`, `Checkbox`, `Switch`, `Slider`, `Progress` and `Canvas` need a `label`.
+  The program does not compile without it.
+- If the button text is short, add a `name`: `Button("+", name: "More pears")`.
+- Give `Scroll` and `LazyColumn` a `label` when they hold a whole region.
+- Use `Heading` with the correct `level` for titles.
+- Use `Status` for a message that changes.
+- Do not use color alone to give information.
+
+### Check the window
+
+A **headless** window needs no display. Open one with `headless: true`.
+These functions read and control the last drawn frame:
+
+| Function | Result |
+| --- | --- |
+| `ui.tree(window)` | What a screen reader receives, in reading order. Each item has `id`, `role`, `name`, `value`, `level`, `focused`, `x`, `y`, `width`, `height` and more. |
+| <a id="check-with-uiaudit"></a>`ui.audit(window)` | Problems. Each item has `code`, `message` and `name`. |
+| `ui.find(window, role, name)` | The ID of the node with exactly this role and name, or `0`. |
+| `ui.click(mut window, id)` | Select the node. |
+| `ui.type_text(mut window, id, text)` | Focus a text field and type. |
+| `ui.press_key(mut window, "Tab")` | Send a key. Add `Shift+` for Shift. |
+| `try ui.screenshot(window, "app.png")` | Write the frame to a PNG file. This needs a graphics adapter. The host tries a software adapter when it finds no GPU. |
+
+Roles include `button`, `checkbox`, `switch`, `text_input`, `slider`,
+`heading`, `status`, `progress`, `list`, `list_item` and `image`.
+The audit codes are `missing-name`, `low-contrast`, `small-target`,
+`duplicate-name`, `empty-heading`, `heading-skip` and `focusable-hidden`.
+An empty audit does not prove that the window is accessible.
+Also test with a keyboard and a screen reader.
+
+### Test a window
 
 ```pear
-view Log(lines: List[String]) {
-  LazyColumn(row_height: 24, label: "Log") {
-    for line in lines { Text(line) }
+import std.testing.{ assert, test }
+import std.ui as ui
+
+view Greet() {
+  var name = ""
+  var message = ""
+  Column(gap: 8) {
+    Input(mut name, label: "Name")
+    Button("Greet", on_click: fn() { message = "Hello, " + name })
+    Status(message)
   }
+}
+
+fn redraw(mut window: ui.Ui) {
+  ui.draw(mut window, view { Greet() })
+}
+
+@test("The window greets the user")
+fn greets() {
+  var window = try ui.open("Test", headless: true)
+  redraw(mut window)
+  let name = ui.find(window, "text_input", "Name")
+  ui.type_text(mut window, name, "Ana")
+  redraw(mut window)
+  let greet = ui.find(window, "button", "Greet")
+  ui.click(mut window, greet)
+  redraw(mut window)
+  try assert(ui.find(window, "status", "Hello, Ana") != 0)
+  try assert(len(ui.audit(window)) == 0)
+  ui.close(mut window)
 }
 ```
 
-### Run your own event loop
+- Draw again after each input. The action runs during that draw.
+- Put the ID from `ui.find` in a `let` first.
+  `ui.click(mut window, ui.find(window, ...))` uses `window` twice and gives `P204`.
+- Use one `ui.draw` call for the window, as in `redraw`.
+  Saved state belongs to that call. A different `ui.draw` call starts with new state.
+- `var window = try ui.test(view { Greet() })` opens a headless window and
+  draws once. Use it only to check the first frame.
 
-Use this if you must do work between events.
+A headless window always uses the light theme and reduced motion.
+See [the accessibility test](../examples/ui/accessibility.pr) and
+[how to run tests](testing.md).
+
+## Run your own loop
+
+`ui.run` is enough for most programs. Use your own loop to do work between frames:
 
 ```pear
 import std.ui as ui
@@ -361,24 +531,42 @@ while try ui.next(mut window) {
 ui.close(mut window)
 ```
 
-`ui.next` waits for an event. It returns `false` when the user closes the window.
-Use the main task for all window operations.
+`ui.next` waits until the window needs a new frame.
+It returns `false` when the user closes the window.
+`ui.close` releases the window and all saved state at once.
+Open and use windows only in the main task.
 
-## How Pear handles an event
+## Platforms and limits
 
-1. The user selects a button.
-2. **Update pass.** Pear runs your view to find the action. It runs the action once.
-3. **Build pass.** Pear runs your view again with the new data.
-4. Pear compares the result with the last one. It draws only if something changed.
+- `std.ui` supports macOS on arm64 and Linux on x86_64.
+  The Linux window and screen reader code has not run on a real desktop yet.
+  Headless windows and the checks in this page run on macOS.
+- The host is a Rust library. It uses winit, wgpu, taffy, parley and AccessKit.
+  `pear run` loads it as a shared library. `pear compile` links it into the program.
+  See [backends](backends.md#tools).
+- There is no WebAssembly version. `pear compile --target wasm` stops with
+  `std.ui requires a native target`. For a browser, use [HTTP routes](services.md).
+- Text is plain. There are no rich text runs, links or images in text.
+- There are no menus, dialogs, file pickers, tabs, tables or drag and drop.
+  Use [`std.desktop`](standard-library.md#desktop) for native GTK or AppKit controls.
+- A headless window always uses the light theme and reduced motion.
 
-Thus, a view can run many times. An action runs once for each event.
-When nothing happens, your code does not run.
+## Error codes
 
-## Rules for views
+| Code | Problem | Fix |
+| --- | --- | --- |
+| `P610` | The view changes data, uses an effect, starts a task or uses `provide` while it builds. | Move the change into an action, or lend the value with `mut` to a widget. |
+| `P611` | A view has a return type, uses `take`, or is declared inside another view. | Remove the return type or `take`. Declare views at the top level. |
+| `P612` | A `cached view` has a `mut`, `View` or `Action` input, an action, an input that cannot be compared, or reads a global. | Pass plain values or a `ui.Signal`. Remove the action. |
+| `P613` | Saved state clashes with another name, has no clear type, changes type, or holds a task or a one-call UI value. | Rename the variable, add a type such as `var names: List[String] = []`, or keep the value in the action. |
+| `P614` | A child block, `View` or `Action` is in the wrong place. | Call `content()` and actions only where the message says. Give a child block only to a layout widget or a view with `content: View`. |
+| `P615` | `try` or `return value` is in a view or an action. | Use `match` in the action. |
+| `P616` | `at`, `mut` or `by` is outside a view loop, or a `LazyColumn` does not contain one `for` over a list. | Use these forms only in a view `for` loop. |
+| `P617` | The root call has the wrong form. | Use `try ui.run(title, view { App() })`, `ui.draw(mut window, view { App() })` or `var window = try ui.test(view { App() })`. |
+| `P618` | The program uses a view as a value or calls an internal UI function. | Call views only in a view. Use `ui.signal`, `get` and `ui.set` for signals. |
+| `P619` | An action uses an effect that the view does not declare. | Add `uses Effect` to the view. |
 
-A view describes the window. Only an action can change data that the view
-receives or saves, or use an effect such as a file.
-This view is wrong. It would add 1 each time Pear builds it:
+This view changes data while it builds:
 
 ```pear
 // Rejected: P610
@@ -388,7 +576,7 @@ view Visits(mut count: Nat) {
 }
 ```
 
-Put the change in an action:
+Move the change into an action:
 
 ```pear
 view Visits(mut count: Nat) {
@@ -399,17 +587,44 @@ view Visits(mut count: Nat) {
 }
 ```
 
-If an action uses an effect, declare the effect on the view with `uses`.
-You cannot use `try` in a view or an action.
-Use `match` in the action and show the error in a `Status`.
-Errors about views have codes from `P610` to `P619`.
+An action cannot use `try`:
 
-## Limits and platforms
+```pear
+// Rejected: P615
+import std.files as files
+import std.files.{ Files }
 
-- `std.ui` is for Linux on x86_64 and macOS on arm64.
-- There is no WebAssembly version. For a browser, use [HTTP routes](services.md).
-- Use windows only in the main task.
-- Read [the needed packages](releases.md#ubuntu) and the
-  [performance targets](performance.md#user-interface-targets).
+view Notes() uses Files {
+  var note = ""
+  Button("Save", on_click: fn() { try files.write("note.txt", note) })
+}
+```
 
-Use [`std.desktop`](standard-library.md#desktop) for native GTK or AppKit controls.
+An action that writes a file needs `uses Files` on the view:
+
+```pear
+// Rejected: P619
+import std.files as files
+
+view Notes() {
+  var note = ""
+  var message = ""
+  Button("Save", on_click: fn() {
+    match files.write("note.txt", note) {
+      Ok(_) => { message = "Saved." }
+      Err(error) => { message = "Could not save the note." }
+    }
+  })
+}
+```
+
+`ui.run` can fail, so it needs `try`:
+
+```pear
+// Rejected: P617
+import std.ui as ui
+
+view Hello() { Text("Hello") }
+
+ui.run("Hello", view { Hello() })
+```

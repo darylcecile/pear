@@ -1,10 +1,11 @@
 import std.testing.{ assert, test }
 import std.ui as ui
+import std.ui.{ Style }
 
 view Signup() {
   var updates = false
   var message = ""
-  Column(gap: 12) {
+  Column(gap: 12, style: Style(padding: 24)) {
     Heading("Newsletter")
     Checkbox(mut updates, label: "Send me updates")
     Button("Save", on_click: fn() {
@@ -38,7 +39,8 @@ fn save() {
   try assert(updates != 0, "The checkbox was not found")
   ui.click(mut window, updates)
   redraw(mut window)
-  ui.click(mut window, ui.find(window, "button", "Save"))
+  let save = ui.find(window, "button", "Save")
+  ui.click(mut window, save)
   redraw(mut window)
   try assert(ui.find(window, "status", "Updates are on.") != 0)
   ui.close(mut window)

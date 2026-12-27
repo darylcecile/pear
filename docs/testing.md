@@ -54,7 +54,7 @@ Pear infers `fails` for private functions.
 For an exported test, import `AssertionError` and declare `fails AssertionError`.
 Other errors that leave the test also cause a failure.
 
-To test a window without a display, see [user interface tests](ui.md#test-without-a-display).
+To test a window without a display, see [test a window](ui.md#test-a-window).
 
 ## Run the examples
 

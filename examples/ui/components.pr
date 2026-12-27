@@ -13,12 +13,12 @@ view Card(title: String, content: View) {
 
 // Level 2: change the caller's value and report an event.
 view Stepper(mut value: Nat, label: String, limit: Nat, on_limit: Action) {
-  Row(gap: 8) {
-    Button("Fewer " + label, disabled: value == 0, on_click: fn() {
+  Row(gap: 12, style: Style(align: ui.center)) {
+    Button("−", name: "Fewer " + label, disabled: value == 0, on_click: fn() {
       value -= 1
     })
-    Text(value.to_string())
-    Button("More " + label, disabled: value >= limit, on_click: fn() {
+    Text(value.to_string() + " " + label)
+    Button("+", name: "More " + label, disabled: value >= limit, on_click: fn() {
       value += 1
       if value == limit {
         on_limit()
@@ -29,14 +29,14 @@ view Stepper(mut value: Nat, label: String, limit: Nat, on_limit: Action) {
 
 // Level 3: draw the pixels. The label names the drawing for a screen reader.
 view Meter(level: Float, label: String) {
-  Canvas(width: 200, height: 16, label: label, draw: fn(mut p: Painter) {
-    p.rect(0, 0, 200, 16, theme.track, radius: 8)
-    p.rect(0, 0, 200.0 * level, 16, theme.accent, radius: 8)
+  Canvas(width: 240, height: 12, label: label, draw: fn(mut p: Painter) {
+    p.rect(0, 0, 240, 12, theme.track, radius: 6)
+    p.rect(0, 0, 240.0 * level, 12, theme.accent, radius: 6)
   })
 }
 
 view Basket() {
-  var pears = 0
+  var pears = 2
   var ripeness = 0.5
   var message = ""
   Column(gap: 16, style: Style(padding: 24)) {
@@ -47,7 +47,7 @@ view Basket() {
       Status(message)
     }
     Card("Ripeness") {
-      Slider(mut ripeness, label: "Ripeness")
+      Slider(mut ripeness, label: "Ripeness", style: Style(width: 240))
       Meter(ripeness, "Ripeness meter")
     }
   }

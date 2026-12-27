@@ -104,7 +104,8 @@ cargo build --release -p pear-ui-host --locked
 ```
 
 `std.ui` does not use GTK. A window needs a display and a graphics driver.
-A headless window needs no display. `std.ui` has no WebAssembly version.
+A headless window needs no display. `ui.screenshot` still needs a graphics
+adapter. `std.ui` has no WebAssembly version.
 
 Only native and JIT programs that import `std.desktop` need desktop tools.
 On Linux, install `pkg-config` and the GTK 3 development files
