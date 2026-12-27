@@ -656,7 +656,9 @@ fn the_deepest_tree_fits_a_small_stack() {
         };
         assert!(matches!(scene.items[0].shape, Shape::Glyphs(_)));
     };
-    let thread = std::thread::Builder::new().stack_size(1024 * 1024);
+    // A usual thread has 2 MiB, and the program needs a part of it. The coverage build has the
+    // largest frames and uses about 1.2 MiB.
+    let thread = std::thread::Builder::new().stack_size(1536 * 1024);
     thread.spawn(work).unwrap().join().unwrap();
 }
 
