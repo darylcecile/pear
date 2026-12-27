@@ -18,6 +18,22 @@ pub(super) struct Press {
 }
 
 impl Tree {
+    pub(crate) fn pending_edits(&mut self, id: Id) -> Option<&mut usize> {
+        let index = self.find(id)?;
+        Some(&mut self.nodes[index].editor.as_mut()?.pending)
+    }
+
+    pub(crate) fn composing(&self) -> bool {
+        self.focused_field()
+            .and_then(|index| self.nodes[index].editor.as_deref())
+            .is_some_and(Editor::composing)
+    }
+
+    pub(crate) fn ime_target(&self) -> Option<Id> {
+        let index = self.focused_field()?;
+        self.focus.active.then_some(self.nodes[index].spec.id)
+    }
+
     pub(super) fn key(&mut self, press: Press, events: &mut Vec<Event>) {
         self.restart_caret();
         match press.key {
@@ -171,9 +187,9 @@ impl Tree {
         }
     }
 
-    pub(super) fn compose(&mut self, text: Option<String>, events: &mut Vec<Event>) {
+    pub(super) fn compose(&mut self, text: Option<String>, _events: &mut Vec<Event>) {
         if let Some(index) = self.focused_field() {
-            self.edit_value(index, events, |editor, _| editor.compose(text));
+            self.edit(index, |editor, _| editor.compose(text));
         }
     }
 

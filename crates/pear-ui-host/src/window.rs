@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::a11y;
-use crate::model::{Event, EventKind, Frame, Input, Key};
+use crate::model::{Event, EventKind, Frame, Id, Input, Key};
 use crate::render::Renderer;
 use crate::scene::Scene;
 use crate::session::{MAX_TEXT, Result};
@@ -58,7 +58,6 @@ struct Native {
     size: LogicalSize<f32>,
     display: Option<Display>,
     modifiers: ModifiersState,
-    composing: bool,
     clipboard: Option<arboard::Clipboard>,
     error: Option<String>,
     closed: bool,
@@ -92,6 +91,7 @@ pub(crate) struct Window {
     native: Option<Box<Native>>,
     events: VecDeque<Event>,
     event_bytes: usize,
+    ime_target: Option<Id>,
     start: Instant,
     wake: Option<Instant>,
     dirty: bool,
@@ -120,6 +120,7 @@ impl Window {
             native: None,
             events: VecDeque::new(),
             event_bytes: 0,
+            ime_target: None,
             start: Instant::now(),
             wake: None,
             dirty: false,
@@ -154,7 +155,6 @@ impl Window {
                 size: LogicalSize::new(width, height),
                 display: None,
                 modifiers: ModifiersState::default(),
-                composing: false,
                 clipboard: None,
                 error: None,
                 closed: false,
@@ -251,6 +251,11 @@ impl Window {
         if self.events.len() >= 4096 || self.event_bytes + bytes > 16 << 20 {
             return Err("UI event queue is full".into());
         }
+        if matches!(event.kind, EventKind::Text(_))
+            && let Some(pending) = self.tree.pending_edits(event.node)
+        {
+            *pending += 1;
+        }
         self.event_bytes += bytes;
         self.events.push_back(event);
         Ok(())
@@ -260,6 +265,9 @@ impl Window {
         let event = self.events.pop_front()?;
         if let EventKind::Text(text) = &event.kind {
             self.event_bytes -= text.len();
+            if let Some(pending) = self.tree.pending_edits(event.node) {
+                *pending -= 1;
+            }
         }
         Some(event)
     }
@@ -553,7 +561,7 @@ impl Window {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed && !native.composing => {
+            } if event.state == ElementState::Pressed && !self.tree.composing() => {
                 let Some(input) =
                     keyboard(event.logical_key, event.text.as_deref(), native.modifiers)
                 else {
@@ -561,24 +569,10 @@ impl Window {
                 };
                 input
             }
-            WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                native.composing = !text.is_empty();
-                Input::Compose(native.composing.then_some(text))
-            }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                native.composing = false;
-                self.input(Input::Compose(None))?;
-                Input::Text(text)
-            }
-            WindowEvent::Ime(Ime::Disabled) => {
-                native.composing = false;
-                Input::Compose(None)
-            }
+            WindowEvent::Ime(ime) => return self.ime(ime),
             WindowEvent::Focused(active) => {
                 if !active {
-                    native.composing = false;
                     native.modifiers = ModifiersState::default();
-                    self.input(Input::Compose(None))?;
                 }
                 Input::Active(active)
             }
@@ -586,6 +580,33 @@ impl Window {
             _ => return Ok(()),
         };
         self.input(input)
+    }
+
+    fn ime(&mut self, ime: Ime) -> Result<()> {
+        match ime {
+            Ime::Enabled => Ok(()),
+            // Winit clears preedit just before commit. Keep the target through that clear.
+            Ime::Preedit(text, _) if text.is_empty() => self.input(Input::Compose(None)),
+            Ime::Preedit(text, _) => {
+                self.ime_target = self.tree.ime_target();
+                if self.ime_target.is_some() {
+                    self.input(Input::Compose(Some(text)))?;
+                }
+                Ok(())
+            }
+            Ime::Commit(text) => {
+                let target = self.tree.ime_target();
+                let original = self.ime_target.take();
+                if target.is_some() && (original.is_none() || original == target) {
+                    self.input(Input::Text(text))?;
+                }
+                Ok(())
+            }
+            Ime::Disabled => {
+                self.ime_target = None;
+                self.input(Input::Compose(None))
+            }
+        }
     }
 
     fn handle_user(&mut self, event: UserEvent) -> Result<()> {
@@ -754,7 +775,7 @@ pub(crate) fn key_input(name: &str) -> Result<Input> {
     })
 }
 
-#[cfg(feature = "native-check")]
+#[cfg(any(test, feature = "native-check"))]
 fn probe_frame() -> Frame {
     use crate::model::{Flags, Kind, NodeSpec, Role, Style};
     let mut nodes = Vec::new();
@@ -991,4 +1012,106 @@ fn probe_wait(window: &mut Window, duration: Duration) -> Result<(Duration, Dura
         elapsed,
         window.native.as_ref().unwrap().frames - frames,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(text: &str) -> Frame {
+        let mut frame = probe_frame();
+        frame.nodes[1].text = text.into();
+        frame
+    }
+
+    fn open(text: &str) -> Window {
+        let mut window = Window::new(String::new(), 640., 400., true).unwrap();
+        window.commit(field(text)).unwrap();
+        window.input(Input::Focus(2)).unwrap();
+        window
+    }
+
+    fn check(window: &Window, value: &str, selection: (usize, usize)) {
+        let items = window.tree.accessible();
+        let item = items.iter().find(|item| item.id == 2).unwrap();
+        assert_eq!(item.value, value);
+        let edit = item.edit.as_ref().unwrap();
+        assert_eq!((edit.anchor, edit.focus), selection);
+    }
+
+    #[test]
+    fn queued_edits_keep_the_caret_until_the_program_changes_the_text() {
+        let mut window = open("ac");
+        window.clipboard = "1é".into();
+        window.input(key_input("Left").unwrap()).unwrap();
+        window.input(Input::Text("b".into())).unwrap();
+        window.input(key_input("Paste").unwrap()).unwrap();
+        window.input(key_input("Backspace").unwrap()).unwrap();
+        window.input(Input::Text("2".into())).unwrap();
+        for expected in ["abc", "ab1éc", "ab1c", "ab12c"] {
+            let EventKind::Text(text) = window.pop_event().unwrap().kind else {
+                panic!("expected a text edit");
+            };
+            assert_eq!(text, expected);
+            window.commit(field(&text)).unwrap();
+        }
+        check(&window, "ab12c", (4, 4));
+        window.input(Input::Text("3".into())).unwrap();
+        assert_eq!(
+            window.pop_event().unwrap().kind,
+            EventKind::Text("ab123c".into())
+        );
+        window.commit(field("AB12ÉC")).unwrap();
+        check(&window, "AB12ÉC", (4, 4));
+        window.commit(field("")).unwrap();
+        check(&window, "", (0, 0));
+    }
+
+    #[test]
+    fn ime_preview_replaces_a_selection_only_on_commit() {
+        let mut window = open("Péars");
+        window
+            .input(Input::Select {
+                id: 2,
+                anchor: 5,
+                focus: 1,
+            })
+            .unwrap();
+        window.ime(Ime::Enabled).unwrap();
+        let preview = || Ime::Preedit("に".into(), Some((3, 3)));
+        window.ime(preview()).unwrap();
+        check(&window, "Pにs", (4, 4));
+        window.ime(Ime::Disabled).unwrap();
+        check(&window, "Péars", (5, 1));
+        window.ime(Ime::Enabled).unwrap();
+        window.ime(preview()).unwrap();
+        window.input(Input::Active(false)).unwrap();
+        window.ime(Ime::Commit("日".into())).unwrap();
+        check(&window, "Péars", (5, 1));
+        window.input(Input::Active(true)).unwrap();
+        window.ime(preview()).unwrap();
+        window.ime(Ime::Preedit("にち".into(), None)).unwrap();
+        window.ime(Ime::Preedit(String::new(), None)).unwrap();
+        check(&window, "Péars", (5, 1));
+        window.ime(Ime::Commit("日".into())).unwrap();
+        check(&window, "P日s", (4, 4));
+        assert_eq!(
+            window.pop_event().unwrap().kind,
+            EventKind::Text("P日s".into())
+        );
+        assert!(window.events.is_empty());
+        window.ime(preview()).unwrap();
+        window.commit(Frame::default()).unwrap();
+        let mut next = field("New");
+        next.nodes[1].id = 6;
+        window.commit(next).unwrap();
+        window.input(Input::Focus(6)).unwrap();
+        window.ime(Ime::Preedit(String::new(), None)).unwrap();
+        window.ime(Ime::Commit("日".into())).unwrap();
+        window.input(Input::Text("!".into())).unwrap();
+        assert_eq!(
+            window.pop_event().unwrap().kind,
+            EventKind::Text("New!".into())
+        );
+    }
 }

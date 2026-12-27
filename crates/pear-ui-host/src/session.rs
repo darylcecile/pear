@@ -41,7 +41,7 @@ pub enum Pass {
 #[derive(Clone, Copy)]
 enum Op {
     Enter(Id, Option<Id>),
-    Leave,
+    Leave(Option<Id>),
     Place(Id),
     Node(Id, Id),
 }
@@ -106,7 +106,7 @@ impl Draft {
             self.slots.insert(handle, self.outputs.pop().unwrap());
         }
         self.log.scopes.get_mut(&scope.id).unwrap().end = self.log.ops.len();
-        self.log.ops.push(Op::Leave);
+        self.log.ops.push(Op::Leave(scope.slot));
         Ok(())
     }
 
@@ -201,7 +201,7 @@ impl Draft {
         for &op in ops {
             match op {
                 Op::Enter(id, slot) => self.enter(id, slot)?,
-                Op::Leave => self.leave(self.stack.last().unwrap().slot.is_some())?,
+                Op::Leave(slot) => self.leave(slot.is_some())?,
                 Op::Place(slot) => self.place(slot)?,
                 Op::Node(id, slot) => self.append(old.nodes[&id].clone(), slot)?,
             }
@@ -210,9 +210,35 @@ impl Draft {
         Ok(true)
     }
 
+    fn discard_unplaced_scopes(&mut self) {
+        // A forwarded slot always closes before the operation that consumes it.
+        // Walking backwards lets us mark its source before we reach it.
+        let mut discarded = None;
+        for &op in self.log.ops.iter().rev() {
+            match op {
+                Op::Leave(Some(slot)) if discarded.is_none() && self.slots.contains_key(&slot) => {
+                    discarded = Some(slot);
+                }
+                Op::Enter(id, slot) if discarded.is_some() => {
+                    self.log.scopes.remove(&id);
+                    if slot == discarded {
+                        discarded = None;
+                    }
+                }
+                Op::Place(slot) | Op::Node(_, slot) if discarded.is_some() && slot != 0 => {
+                    self.slots.entry(slot).or_default();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn finish(mut self) -> Result<(Frame, Retained)> {
         if self.stack.len() != 1 {
             return Err("unclosed UI scope or slot at end of build".into());
+        }
+        if !self.slots.is_empty() {
+            self.discard_unplaced_scopes();
         }
         let root = self.stack[0].id;
         self.log.scopes.get_mut(&root).unwrap().end = self.log.ops.len();
@@ -586,6 +612,39 @@ mod tests {
         assert_ne!(next, lost);
         assert!(s.place(lost).is_err());
         s.place(next).unwrap();
+    }
+
+    #[test]
+    fn saved_state_follows_forwarded_slot_placement() {
+        let mut s = session();
+        let draw = |s: &mut Session, visible| {
+            assert_eq!(s.pass().unwrap(), Pass::Build);
+            let child = s.slot(1).unwrap();
+            let field = keyed(s, 1);
+            s.end_slot().unwrap();
+            let relay = s.slot(2).unwrap();
+            s.place(child).unwrap();
+            s.end_slot().unwrap();
+            let gate = s.slot(3).unwrap();
+            s.node(1, button(), relay).unwrap();
+            s.end_slot().unwrap();
+            if visible {
+                s.place(gate).unwrap();
+            }
+            let placed = s.slot(4).unwrap();
+            s.push(1, 0).unwrap();
+            let empty = s.scope().unwrap();
+            s.pop().unwrap();
+            s.end_slot().unwrap();
+            s.place(placed).unwrap();
+            assert_eq!(s.pass().unwrap(), Pass::Done);
+            assert!(s.alive(empty));
+            field
+        };
+        let old = draw(&mut s, true);
+        assert_eq!(draw(&mut s, false), old);
+        assert!(!s.alive(old.0));
+        assert_ne!(draw(&mut s, true).0, old.0);
     }
 
     #[test]

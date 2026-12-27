@@ -37,8 +37,10 @@ pub(super) enum Move {
 pub(super) struct Editor {
     value: String,
     display: Arc<str>,
-    /// The value index and the text of a composition in progress.
-    composed: Option<(usize, String)>,
+    /// The display and selection to restore when the input method clears its preview.
+    before_composition: Option<(Arc<str>, Selection)>,
+    /// Newer text events still waiting for a Pear update pass.
+    pub(super) pending: usize,
     /// The display range of the composition.
     underline: Range<usize>,
     selection: Selection,
@@ -53,7 +55,8 @@ impl Editor {
         let mut editor = Self {
             value: spec.text.to_string(),
             display: "".into(),
-            composed: None,
+            before_composition: None,
+            pending: 0,
             underline: 0..0,
             selection: Selection::default(),
             moved: None,
@@ -78,7 +81,7 @@ impl Editor {
     }
 
     pub fn composing(&self) -> bool {
-        self.composed.is_some()
+        self.before_composition.is_some()
     }
 
     pub fn selection(&self) -> &Selection {
@@ -91,20 +94,28 @@ impl Editor {
 
     /// Takes the text and the flags of a new build. Text that Pear did not change keeps the caret.
     pub fn adopt(&mut self, spec: &NodeSpec) {
+        if self.composing() && (!spec.flags.focus || spec.flags.disabled) {
+            self.compose(None);
+        }
         let flags = (spec.flags.password, spec.flags.multiline);
-        if self.value == *spec.text && flags == (self.password, self.multiline) {
+        // Each queued edit gets its own build. Only the last can correct the live value.
+        let changed = self.pending == 0 && self.value != *spec.text;
+        if !changed && flags == (self.password, self.multiline) {
             return;
         }
-        let caret = match self.caret() {
-            caret if caret >= self.value.len() => spec.text.len(),
-            caret => caret,
-        };
+        let caret = self.caret();
+        let at_end = caret >= self.value.len();
+        self.before_composition = None;
         (self.password, self.multiline) = flags;
-        self.value = spec.text.to_string();
-        if let Some((at, _)) = &mut self.composed {
-            *at = floor_boundary(&self.value, *at);
+        if changed {
+            spec.text.as_ref().clone_into(&mut self.value);
         }
-        self.show(floor_boundary(&self.value, caret));
+        let caret = if at_end {
+            self.value.len()
+        } else {
+            floor_boundary(&self.value, caret)
+        };
+        self.show(caret);
     }
 
     /// Call after the layout of `display` changes.
@@ -117,15 +128,15 @@ impl Editor {
 
     /// The value index of the caret.
     fn caret(&self) -> usize {
-        match &self.composed {
-            Some((at, _)) => *at,
+        match &self.before_composition {
+            Some((_, selection)) => self.to_value(selection.focus().index()),
             None => self.to_value(self.moved.unwrap_or(self.selection.focus().index())),
         }
     }
 
     /// The selected part of the value.
     fn selected(&self) -> Range<usize> {
-        if self.moved.is_some() || self.composed.is_some() {
+        if self.moved.is_some() || self.composing() {
             return self.caret()..self.caret();
         }
         let range = self.selection.text_range();
@@ -144,21 +155,20 @@ impl Editor {
 
     /// Rebuilds the display with the caret at the value index `caret`.
     fn show(&mut self, caret: usize) {
-        let (at, composed) = match &self.composed {
-            Some((at, text)) => (*at, text.as_str()),
-            None => (caret, ""),
-        };
-        let (before, after) = self.value.split_at(at);
+        self.preview(caret..caret, "");
+    }
+
+    fn preview(&mut self, range: Range<usize>, composed: &str) {
         let mask = |text: &str| match self.password {
             true => text.chars().map(|_| BULLET).collect(),
             false => text.to_owned(),
         };
-        let mut display = mask(before);
+        let mut display = mask(&self.value[..range.start]);
         let start = display.len();
         display += &mask(composed);
         self.underline = start..display.len();
         self.moved = Some(display.len());
-        self.display = (display + &mask(after)).into();
+        self.display = (display + &mask(&self.value[range.end..])).into();
     }
 
     /// Replaces a part of the value and puts the caret after the new text.
@@ -195,24 +205,27 @@ impl Editor {
         kept.collect()
     }
 
-    /// Shows or ends a composition. Returns true if it deleted a selection from the value.
+    /// Preedit replaces the selection only on screen. The next commit types over it.
     pub fn compose(&mut self, text: Option<String>) -> bool {
-        let Some(text) = text.filter(|text| !text.is_empty()) else {
-            if let Some((at, _)) = self.composed.take() {
-                self.show(at);
-            }
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            let (_, original) = self
+                .before_composition
+                .get_or_insert_with(|| (self.display.clone(), self.selection));
+            let range = original.text_range();
+            self.preview(self.to_value(range.start)..self.to_value(range.end), &text);
+        } else if let Some((display, selection)) = self.before_composition.take() {
+            self.display = display;
+            self.selection = selection;
+            self.moved = None;
+        } else {
             return false;
-        };
-        let changed = self.splice(self.selected(), "");
-        let at = self.caret();
-        self.composed = Some((at, text));
-        self.show(at);
-        changed
+        }
+        true
     }
 
     /// The composed text, for its underline.
     pub fn composition(&self, layout: &Layout<()>) -> Option<Selection> {
-        self.composed.as_ref()?;
+        self.before_composition.as_ref()?;
         let cursor = |index| Cursor::from_byte_index(layout, index, Affinity::Downstream);
         Some(Selection::new(
             cursor(self.underline.start),
