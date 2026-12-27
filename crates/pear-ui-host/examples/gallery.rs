@@ -351,7 +351,8 @@ fn todos() -> Frame {
     ] {
         let check = page.check(Role::Checkbox, name, done, false);
         let danger = filled(Token::Danger, Token::OnDanger);
-        let remove = page.button(&format!("Remove {name}"), danger, false);
+        let remove = page.button("Remove", danger, false);
+        page.frame.nodes[remove as usize].label = format!("Remove {name}").into();
         rows.push(page.row(&[check, remove]));
     }
     page.finish(12.0, &rows)

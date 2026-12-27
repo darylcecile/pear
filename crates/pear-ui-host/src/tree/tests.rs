@@ -434,6 +434,17 @@ fn describes_names_values_and_colors() {
 }
 
 #[test]
+fn a_button_can_have_a_name_that_it_does_not_show() {
+    let mut named = button(3, "Remove");
+    named.spec.label = "Remove Pick pears".into();
+    let row = group(4, Kind::Row, vec![button(2, "Remove"), named]);
+    let tree = open(column(vec![row]));
+    assert_eq!(node(&tree, 2).name, "Remove");
+    assert_eq!(node(&tree, 3).name, "Remove Pick pears");
+    assert_eq!(rect(&tree, 3).w, rect(&tree, 2).w);
+}
+
+#[test]
 fn tells_where_each_character_is() {
     let value = "ab אב cd\nlast";
     let area = input(2, value).flags(|flags| flags.multiline = true);
