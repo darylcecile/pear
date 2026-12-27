@@ -44,10 +44,26 @@ int pear_is_scalar(const PearValue *value, PearScalar scalar);
 /* The checks before every compiled call: record cancellation, then return
  * whether the context may still run the callee. */
 int pear_ready(PearContext *context);
-/* Borrow the arguments and return a fresh owned Result on either arm. */
-typedef enum PearJsonLookup { PEAR_JSON_FIELD, PEAR_JSON_ITEM } PearJsonLookup;
+/* Checked compiler entries. Arguments stay with the caller. A successful
+ * call returns an owned value, including both arms of fallible operations. */
+typedef enum PearJsonLookup {
+    PEAR_JSON_FIELD, PEAR_JSON_ITEM, PEAR_JSON_ROOT, PEAR_JSON_NEXT, PEAR_JSON_KIND,
+    PEAR_JSON_EMIT, PEAR_JSON_NUMBER, PEAR_JSON_BOOL, PEAR_JSON_STRING, PEAR_JSON_INT, PEAR_JSON_FLOAT
+} PearJsonLookup;
 PearValue *pear_json_lookup(PearContext *context, PearJsonLookup operation,
                             size_t count, PearValue *const *args);
+typedef enum PearBuilderOp {
+    PEAR_BUILDER_CREATE, PEAR_BUILDER_APPEND, PEAR_BUILDER_APPEND_BYTES,
+    PEAR_BUILDER_TO_TEXT, PEAR_BUILDER_TO_BYTES, PEAR_BUILDER_DRAIN_BYTES
+} PearBuilderOp;
+PearValue *pear_builder_op(PearContext *context, PearBuilderOp operation,
+                           size_t count, PearValue *const *args);
+typedef enum PearDataOp {
+    PEAR_DATA_GET, PEAR_DATA_PUT, PEAR_DATA_CONTAINS, PEAR_DATA_APPEND,
+    PEAR_DATA_TEXT, PEAR_DATA_SLICE_BYTES, PEAR_DATA_PACKED_INT, PEAR_DATA_PACKED_NAT
+} PearDataOp;
+PearValue *pear_data_op(PearContext *context, PearDataOp operation,
+                        size_t count, PearValue *const *args);
 /* Ask the JIT resolver for the direct entry of a compiled function. */
 void *pear_resolve_direct(PearContext *context, const char *name);
 

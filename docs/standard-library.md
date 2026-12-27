@@ -545,6 +545,9 @@ A `for` loop directly over `range` counts without creating the list.
 Linear elements require an explicit move. Copying operations reject them.
 `sort` requires ordered, copyable elements.
 `get` and `values` require copyable values. `keys` requires copyable keys.
+`get` returns an independent copy. If the stored value is itself a Result,
+the lookup keeps both layers: a stored `Err(e)` gives `Ok(Err(e))`.
+Only a missing key gives a lookup `Err(DataError)`.
 `put` requires copyable keys and values.
 `iterator` and `next` require copyable elements.
 

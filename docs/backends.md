@@ -44,13 +44,21 @@ Core builtin values use the exact runtime signature table.
 Effect callable values use compiled dispatch functions, so aliases keep their
 provider and typed-result checks.
 
-The checked `runtime.doc_field` and `runtime.doc_item` operations call the same
-lookup helper as dynamic JSON dispatch. Its symbol keeps the JSON runtime
-reachable. If a function only passes its read-only parameters to one of these
-operations under `try`, with identical success and failure types, it can return
-the fresh owned Result unchanged. The compiler still checks for runtime faults
-and releases any temporary arguments. For example, `json.field_at` needs no
-frame, but `json.item_at` still tracks its boxed index.
+The compiler resolves private JSON cursor reads, builder operations, map
+lookup and insertion, list append, membership, packed reads, byte slicing and
+UTF-8 decoding to checked runtime helpers. Dynamic dispatch calls the same
+helpers. Their symbols keep the required runtime services reachable. Direct
+calls still check cancellation, types, resource identity and mutation rights.
+
+Result forwarding is separate. An audited primitive must produce a fresh
+owned Result. The entire wrapper must be a single `try` that passes its
+read-only parameters unchanged, with matching parameter, success and error
+types. JSON value operations, checked integer conversions, String splitting
+and repetition can also forward Results while retaining ordinary dispatch.
+The compiler checks for fatal faults and releases temporary arguments.
+For example, `json.int_at` needs no frame, but `json.item_at` still tracks
+its boxed index. Mutating operations such as `builder.append` do not use
+Result forwarding.
 
 Startup time includes tool discovery, lowering, runtime compilation and entry
 compilation. Execution time starts at the generated entry call. It includes

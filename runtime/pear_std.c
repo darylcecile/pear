@@ -210,7 +210,17 @@ static PearValue *env_call(PearContext *c, const char *op, size_t count, PearVal
 }
 
 static PearValue *builder_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {
-    if (!strcmp(op, "create")) {
+    if (!strcmp(op, "create")) return pear_builder_op(c, PEAR_BUILDER_CREATE, count, args);
+    if (!strcmp(op, "append")) return pear_builder_op(c, PEAR_BUILDER_APPEND, count, args);
+    if (!strcmp(op, "append_bytes")) return pear_builder_op(c, PEAR_BUILDER_APPEND_BYTES, count, args);
+    if (!strcmp(op, "to_text")) return pear_builder_op(c, PEAR_BUILDER_TO_TEXT, count, args);
+    if (!strcmp(op, "to_bytes")) return pear_builder_op(c, PEAR_BUILDER_TO_BYTES, count, args);
+    if (!strcmp(op, "drain_bytes")) return pear_builder_op(c, PEAR_BUILDER_DRAIN_BYTES, count, args);
+    pear_fail(c, "unknown Builder operation"); return NULL;
+}
+PearValue *pear_builder_op(PearContext *c, PearBuilderOp op, size_t count, PearValue *const *args) {
+    if (!pear_ready(c)) return NULL;
+    if (op == PEAR_BUILDER_CREATE) {
         if (!arity(c, count, 0)) return NULL;
         Builder *buffer = allocate(c, 1, sizeof(*buffer));
         PearValue *value = buffer ? resource_value(c, RESOURCE_BUILDER) : NULL;
@@ -218,7 +228,7 @@ static PearValue *builder_call(PearContext *c, const char *op, size_t count, Pea
         value->as.resource->state = buffer;
         return value;
     }
-    int text = !strcmp(op, "append"), append = text || !strcmp(op, "append_bytes");
+    int text = op == PEAR_BUILDER_APPEND, append = text || op == PEAR_BUILDER_APPEND_BYTES;
     if (!arity(c, count, append ? 2 : 1)) return NULL;
     Resource *resource = get_resource(c, args[0], RESOURCE_BUILDER);
     if (!resource) return NULL;
@@ -254,9 +264,9 @@ static PearValue *builder_call(PearContext *c, const char *op, size_t count, Pea
         if (buffer->storage) buffer->storage->bytes[buffer->size] = 0;
         return primitive_value(c, pear_unit());
     }
-    if (!strcmp(op, "to_bytes"))
+    if (op == PEAR_BUILDER_TO_BYTES)
         return primitive_value(c, pear_bytes((const uint8_t *)(buffer->storage ? buffer->storage->bytes : NULL), buffer->size));
-    if (!strcmp(op, "drain_bytes")) {
+    if (op == PEAR_BUILDER_DRAIN_BYTES) {
         if (!mutable(c, args[0])) return NULL;
         if (buffer->size <= 1) {
             PearValue *bytes = pear_bytes((const uint8_t *)(buffer->storage ? buffer->storage->bytes : NULL), buffer->size);
@@ -277,7 +287,7 @@ static PearValue *builder_call(PearContext *c, const char *op, size_t count, Pea
         buffer->capacity = 0;
         return primitive_value(c, bytes);
     }
-    if (strcmp(op, "to_text")) { pear_fail(c, "unknown Builder operation"); return NULL; }
+    if (op != PEAR_BUILDER_TO_TEXT) { pear_fail(c, "unknown Builder operation"); return NULL; }
     return text_result(c, buffer->storage ? buffer->storage->bytes : NULL, buffer->size,
         "std.data.DataError", "bytes are not valid UTF-8");
 }
