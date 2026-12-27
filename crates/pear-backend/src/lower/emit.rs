@@ -1779,6 +1779,18 @@ impl Emitter<'_, '_> {
         output_type: Option<Type>,
     ) -> Result<Called> {
         let canonical = self.call_name(callee);
+        if !spawn
+            && let Some((_, op)) = canonical
+                .as_deref()
+                .and_then(|name| name.strip_prefix("pear.runtime."))
+                .and_then(pear_runtime::ui_primitive)
+            && arguments.iter().all(|arg| arg.mode != Ownership::Take)
+            && arguments
+                .iter()
+                .any(|arg| self.raw_local(&arg.value).is_some())
+        {
+            return self.ui_call(op, arguments);
+        }
         if let Some(name) = canonical
             .as_deref()
             .filter(|name| *name == "Ok" || *name == "Err")
@@ -1946,6 +1958,26 @@ impl Emitter<'_, '_> {
             }
         };
         Ok(Called::Owned(call))
+    }
+
+    // Preserve the unboxed site and style scalars across the last call into C.
+    // Mut arguments must still refer to the original Pear storage.
+    fn ui_call(&mut self, op: &str, arguments: &[Argument]) -> Result<Called> {
+        let name = self.fresh("ui_args");
+        let count = arguments.len();
+        writeln!(self.declarations, "PearUiArg {name}[{count}];").unwrap();
+        for (i, arg) in arguments.iter().enumerate() {
+            let field = if arg.mode == Ownership::Ref && self.catalog.scalar_expression(&arg.value)
+            {
+                format!(".scalar={}", self.scalar(&arg.value)?.code)
+            } else {
+                format!(".value={}", self.expr(&arg.value)?.code)
+            };
+            self.line(format!("{name}[{i}]=(PearUiArg){{{field}}};"));
+        }
+        Ok(Called::Owned(format!(
+            "pear_ui_args(ctx,{op},{count},{name})"
+        )))
     }
 
     /// Calls a compiled function without the name lookup of `pear_call`. The

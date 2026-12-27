@@ -70,7 +70,8 @@ enum {
     FAMILY_CLI = 1 << 0, FAMILY_NATIVE = 1 << 1, FAMILY_PROCESS = 1 << 2, FAMILY_TERMINAL = 1 << 3, FAMILY_FILES = 1 << 4,
     FAMILY_UNICODE = 1 << 5, FAMILY_SECRET = 1 << 6, FAMILY_ENV = 1 << 7, FAMILY_BUILDER = 1 << 8, FAMILY_JSON = 1 << 9,
     FAMILY_STREAM = 1 << 10, FAMILY_STRING = 1 << 11, FAMILY_CONVERT = 1 << 12, FAMILY_MATHS = 1 << 13, FAMILY_DATA = 1 << 14,
-    FAMILY_REGEX = 1 << 15, FAMILY_TEMPORAL = 1 << 16, FAMILY_NET = 1 << 17, FAMILY_CRYPTO = 1 << 18, FAMILY_CONCURRENCY = 1 << 19
+    FAMILY_REGEX = 1 << 15, FAMILY_TEMPORAL = 1 << 16, FAMILY_NET = 1 << 17, FAMILY_CRYPTO = 1 << 18, FAMILY_CONCURRENCY = 1 << 19,
+    FAMILY_DATA_REMOVE = 1 << 20
 };
 #ifndef PEAR_FAMILIES
 #define PEAR_FAMILIES (~0)
@@ -674,6 +675,15 @@ static void hash_text(uint64_t s[4], const char *bytes, size_t n) {
     for (; n >= sizeof(word); bytes += sizeof(word), n -= sizeof(word)) { memcpy(&word, bytes, sizeof(word)); hash_word(s, word); }
     if (n) { word = 0; memcpy(&word, bytes, n); hash_word(s, word); }
 }
+#ifdef PEAR_UI
+static PearValue *signal_version(const PearValue *v) {
+    if (v->tag != PEAR_OBJECT || v->as.object.count != 2 || strcmp(v->as.object.name, "std.ui.Signal") ||
+        strcmp(v->as.object.names[1], "version")) return NULL;
+    PearValue *version = v->as.object.fields[1];
+    if (!version || version->tag != PEAR_NAT || !version->as.natural) return NULL;
+    return version;
+}
+#endif
 /* Values that pear_equal treats as equal must feed the same words. */
 static void hash_value(uint64_t s[4], const PearValue *v) {
     if (!v) { hash_word(s, UINT64_MAX); return; }
@@ -702,6 +712,9 @@ static void hash_value(uint64_t s[4], const PearValue *v) {
         case PEAR_SET: case PEAR_MAP: hash_word(s, v->as.sequence.count); break;
         case PEAR_OBJECT:
             hash_text(s, v->as.object.name, strlen(v->as.object.name));
+#ifdef PEAR_UI
+            if (signal_version(v)) { hash_word(s, v->as.object.fields[1]->as.natural); break; }
+#endif
             for (size_t i = 0; i < v->as.object.count; ++i) hash_value(s, v->as.object.fields[i]);
             break;
         case PEAR_RESULT: hash_word(s, (uint64_t)v->as.result.ok); hash_value(s, v->as.result.value); break;
@@ -1281,6 +1294,10 @@ int pear_equal(const PearValue *a, const PearValue *b) {
             return 1;
         case PEAR_OBJECT:
             if (strcmp(a->as.object.name, b->as.object.name) || a->as.object.count != b->as.object.count) return 0;
+#ifdef PEAR_UI
+            if (signal_version(a) && signal_version(b))
+                return a->as.object.fields[1]->as.natural == b->as.object.fields[1]->as.natural;
+#endif
             for (size_t i = 0; i < a->as.object.count; ++i)
                 if (strcmp(a->as.object.names[i], b->as.object.names[i]) || !pear_equal(a->as.object.fields[i], b->as.object.fields[i])) return 0;
             return 1;
@@ -3058,7 +3075,7 @@ PearValue *pear_data_op(PearContext *c, PearDataOp op, size_t count, PearValue *
         PearValue *item = pear_clone(c, args[1]);
         return item && append_owned(c, args[0], item) ? primitive_value(c, pear_unit()) : NULL;
     }
-    if (op == PEAR_DATA_REMOVE) {
+    if (USES(DATA_REMOVE) && op == PEAR_DATA_REMOVE) {
         PearValue *list = args[0];
         size_t i;
         if (!mutable(c, list) || !require(c, list, PEAR_LIST) ||
@@ -3089,7 +3106,7 @@ static PearValue *data_call(PearContext *c, const char *op, size_t count, PearVa
     if (!strcmp(op, "put")) return pear_data_op(c, PEAR_DATA_PUT, count, args);
     if (!strcmp(op, "contains")) return pear_data_op(c, PEAR_DATA_CONTAINS, count, args);
     if (!strcmp(op, "append")) return pear_data_op(c, PEAR_DATA_APPEND, count, args);
-    if (!strcmp(op, "remove")) return pear_data_op(c, PEAR_DATA_REMOVE, count, args);
+    if (USES(DATA_REMOVE) && !strcmp(op, "remove")) return pear_data_op(c, PEAR_DATA_REMOVE, count, args);
     if (!strcmp(op, "text")) return pear_data_op(c, PEAR_DATA_TEXT, count, args);
     if (!strcmp(op, "slice_bytes")) return pear_data_op(c, PEAR_DATA_SLICE_BYTES, count, args);
     if (!strcmp(op, "list") || !strcmp(op, "map") || !strcmp(op, "set")) {

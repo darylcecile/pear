@@ -132,6 +132,7 @@ impl Descriptors {
                     "std.json.Document",
                     "std.json.Parser",
                     "std.concurrency.Pool",
+                    "std.ui.Ui",
                 ]
                 .contains(&class.as_str()) =>
             {

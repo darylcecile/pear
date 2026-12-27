@@ -177,6 +177,7 @@ export class Signal[T] {
   construct(value: T, version: Nat) {}
   fn get() -> T { runtime.read_signal(value) }
 }
+export fn signal_version[T](s: Signal[T]) -> Nat { s.version }
 /// Create a versioned value for cached views.
 export fn signal[T](value: T) -> Signal[T] { runtime.signal(value) }
 /// Replace a signal and advance its version; callers must lend it exclusively.
