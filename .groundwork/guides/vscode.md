@@ -41,5 +41,21 @@ Run `cargo fmt -p pear-lsp -- --check` for server style.
 Run `cd editors/vscode && npm ci && npm audit && node --check client/extension.js
 && npm run package -- --out /tmp/pear-language.vsix` for the extension package.
 
+Run `cargo build --locked -p pear-lsp && cd editors/vscode && npm ci &&
+npm run test:live` for the live editor test. The test starts a real VS Code
+with this extension and the debug `pear-lsp` of this checkout. It opens
+`editors/vscode/test/fixture`. The fixture must have no diagnostics. The test
+then checks widget completion, widget hover and state rename in a `view`. It
+calls the VS Code commands that the editor uses. It does not move the mouse or
+press keys.
+
+`test/run.js` sets the VS Code version. The first run downloads that version
+into `editors/vscode/.vscode-test/`. The test needs Node 24.5 or later. Set
+`PEAR_LSP` to test a different server.
+On Linux without a display, use `xvfb-run -a npm run test:live`. VS Code keeps
+its data in `~/.cache/pear-vscode-test/` because macOS limits socket paths. A
+failed run keeps the logs there. The `editor` CI job runs the test with the
+`pear-lsp` from the Linux toolkit.
+
 The editor client requires the installed Rust server; packaging the VSIX does
 not bundle a platform-specific server executable.

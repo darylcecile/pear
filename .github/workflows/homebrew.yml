@@ -1,0 +1,56 @@
+name: Homebrew formula
+
+# The source build is slow, so run it only when a change can alter the build.
+on:
+  pull_request:
+    branches: [main]
+    paths: &build-inputs
+      - Formula/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - runtime/**
+      - stdlib/**
+      - .github/workflows/homebrew.yml
+  push:
+    branches: [main]
+    paths: *build-inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  install:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # Homebrew does not load a formula from a path, so use a local tap.
+      - name: Audit the formula in a temporary tap
+        run: |
+          brew tap-new --no-git pear-ci/local
+          cp Formula/pear.rb "$(brew --repository pear-ci/local)/Formula/pear.rb"
+          brew trust --formula pear-ci/local/pear
+          brew audit --strict --formula pear-ci/local/pear
+      - name: Install the tested commit
+        run: |
+          # The formula's head is main on GitHub. Point the tap copy at this checkout.
+          git branch -f homebrew-ci HEAD
+          formula="$(brew --repository pear-ci/local)/Formula/pear.rb"
+          head="head \"file://$GITHUB_WORKSPACE\", using: :git, branch: \"homebrew-ci\""
+          sed -E "s|^  head .*|  $head|" Formula/pear.rb > "$formula"
+          grep -F "$head" "$formula"
+          brew install --HEAD pear-ci/local/pear
+          test "$(brew list --versions pear)" = "pear HEAD-$(git rev-parse --short=7 HEAD)"
+      - name: Test the installed formula
+        run: brew test --HEAD pear-ci/local/pear

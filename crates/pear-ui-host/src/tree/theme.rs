@@ -67,9 +67,9 @@ impl Theme {
         Rgba([0.0, 0.0, 0.0, if self.dark { 0.5 } else { 0.16 }])
     }
 
-    /// The text color on a node's own background when it sets no text color.
+    /// The text color on an opaque background, when the program sets no text color.
     pub fn on(self, background: Rgba, text: Rgba) -> Rgba {
-        if background.0[3] < 0.9 || contrast(text, background) >= 4.5 {
+        if contrast(text, background) >= 4.5 {
             return text;
         }
         if background == self.token(Token::Accent) {
@@ -86,19 +86,35 @@ impl Theme {
         }
     }
 
-    /// The default hover and press background. It never costs readable contrast.
-    pub fn tint(self, background: Rgba, text: Rgba, amount: f32) -> Rgba {
-        let [r, g, b, _] = text.0;
-        if background.0[3] < 0.05 {
-            return Rgba([r, g, b, amount]);
-        }
-        let tinted = mix(background, Rgba([r, g, b, 1.0]), amount);
-        if contrast(text, tinted) >= 4.5 {
+    /// The default hover and press background over the opaque `behind`.
+    /// It never costs readable contrast.
+    pub fn tint(self, background: Rgba, text: Rgba, amount: f32, behind: Rgba) -> Rgba {
+        let tinted = shift(background, text, amount);
+        if contrast(text, over(tinted, behind)) >= 4.5 {
             return tinted;
         }
-        let away = if luminance(text) > 0.5 { 0.0 } else { 1.0 };
-        mix(background, Rgba([away, away, away, 1.0]), amount)
+        let lighter = luminance(text) > luminance(over(background, behind));
+        let away = if lighter { 0.0 } else { 1.0 };
+        let mut shaded = shift(background, Rgba([away, away, away, 1.0]), amount);
+        // Only the color moves away from the text, so the contrast can only grow. A nearly
+        // clear fill has less alpha than `amount`, so more of the away color also adds contrast.
+        if background.0[3] >= NEARLY_CLEAR {
+            shaded.0[3] = background.0[3];
+        }
+        shaded
     }
+}
+
+/// Below this alpha, a hover or press shade replaces the fill instead of mixing with it.
+const NEARLY_CLEAR: f32 = 0.05;
+
+/// `background` moved toward `color` by `amount`.
+fn shift(background: Rgba, color: Rgba, amount: f32) -> Rgba {
+    let [r, g, b, _] = color.0;
+    if background.0[3] < NEARLY_CLEAR {
+        return Rgba([r, g, b, amount]);
+    }
+    mix(background, Rgba([r, g, b, 1.0]), amount)
 }
 
 /// A fully transparent end takes the color of the other end, so a fade never passes through black.
@@ -124,9 +140,16 @@ pub fn fade(color: Rgba, opacity: f32) -> Rgba {
     Rgba([r, g, b, a * opacity])
 }
 
-/// `top` drawn over an opaque `below`.
+/// `top` drawn over an opaque `below`. An opaque `top` stays exact, so it still equals its token.
 pub fn over(top: Rgba, below: Rgba) -> Rgba {
-    let mut out = mix(below, fade(top, 1.0), top.0[3]);
+    let [r, g, b, alpha] = top.0;
+    if alpha <= 0.0 {
+        return below;
+    }
+    if alpha >= 1.0 {
+        return Rgba([r, g, b, 1.0]);
+    }
+    let mut out = mix(below, top, alpha);
     out.0[3] = 1.0;
     out
 }

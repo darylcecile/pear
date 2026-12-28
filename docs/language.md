@@ -349,6 +349,17 @@ not for every effect.
 the provider needs. Child tasks inherit the provider.
 Pear restores the previous provider on every exit from the block.
 
+Pear checks which global values a provider can read, change or take.
+If the caller supplies the provider, Pear checks for conflicts with each
+possible provider inside the function. For example, two tasks cannot use
+the same effect at the same time if a provider can change the same global
+value. Put `provide` around the calls inside the function to select a
+specific provider.
+
+If a destructor uses an effect, Pear checks all possible providers and
+can also report a conflict in the caller. To select a provider, put
+`provide` in the function that owns the object.
+
 The provider must implement every operation. Parameter types and ownership
 modes must match exactly. A narrower result must satisfy the declared type.
 The provider can return only declared errors. A generic operation must work

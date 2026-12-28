@@ -53,3 +53,21 @@ prints. Run `bash .groundwork/scripts/check-macos.sh` and then
 sanitizer results, WASI capability errors, NEON and scalar benchmark results,
 and both LLVM execution modes. Cross-compilation does not establish runtime
 parity. Use `brew test --HEAD darylcecile/pear/pear` to check a Homebrew installation.
+
+## Homebrew formula job
+
+`.github/workflows/homebrew.yml` installs `Formula/pear.rb` from source on
+`macos-15`. Homebrew does not load a formula from a path. Thus the job copies
+the formula into a temporary local tap and trusts it. The job runs
+`brew audit --strict` on the unchanged copy. Then it points `head` in the copy
+at the checked-out commit and runs `brew install --HEAD`. It checks that the
+installed version contains that commit. Then it runs `brew test`. On a PR, the
+commit is the merge commit.
+
+The source build is slow. The job runs on PRs to `main` and pushes to `main`
+only when the formula, Cargo files, `crates/`, `runtime/`, `stdlib/` or the
+workflow change. A change in only `docs/` or `examples/` does not start it,
+because the formula only copies those directories. If the formula starts to
+use a new source path, add that path to the workflow filter. You can also start
+the job manually. Do not make this job a required check, because GitHub leaves
+a required check pending when a path filter skips it.

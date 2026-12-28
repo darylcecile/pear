@@ -79,6 +79,23 @@ jobs:
             -Ltarget/release -lpear_ui_host -Wl,-rpath,"$PWD/target/release" \
             -lcrypto -lcurl -lm -ldl -pthread -o target/ui-ownership
           target/ui-ownership
+      - name: Check the Linux desktop UI on X11
+        if: runner.os == 'Linux'
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          GROUNDWORK_EVIDENCE_DIR: ${{ runner.temp }}/linux-ui
+        run: |
+          sudo apt-get install --no-install-recommends -y \
+            xvfb xauth openbox xdotool x11-utils xsettingsd libxkbcommon-x11-0 \
+            mesa-vulkan-drivers dbus-daemon dbus-bin at-spi2-core python3-gi gir1.2-atspi-2.0 ibus
+          bash .groundwork/scripts/check-ui-linux.sh
+      - name: Retain the Linux desktop screenshot and logs
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-ui-${{ env.RELEASE_TAG }}
+          path: ${{ runner.temp }}/linux-ui
+          retention-days: 7
       - name: Exercise Apple Silicon, including JIT, processes, NEON and WASI
         if: runner.os == 'macOS' && github.event_name == 'pull_request'
         env:
@@ -168,6 +185,31 @@ jobs:
           tar -xzf "$TOOLKIT.tar.gz" -C unpacked
           toolkit="$PWD/unpacked/$TOOLKIT"
           bash "$toolkit/share/pear/tools/smoke-release.sh" "$toolkit" "$PWD/smoke"
+
+  editor:
+    needs: [snapshot, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TOOLKIT: pear-${{ needs.snapshot.outputs.tag }}-linux-x86_64
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Download the Linux toolkit
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pear-linux-x86_64-${{ needs.snapshot.outputs.tag }}
+          path: ${{ runner.temp }}/toolkit
+      - name: Run the extension in VS Code with the built language server
+        run: |
+          tar -xzf "$RUNNER_TEMP/toolkit/$TOOLKIT.tar.gz" -C "$RUNNER_TEMP/toolkit"
+          cd editors/vscode
+          npm ci
+          PEAR_LSP="$RUNNER_TEMP/toolkit/$TOOLKIT/bin/pear-lsp" xvfb-run -a npm run test:live
 
   publish:
     if: github.event_name == 'push'

@@ -1,6 +1,6 @@
 //! One retained node, and the widget defaults that a style can replace.
 use super::edit::Editor;
-use super::look::Shown;
+use super::look::{Backdrop, Shown};
 use super::scroll::{Axis, Scroll};
 use super::text::{Block, Font};
 use crate::model::{Align, Kind, NodeSpec, Role, Style};
@@ -185,6 +185,7 @@ pub(super) struct Node {
     pub placed: Option<Placement>,
     pub motion: Option<Motion>,
     pub shown: Shown,
+    pub backdrop: Backdrop,
     pub block: Block,
     /// The placeholder of an input, or the text of a canvas.
     pub extra: Vec<Block>,
@@ -209,6 +210,7 @@ impl Node {
             placed: None,
             motion: None,
             shown: Shown::default(),
+            backdrop: Backdrop::default(),
             block: Block::default(),
             extra: Vec::new(),
             editor: (spec.kind == Kind::Input).then(|| Box::new(Editor::new(&spec))),

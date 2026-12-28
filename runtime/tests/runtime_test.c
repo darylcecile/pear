@@ -2949,6 +2949,10 @@ static void container_growth(void) {
     pear_frame_free(frame);
     finish();
 }
+#ifdef PEAR_UI_RUNTIME_TEST
+void runtime_ui_ownership(void);
+#include "../ui/tests/bindings.c"
+#endif
 int main(int argc, char **argv) {
 #if defined(PEAR_DESKTOP) && defined(__linux__)
     if (argc == 2 && !strcmp(argv[1], "--desktop")) {
@@ -2985,6 +2989,11 @@ int main(int argc, char **argv) {
     move_identity(); output_and_failures(); capture_replay(); allocation_edges(); shared_read_loan(); typed_boundaries(); task_fault_boundaries();
     secrets_and_environment(); builders_and_codepoints(); buffered_stdout_writers(); json_values(); json_documents(); file_streams();
     map_index(); shared_text(); shared_across_threads(); sorting(); container_growth();
+#ifdef PEAR_UI_RUNTIME_TEST
+    runtime_ui_ownership();
+    ++cases;
+    ui_binding_tests();
+#endif
     printf("runtime: %u behavioral groups passed\n", cases);
     return 0;
 }

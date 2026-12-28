@@ -25,6 +25,13 @@
       "paths": ["crates/pear-ui-host/**"],
       "artifacts": ["native-ui.png"],
       "kind": "workflow"
+    },
+    "ui-linux-desktop": {
+      "command": "bash .groundwork/scripts/check-ui-linux.sh",
+      "expect": "On Linux under Xvfb, a Pear window presents with Mesa before and after simulated device loss. AT-SPI exposes named controls and delivers a click. IBus sends preedit and committed text. External resize and an X11 change from 96 to 144 DPI, with no window move, update Pear's scale and the field bounds.",
+      "paths": [".groundwork/scripts/check-ui-linux.sh", ".groundwork/scripts/check-ui-linux.py"],
+      "artifacts": ["native-ui.png", "linux-ui.log"],
+      "kind": "workflow"
     }
   }
 }

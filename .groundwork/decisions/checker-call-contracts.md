@@ -83,3 +83,24 @@ Keep the existing String borrow-return rule. String is capable of an independent
 copy, but a read-only parameter still borrows its owner's allocation. Return
 `s + ""` to request independent text, or declare `take s: String` to transfer
 ownership. Do not insert a hidden deep copy for `return s`.
+
+## Hidden global writes
+
+Reason: after a hidden write, a row name could refer to the wrong item. Memory
+stayed safe.
+
+- Constructors, including field defaults, publish capture summaries like
+  functions.
+- Apply destructor captures where an implicit drop can run: scope end, early
+  exit (including the `try` error edge), overwrite, list removal, discarded
+  state payload, and unfinished call or collection.
+- Only a definite move cancels a release. A move in one branch does not.
+- An effect operation call uses the captures of the lexical `provide` provider,
+  including forwarding between operations.
+- With no known provider, keep the effect in `uses`. Do not record possible
+  provider captures for the call. Still check local conflicts, including tasks,
+  against all possible providers.
+- A destructor that uses an effect with no known provider takes the captures of
+  all possible providers. Implicit drops do not propagate `uses`.
+- These rules are compile-time only, with no runtime or codegen change. The
+  checker cache policy is `source-stdlib-call-contracts-v5`.

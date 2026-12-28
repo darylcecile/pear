@@ -247,21 +247,8 @@ impl Tree {
         let shows = node.is_field() && node.block.is_empty() && !node.spec.hint.is_empty();
         shows.then(|| {
             let muted = self.theme.token(Token::Muted);
-            self.theme.on(self.backdrop(index), muted)
+            self.theme.on(node.backdrop.color, muted)
         })
-    }
-
-    /// The opaque color behind the content of a node.
-    fn backdrop(&self, index: usize) -> Rgba {
-        if index == 0 {
-            return self.theme.token(Token::Background);
-        }
-        let node = &self.nodes[index];
-        let fill = node.shown.target.fill;
-        match fill.0[3] >= 1.0 {
-            true => fill,
-            false => over(fill, self.backdrop(node.parent)),
-        }
     }
 
     /// Draws one node. Returns the next node to draw.

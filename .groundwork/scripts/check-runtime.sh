@@ -1,26 +1,69 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(pwd)
-cache="$root/.groundwork/cache/runtime-check-$$"
+cache="$root/.groundwork/cache/runtime-check-$(node -p 'require("node:crypto").randomUUID()')"
 mkdir -p "$cache/.groundwork/cache/runtime" "$cache/compiler-scratch"
 export TMPDIR="$cache/compiler-scratch"
 save_evidence() {
   local code=$?
   if [ -n "${GROUNDWORK_EVIDENCE_DIR:-}" ]; then
-    for name in build.log sanitizer.log tsan.log tests.log abi.log gcov.log coverage.json report.txt pear_runtime.gcov.json.gz; do
+    for name in build.log sanitizer.log tsan.log tests.log abi.log gcov.log coverage.json report.txt pear_runtime.gcov.json.gz pear_runtime.c.gcov; do
       if [ -f "$cache/$name" ]; then cp "$cache/$name" "$GROUNDWORK_EVIDENCE_DIR/"; fi
     done
   fi
   if [ "$code" -ne 0 ]; then
-    for name in build.log sanitizer.log tsan.log tests.log; do
+    for name in build.log sanitizer.log tsan.log tests.log gcov.log; do
       if [ -f "$cache/$name" ]; then tail -40 "$cache/$name" >&2; fi
     done
   fi
 }
 trap save_evidence EXIT
-cc=${PEAR_RUNTIME_CC:-gcc}
+
 common=(-std=c11 -O0 -g -Wall -Wextra -Werror -pthread)
-libraries=(-lcurl -lcrypto -lm -pthread -ldl)
+libraries=(-lcurl -lcrypto -lm -pthread)
+target=${CARGO_TARGET_DIR:-target}
+case "$target" in
+  /*) ;;
+  *) target="$root/$target" ;;
+esac
+host="$target/debug"
+case "$(uname -s)" in
+  Darwin)
+    cc=${PEAR_RUNTIME_CC:-$(brew --prefix llvm)/bin/clang}
+    version=$("$cc" --version)
+    if [[ $version == Apple* || ! $version =~ clang\ version\ ([0-9]+) ]] || (( BASH_REMATCH[1] < 23 )); then
+      echo "The macOS runtime check needs Homebrew LLVM 23 or newer." >&2
+      exit 2
+    fi
+    openssl=$(brew --prefix openssl@3)
+    common+=(-isystem "$openssl/include")
+    libraries+=(-L"$openssl/lib")
+    gcov=("$(dirname "$(command -v "$cc")")/llvm-cov" gcov -b -c --intermediate-format)
+    coverage_input=pear_runtime.c.gcov
+    library=libpear_ui_host.dylib
+    library_path="DYLD_LIBRARY_PATH=$host${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    nm_flags=(-gU)
+    leak_suppressions=lsan-macos.supp
+    ;;
+  Linux)
+    cc=${PEAR_RUNTIME_CC:-gcc}
+    libraries+=(-ldl)
+    gcov=(gcov -b -c -j)
+    coverage_input=pear_runtime.gcov.json.gz
+    library=libpear_ui_host.so
+    library_path="LD_LIBRARY_PATH=$host${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    nm_flags=(-g --defined-only)
+    leak_suppressions=lsan.supp
+    ;;
+  *) echo "The native runtime check needs Linux or macOS." >&2; exit 2 ;;
+esac
+timeout=timeout
+if ! command -v "$timeout" >/dev/null; then timeout=gtimeout; fi
+if ! command -v "$timeout" >/dev/null; then
+  echo "The native runtime check needs GNU timeout (timeout or gtimeout)." >&2
+  exit 2
+fi
+
 run_build() {
   printf 'command:' >> "$cache/build.log"
   printf ' %q' "$@" >> "$cache/build.log"
@@ -30,35 +73,41 @@ run_build() {
   printf 'exit status: %s\n' "$status" >> "$cache/build.log"
   return "$status"
 }
+run_build cargo build --locked -j3 -p pear-ui-host
+build_tests() {
+  local binary=$1
+  shift
+  run_build "$cc" "${common[@]}" -DPEAR_UI -DPEAR_UI_RUNTIME_TEST "$@" \
+    "$root/runtime/tests/runtime_test.c" "$root/runtime/ui/tests/ownership.c" \
+    -o "$cache/$binary" "$host/$library" -Wl,-rpath,"$host" "${libraries[@]}"
+}
+run_tests() (
+  cd "$cache"
+  local binary=$1 log=$2
+  env "$library_path" "$timeout" --kill-after=5s 180s "./$binary" --adapter "$cache/adapter.so" > "$log" 2>&1
+)
+
 run_build "$cc" --version
 run_build "$cc" "${common[@]}" -shared -fPIC "$root/runtime/tests/native_adapter.c" -o "$cache/adapter.so"
-run_build "$cc" "${common[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer \
-  "$root/runtime/tests/runtime_test.c" -o "$cache/sanitized" "${libraries[@]}"
-nm -g --defined-only "$cache/sanitized" > "$cache/symbols.txt"
+build_tests sanitized -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+nm "${nm_flags[@]}" "$cache/sanitized" > "$cache/symbols.txt"
 node -e '
 const fs = require("node:fs");
 const header = fs.readFileSync(process.argv[1], "utf8");
-const symbols = fs.readFileSync(process.argv[2], "utf8").split("\n");
+const symbols = new Set(fs.readFileSync(process.argv[2], "utf8").trim().split("\n")
+  .map(line => line.trim().split(/\s+/).pop().replace(/^_/, "")));
 const names = [...new Set([...header.matchAll(/\b(pear_[A-Za-z_]+)\s*\(/g)].map(match => match[1]))];
-const missing = names.filter(name => !symbols.some(line => line.endsWith(" " + name)));
+const missing = names.filter(name => !symbols.has(name));
 console.log(`${names.length} declared ABI functions checked; missing: ${missing.join(", ") || "none"}`);
 if (missing.length) process.exit(1);
 ' "$root/runtime/pear_runtime.h" "$cache/symbols.txt" > "$cache/abi.log"
-(
-  cd "$cache"
-  ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$root/runtime/tests/lsan.supp" \
-    ./sanitized --adapter "$cache/adapter.so" > sanitizer.log 2>&1
-)
-run_build "$cc" "${common[@]}" -fsanitize=thread "$root/runtime/tests/runtime_test.c" \
-    -o "$cache/thread-sanitized" "${libraries[@]}"
-(cd "$cache" && ./thread-sanitized --adapter "$cache/adapter.so" > tsan.log 2>&1)
-run_build "$cc" "${common[@]}" --coverage "$root/runtime/tests/runtime_test.c" \
-  -o "$cache/coverage" "${libraries[@]}"
-(
-  cd "$cache"
-  ./coverage --adapter "$cache/adapter.so" > tests.log 2>&1
-  gcov -b -c -j -o coverage-runtime_test.gcno "$root/runtime/pear_runtime.c" > gcov.log
-)
-node "$root/.groundwork/scripts/runtime-coverage.mjs" "$root" "$cache/pear_runtime.gcov.json.gz" "$cache/coverage.json" | tee "$cache/report.txt"
+ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$root/runtime/tests/$leak_suppressions" \
+  run_tests sanitized sanitizer.log
+build_tests thread-sanitized -fsanitize=thread
+run_tests thread-sanitized tsan.log
+build_tests coverage --coverage
+run_tests coverage tests.log
+(cd "$cache" && "${gcov[@]}" -o coverage-runtime_test.gcno "$root/runtime/pear_runtime.c" > gcov.log 2>&1)
+node "$root/.groundwork/scripts/runtime-coverage.mjs" "$root" "$cache/$coverage_input" "$cache/coverage.json" | tee "$cache/report.txt"
 cat "$cache/tests.log" "$cache/sanitizer.log" "$cache/tsan.log"
 printf 'Runtime evidence: %s\n' "$cache"

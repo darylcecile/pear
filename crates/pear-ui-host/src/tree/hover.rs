@@ -1,10 +1,10 @@
 //! Hit tests, and the looks that follow the pointer and the focus.
 use super::Tree;
-use super::look::{State, fade_ms, target};
+use super::look::{Backdrop, State, fade_ms, target};
 use super::node::{Node, TARGET};
 use super::scroll::{Axis, Bar, bar, contains, grow, intersect};
 use crate::model::{Kind, Look, Token};
-use crate::scene::Rgba;
+use crate::scene::{Rect, Rgba};
 
 impl Tree {
     /// Finds what is under the pointer after a move of the pointer or the content.
@@ -112,18 +112,69 @@ impl Tree {
 
     fn aim(&mut self) {
         let snap = self.still || self.dirty.snap;
-        let mut colors: Vec<Rgba> = Vec::with_capacity(self.nodes.len());
-        colors.push(self.theme.token(Token::Text));
+        self.layered = false;
+        self.nodes[0].backdrop = Backdrop {
+            color: self.theme.token(Token::Background),
+            opacity: 1.0,
+        };
+        let mut contexts: Vec<Context> = Vec::with_capacity(self.nodes.len());
+        contexts.push(Context {
+            color: self.theme.token(Token::Text),
+            top: None,
+            below: None,
+        });
         for index in 1..self.nodes.len() {
             let state = self.state(index);
+            let parent = self.nodes[index].parent;
+            let inherited = contexts[parent];
+            self.layered |= inherited.top.is_some();
+            let behind = self.behind(index, &contexts);
             let node = &mut self.nodes[index];
-            let inherited = colors[node.parent];
-            let visual = target(node, state, self.theme, inherited);
+            let visual = target(node, state, self.theme, inherited.color, behind.color);
             let ms = if snap { 0 } else { fade_ms(node, state) };
-            colors.push(visual.color.unwrap_or(inherited));
+            node.backdrop = behind.inside(visual.fill, visual.opacity);
             node.shown.aim(visual, ms, self.now);
+            contexts.push(Context {
+                color: visual.color.unwrap_or(inherited.color),
+                top: None,
+                below: inherited.top,
+            });
+            let paints = visual.fill.0[3] * visual.opacity > 0.0;
+            if paints && self.nodes[parent].spec.kind == Kind::Stack {
+                contexts[parent].top = Some(index);
+            }
         }
     }
+
+    /// What shows behind a node: the top stack layer before it that covers it, or its parent.
+    fn behind(&self, index: usize, contexts: &[Context]) -> Backdrop {
+        let node = &self.nodes[index];
+        let parent = &self.nodes[node.parent];
+        let below = |layer: &usize| contexts[*layer].below;
+        let cover = std::iter::successors(contexts[node.parent].top, below)
+            .take(LAYERS)
+            .map(|layer| &self.nodes[layer])
+            .find(|layer| covers(layer.rect, node.rect));
+        Backdrop {
+            color: cover.unwrap_or(parent).backdrop.color,
+            ..parent.backdrop
+        }
+    }
+}
+
+/// How many filled stack layers a node looks through for one that covers it. The bound keeps
+/// aiming linear when a stack holds many small filled children that do not cover each other.
+pub(super) const LAYERS: usize = 8;
+
+/// What a node gives to the nodes after it while looks are aimed.
+#[derive(Clone, Copy)]
+struct Context {
+    /// The text color inside the node.
+    color: Rgba,
+    /// The last child of a stack so far that paints a fill.
+    top: Option<usize>,
+    /// The child before this one in the same stack that paints a fill.
+    below: Option<usize>,
 }
 
 /// The scroll bars of a node. An input of one line scrolls without a bar.
@@ -150,4 +201,8 @@ fn solid(node: &Node) -> bool {
         || node.shown.target.fill.0[3] > 0.0
         || node.style().hover != Look::default()
         || (node.spec.kind == Kind::Canvas && !node.spec.paint.is_empty())
+}
+
+fn covers(outer: Rect, inner: Rect) -> bool {
+    intersect(outer, inner) == inner
 }

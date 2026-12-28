@@ -1,0 +1,11 @@
+import std.ui as ui
+
+view Counter() {
+  var count = 0
+  Column(gap: 12) {
+    Text("Count: " + count.to_string())
+    Button("Add", on_click: fn() { count += 1 })
+  }
+}
+
+try ui.run("Counter", view { Counter() })
