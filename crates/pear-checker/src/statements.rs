@@ -26,6 +26,7 @@ impl Checker {
         self.environment = self.globals.get(module).cloned().unwrap_or_default();
         // Capture availability is checked at each call, not at the script's final state.
         self.environment.moved.clear();
+        self.environment.definitely_moved.clear();
         self.environment.loans.clear();
         self.environment.scopes.push(BTreeMap::new());
         self.task_scopes.clear();
@@ -37,10 +38,13 @@ impl Checker {
         let mut signature = self.result.functions[name].clone();
         let lifecycle = self.forwarded_lifecycle(function, &signature);
         let forwarding_lifecycle = !lifecycle.is_empty();
-        signature.call_contracts.extend(lifecycle);
-        self.result.functions.insert(name.into(), signature.clone());
+        if forwarding_lifecycle {
+            signature.call_contracts.extend(lifecycle);
+            self.result.functions.insert(name.into(), signature.clone());
+        }
         self.context = Some(FunctionContext {
             signature: signature.clone(),
+            first_local: self.next_identity,
             exported: function.exported,
             observed_uses: BTreeSet::new(),
             observed_fails: BTreeSet::new(),
@@ -104,34 +108,13 @@ impl Checker {
             }
         }
         let context = self.context.take().unwrap();
-        self.function_captures
-            .insert(name.into(), context.captures.clone());
-        for (tag, mode) in [
-            ("ref", Ownership::Ref),
-            ("mut", Ownership::Mut),
-            ("take", Ownership::Take),
-        ] {
-            let key = format!("capture:{tag}:{name}");
-            self.result.dependencies.remove(&key);
-            let globals = context
-                .captures
-                .iter()
-                .filter(|(_, capture)| **capture == mode)
-                .map(|(global, _)| global.clone())
-                .collect::<BTreeSet<_>>();
-            if !globals.is_empty() {
-                self.result.dependencies.insert(key, globals);
-            }
-        }
         let mut resolved = signature;
         resolved.call_contracts.extend(context.inferred_contracts);
-        if !context.captures.is_empty() {
-            resolved.call_contracts.insert(name.into());
-        }
         // A declared list stays as written so that a later pass can report what it omits.
         if !function.exported && function.uses.is_empty() {
             resolved.uses.extend(context.observed_uses);
         }
+        self.record_captures(name, &mut resolved, context.captures);
         if !function.exported {
             if function.fails.is_empty() {
                 resolved.fails.extend(context.observed_fails);
@@ -140,23 +123,69 @@ impl Checker {
             resolved.fails.dedup();
         }
         self.result.functions.insert(name.into(), resolved);
-        self.result
-            .dependencies
-            .insert(format!("body:{name}"), context.dependencies.clone());
-        self.result.dependencies.insert(
-            format!("type:{name}"),
-            context
+        if self.emit {
+            self.result
                 .dependencies
-                .into_iter()
-                .filter(|dependency| !dependency.starts_with("body:"))
-                .collect(),
-        );
+                .insert(format!("body:{name}"), context.dependencies.clone());
+            self.result.dependencies.insert(
+                format!("type:{name}"),
+                context
+                    .dependencies
+                    .into_iter()
+                    .filter(|dependency| !dependency.starts_with("body:"))
+                    .collect(),
+            );
+        }
         self.environment = Environment::default();
+    }
+
+    pub(crate) fn record_captures(
+        &mut self,
+        name: &str,
+        signature: &mut FunctionType,
+        captures: BTreeMap<String, Ownership>,
+    ) {
+        self.has_capturing_destructors |=
+            name.ends_with(".destruct") && (!captures.is_empty() || !signature.uses.is_empty());
+        if !captures.is_empty() {
+            signature.call_contracts.insert(name.into());
+        }
+        self.function_captures.insert(name.into(), captures);
+        if !self.emit {
+            return;
+        }
+        let captures = &self.function_captures[name];
+        for (tag, mode) in [
+            ("ref", Ownership::Ref),
+            ("mut", Ownership::Mut),
+            ("take", Ownership::Take),
+        ] {
+            let key = format!("capture:{tag}:{name}");
+            self.result.dependencies.remove(&key);
+            let globals = captures
+                .iter()
+                .filter(|(_, capture)| **capture == mode)
+                .map(|(global, _)| global.clone())
+                .collect::<BTreeSet<_>>();
+            if !globals.is_empty() {
+                self.result.dependencies.insert(key, globals);
+            }
+        }
     }
 
     pub(crate) fn check_block(
         &mut self,
         block: &Block,
+        scoped: bool,
+        use_tail: bool,
+    ) -> BlockResult {
+        self.check_statements(&block.statements, &block.span, scoped, use_tail)
+    }
+
+    pub(crate) fn check_statements(
+        &mut self,
+        statements: &[Stmt],
+        span: &Span,
         scoped: bool,
         use_tail: bool,
     ) -> BlockResult {
@@ -167,19 +196,27 @@ impl Checker {
             ty: Type::Unit,
             falls_through: true,
         };
-        for (index, statement) in block.statements.iter().enumerate() {
+        for (index, statement) in statements.iter().enumerate() {
             if !outcome.falls_through {
                 break;
             }
-            let mut future = flow::names(&block.statements[index + 1..]);
-            for inherited in &self.future_names {
-                future.extend(inherited.iter().cloned());
+            // Last-use analysis only diagnoses overlapping loans. Captures
+            // and moves are recorded at each access, independently of loans.
+            if self.emit {
+                let mut future = flow::names(&statements[index + 1..]);
+                for inherited in &self.future_names {
+                    future.extend(inherited.iter().cloned());
+                }
+                self.future_names.push(future);
             }
-            self.future_names.push(future.clone());
-            outcome = self.statement(statement, use_tail && index + 1 == block.statements.len());
-            self.future_names.pop();
-            self.release_last_uses(&future);
-            self.result.types.insert(statement.id, outcome.ty.clone());
+            outcome = self.statement(statement, use_tail && index + 1 == statements.len());
+            if self.emit {
+                let future = self.future_names.pop().unwrap();
+                self.release_last_uses(&future);
+                self.result.types.insert(statement.id, outcome.ty.clone());
+            } else {
+                self.environment.loans.retain(|loan| loan.task.is_some());
+            }
         }
         if outcome.falls_through && !self.environment.pending_assertions.is_empty() {
             for binding in self.environment.scopes.last().unwrap().values() {
@@ -194,10 +231,52 @@ impl Checker {
                 }
             }
         }
+        if self.has_capturing_destructors && outcome.falls_through {
+            let tail = match statements.last().map(|s| &s.kind) {
+                Some(StmtKind::Expression(value)) if use_tail => Some(value),
+                _ => None,
+            };
+            let drops = self.local_destructors(self.environment.scopes.len() - 1, tail);
+            self.check_drop(drops, span);
+        }
         if scoped {
-            self.end_scope(&block.span);
+            self.end_scope(span);
         }
         outcome
+    }
+
+    pub(crate) fn drop_on_exit(
+        &mut self,
+        depth: usize,
+        owner_depth: usize,
+        returned: Option<&Expr>,
+        span: &Span,
+    ) {
+        let mut drops = self.local_destructors(depth, returned);
+        drops.extend(self.unfinished_owners[owner_depth..].iter().cloned());
+        if depth == 0 {
+            // An unfinished call cannot use its arguments after the function exits.
+            self.environment.loans.retain(|loan| loan.task.is_some());
+        }
+        self.check_drop(drops, span);
+    }
+
+    fn local_destructors(&self, depth: usize, returned: Option<&Expr>) -> BTreeSet<String> {
+        let returned = returned.and_then(|value| self.place(value));
+        self.environment.scopes[depth..]
+            .iter()
+            .flat_map(|scope| scope.values())
+            .filter(|binding| {
+                binding.global.is_none()
+                    && !binding.borrowed
+                    && binding.permission == Ownership::Take
+                    && !self.environment.definitely_moved.contains(&binding.place)
+                    && returned
+                        .as_ref()
+                        .is_none_or(|(place, _)| place != &binding.place)
+            })
+            .flat_map(|binding| self.destructors(&binding.ty))
+            .collect()
     }
 
     fn end_scope(&mut self, span: &Span) {
@@ -322,6 +401,9 @@ impl Checker {
                 for span in std::mem::take(&mut self.environment.pending_assertions).values() {
                     self.discarded_assertion(span);
                 }
+                if self.has_capturing_destructors {
+                    self.drop_on_exit(0, 0, expression.as_ref(), &statement.span);
+                }
                 result.ty = Type::Never;
                 result.falls_through = false;
             }
@@ -392,6 +474,11 @@ impl Checker {
                         &statement.span,
                     );
                 }
+                if self.has_capturing_destructors
+                    && let Some(frame) = self.loop_frames.last()
+                {
+                    self.drop_on_exit(frame.scope_depth, frame.owner_depth, None, &statement.span);
+                }
                 if let Some(frame) = self.loop_frames.last_mut() {
                     if matches!(statement.kind, StmtKind::Break) {
                         frame.breaks.push(self.environment.clone());
@@ -412,7 +499,8 @@ impl Checker {
                 let previous = self.provided_effects.clone();
                 if let Some(effect) = effect {
                     self.result.symbols.insert(statement.id, effect.clone());
-                    self.provided_effects.insert(effect.clone());
+                    self.provided_effects
+                        .insert(effect.clone(), ProviderOperations::new());
                     self.check_provider(&effect, &ty, provider);
                 }
                 result = self.check_block(body, true, false);
@@ -576,7 +664,11 @@ impl Checker {
                 let actual = self.expression(&expression);
                 self.expect(ty, &actual, &expression);
             }
-            PatternKind::Wildcard => {}
+            PatternKind::Wildcard => {
+                if self.has_capturing_destructors && value.is_none_or(|e| self.place(e).is_none()) {
+                    self.check_drop(self.destructors(ty), &pattern.span);
+                }
+            }
         }
     }
 
@@ -641,8 +733,12 @@ impl Checker {
         }
         let before = self.environment.clone();
         self.loop_depth += 1;
-        self.loop_frames.push(LoopFrame::default());
         self.environment.scopes.push(BTreeMap::new());
+        self.loop_frames.push(LoopFrame {
+            scope_depth: self.environment.scopes.len(),
+            owner_depth: self.unfinished_owners.len(),
+            ..LoopFrame::default()
+        });
         if let Some((pattern, ty)) = binding {
             self.bind_pattern(pattern, ty, false, None);
         }
@@ -818,6 +914,9 @@ impl Checker {
             self.check_compound_refinement(&expected, target, value, operator);
         }
         self.access_for_write(target, &place, &binding);
+        if self.has_capturing_destructors && !self.environment.definitely_moved.contains(&place) {
+            self.check_drop(self.destructors(&expected), &target.span);
+        }
         let stage_update = matches!((&expected,actual),(Type::State {machine:a,..},Type::State {machine:b,..}) if a==b)
             && matches!(target.kind, ExprKind::Name(_));
         if !stage_update && operator == "=" {
@@ -859,6 +958,9 @@ impl Checker {
         }
         self.environment
             .moved
+            .retain(|moved| !place.contains(moved));
+        self.environment
+            .definitely_moved
             .retain(|moved| !place.contains(moved));
         if stage_update
             && let ExprKind::Name(name) = &target.kind
@@ -946,42 +1048,52 @@ impl Checker {
                 );
             }
         }
-        let Some(context) = self.context.clone() else {
+        let Some(context) = &self.context else {
             return;
         };
         if context.signature.returns == Type::Unknown {
             let inferred = context
                 .inferred_return
-                .as_ref()
-                .map(|old| self.join_types(old, actual, &expression.span))
+                .clone()
+                .map(|old| self.join_types(&old, actual, &expression.span))
                 .unwrap_or_else(|| actual.clone());
             self.context.as_mut().unwrap().inferred_return = Some(inferred);
             return;
         }
-        if matches!(context.signature.returns, Type::Result(_, _)) {
-            self.expect(&context.signature.returns, actual, expression);
-            return;
-        }
-        match actual {
-            Type::Result(ok, error) => {
-                self.expect(&context.signature.returns, ok, expression);
-                self.propagate_errors(error, &expression.span);
-            }
-            actual => {
-                self.expect(&context.signature.returns, actual, expression);
-            }
+        let expected = context.signature.returns.clone();
+        if !matches!(expected, Type::Result(_, _))
+            && let Type::Result(ok, error) = actual
+        {
+            self.expect(&expected, ok, expression);
+            self.propagate_errors(error, &expression.span);
+        } else {
+            self.expect(&expected, actual, expression);
         }
     }
 
     fn check_class(&mut self, class: &ClassDecl, span: &Span) {
         let canonical = format!("{}.{}", self.module, class.name);
+        if !self.emit
+            && class.constructor.is_none()
+            && class.fields.iter().all(|field| field.default.is_none())
+        {
+            // A bodyless constructor has no captures to infer. A previous
+            // revision may have had a body, so invalidate its cached summary.
+            self.function_captures.remove(&canonical);
+            return;
+        }
         let before = self.environment.clone();
         self.environment.pending_assertions.clear();
+        self.environment.moved.clear();
+        self.environment.definitely_moved.clear();
+        self.environment.loans.clear();
         let before_context = self.context.take();
-        let mut body_signature = self.result.functions[&canonical].clone();
+        let mut signature = self.result.functions[&canonical].clone();
+        let mut body_signature = signature.clone();
         body_signature.returns = Type::Unit;
         self.context = Some(FunctionContext {
             signature: body_signature,
+            first_local: self.next_identity,
             exported: class.exported,
             observed_uses: BTreeSet::new(),
             observed_fails: BTreeSet::new(),
@@ -992,23 +1104,21 @@ impl Checker {
             forwarding_lifecycle: false,
         });
         self.generics = class.type_parameters.iter().cloned().collect();
+        let owners = self.unfinished_owners.len();
         for field in &class.fields {
             if let Some(default) = &field.default {
-                let ty = self.expression(default);
+                let ty = self.owned_expression(default);
+                self.hold_owner(&ty);
                 let expected = self.fields[&canonical][&field.name].0.clone();
                 self.expect(&expected, &ty, default);
             }
         }
         if let Some(constructor) = &class.constructor {
             self.environment.scopes.push(BTreeMap::new());
-            for (parameter, declaration) in self.result.functions[&canonical]
-                .parameters
-                .clone()
-                .iter()
-                .zip(&constructor.parameters)
+            for (parameter, declaration) in signature.parameters.iter().zip(&constructor.parameters)
             {
                 if let Some(default) = &declaration.default {
-                    let actual = self.expression(default);
+                    let actual = self.owned_expression(default);
                     self.expect(&parameter.ty, &actual, default);
                 }
                 if self.linear_type(&parameter.ty)
@@ -1030,7 +1140,7 @@ impl Checker {
             }
             let mut receiver = self.make_binding(
                 Type::Named(
-                    canonical,
+                    canonical.clone(),
                     class
                         .type_parameters
                         .iter()
@@ -1060,26 +1170,23 @@ impl Checker {
                 span,
             );
         }
+        self.unfinished_owners.truncate(owners);
         self.environment = before;
-        if let Some(mut context) = self.context.take() {
-            if self.has_views {
-                views::record_capture_dependencies(self, &mut context);
-            }
+        if let Some(context) = self.context.take() {
+            signature.call_contracts.extend(context.inferred_contracts);
+            self.record_captures(&canonical, &mut signature, context.captures);
             if !class.exported {
-                let signature = self
-                    .result
-                    .functions
-                    .get_mut(&format!("{}.{}", self.module, class.name))
-                    .unwrap();
                 signature.uses.extend(context.observed_uses);
                 signature.fails.extend(context.observed_fails);
                 signature.fails.sort();
                 signature.fails.dedup();
             }
-            self.result.dependencies.insert(
-                format!("body:{}.{}", self.module, class.name),
-                context.dependencies,
-            );
+            if self.emit {
+                self.result
+                    .dependencies
+                    .insert(format!("body:{canonical}"), context.dependencies);
+            }
+            self.result.functions.insert(canonical, signature);
         }
         self.context = before_context;
         self.generics.clear();
@@ -1177,7 +1284,7 @@ impl Checker {
                 .arguments
                 .iter()
                 .map(|value| {
-                    let ty = self.expression(value);
+                    let ty = self.owned_expression(value);
                     if self.linear_type(&ty) {
                         self.access(value, Ownership::Take);
                     }
@@ -1202,6 +1309,14 @@ impl Checker {
                     ty
                 })
                 .collect::<Vec<_>>();
+            if self.has_capturing_destructors {
+                // Payloads not transferred into the next stage are dropped by the event.
+                let drops = self.local_destructors(before.scopes.len(), None);
+                let event = format!("{machine}.{}", transition.event);
+                if let Some(signature) = self.result.functions.get_mut(&event) {
+                    signature.call_contracts.extend(drops);
+                }
+            }
             if let Some(old) = stages.insert(transition.target.name.clone(), fields.clone())
                 && old != fields
                 && !old.contains(&Type::Unknown)

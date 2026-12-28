@@ -129,6 +129,46 @@ fn borrows_are_checked_by_the_ordinary_checker() {
 }
 
 #[test]
+fn implicit_calls_invalidate_rows_of_a_global_list() {
+    for action in [
+        "let c = Reset()",
+        "Clear()",
+        "repeat 1 { let c = Clear()\nbreak }",
+        "provide Change = Provider() { Change.clear() }",
+    ] {
+        let source = format!(
+            r#"
+var fruits = ["Anjou", "Bosc"]
+class Reset {{ construct() {{ fruits = [] }} }}
+class Clear {{ destruct() {{ fruits = [] }} }}
+effect Change {{ fn clear() }}
+class Provider {{ fn clear() {{ fruits = [] }} }}
+view Basket() {{
+  for item in mut fruits by item {{
+    Button("Remove " + item, on_click: fn() {{
+      {action}
+      log(item)
+    }})
+  }}
+}}
+"#
+        );
+        let result = check(unit(&source), BTreeMap::new());
+        let start = source.rfind("item").unwrap();
+        assert!(
+            result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "P204"
+                    && diagnostic.span.file == "views.pr"
+                    && diagnostic.span.start.offset == start
+                    && diagnostic.span.end.offset == start + "item".len()
+            }),
+            "expected P204 at the final `item` in:\n{source}\n{:#?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
 fn build_is_pure_but_actions_can_change_values() {
     accepts(
         "view App(mut count: Nat) { if true { var tmp = 0\ntmp += 1 }\nButton(\"+\", on_click: fn() { count += 1 }) }",

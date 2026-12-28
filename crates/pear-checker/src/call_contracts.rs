@@ -107,7 +107,8 @@ impl Checker {
         else {
             return BTreeSet::new();
         };
-        if !type_arguments.is_empty()
+        if !(target.call_contracts.contains(THREAD) || target.call_contracts.contains(JOIN))
+            || !type_arguments.is_empty()
             || target.type_parameters.len() != signature.type_parameters.len()
             || arguments.len() != signature.parameters.len()
         {
@@ -181,8 +182,9 @@ impl Checker {
             .collect::<BTreeMap<_, _>>();
         for (operation, required) in self.effects[effect].clone() {
             let implementation = format!("{name}.{operation}");
+            let target = format!("{effect}.{operation}");
             self.dependency(&implementation);
-            self.dependency(&format!("{effect}.{operation}"));
+            self.dependency(&target);
             let Some(function) = self.result.functions.get(&implementation).cloned() else {
                 self.error(
                     "P300",
@@ -199,11 +201,15 @@ impl Checker {
             {
                 substitutions.insert(actual.clone(), Type::Variable(expected.clone()));
             }
-            let Type::Function(actual) =
-                substitute(&Type::Function(Box::new(function)), &substitutions)
-            else {
-                unreachable!()
-            };
+            let mut actual = function;
+            if !substitutions.is_empty() {
+                let Type::Function(specialized) =
+                    substitute(&Type::Function(Box::new(actual)), &substitutions)
+                else {
+                    unreachable!()
+                };
+                actual = *specialized;
+            }
             let parameters = &actual.parameters[1..];
             if actual.type_parameters.len() != required.type_parameters.len()
                 || parameters.len() != required.parameters.len()
@@ -229,6 +235,24 @@ impl Checker {
                 })
             {
                 self.error("P300", format!("Provider operation `{implementation}` does not conform to `{effect}.{operation}` (parameters, ownership, result, or errors)."), &provider.span);
+            }
+            let mut contracts = self.instantiated_drops(&actual, &substitutions);
+            if actual.call_contracts.contains(&implementation) || !actual.uses.is_empty() {
+                contracts.insert(implementation);
+            }
+            if !contracts.is_empty() {
+                // A direct call uses the lexical provider. A caller outside this
+                // block can dispatch to any implementation of this operation.
+                self.result
+                    .functions
+                    .get_mut(&target)
+                    .unwrap()
+                    .call_contracts
+                    .extend(contracts.iter().cloned());
+                self.provided_effects
+                    .get_mut(effect)
+                    .unwrap()
+                    .insert(operation, contracts);
             }
             self.observe_effects(&actual.uses, &provider.span);
         }

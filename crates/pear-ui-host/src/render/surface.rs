@@ -10,6 +10,30 @@ pub(super) struct Surface {
     state: State,
 }
 
+#[cfg(all(feature = "native-check", target_os = "linux"))]
+impl super::Renderer {
+    pub(crate) fn presented(&self) -> bool {
+        let gpu = self.gpu.as_ref().unwrap();
+        !gpu.lost.load(super::Ordering::Relaxed) && gpu.surface.as_ref().unwrap().state.shown
+    }
+
+    pub(crate) fn destroy_device(&self) {
+        let gpu = self.gpu.as_ref().unwrap();
+        let info = gpu.adapter.get_info();
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        println!("linux: presented on {:?} ({})", info.backend, info.name);
+        gpu.device.destroy();
+        // wgpu delivers the lost callback after the last submission completes.
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .unwrap();
+        assert!(gpu.lost.load(super::Ordering::Relaxed));
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct State {
     pub configured: bool,

@@ -17,7 +17,8 @@ It never substitutes line coverage for region coverage.
 ## Prerequisites
 
 - Rust and Cargo.
-- Node.js 18 or newer, Bash, `ar`, and GNU `timeout`.
+- Node.js 18 or newer, Bash, `ar`, and GNU `timeout`. On macOS, install
+  Homebrew coreutils.
 - `llvm-cov` and `llvm-profdata` from the active Rust toolchain's
   `llvm-tools-preview` component, or matching tools provided by the environment.
 - The workspace's normal native build dependencies.
@@ -121,3 +122,14 @@ isolated Rust workspace. This exercise verifies uncalled module measurement,
 coverage from a spawned CLI and an external Cargo example tool, a fully covered
 pass, and propagation of a real test failure. It needs the same LLVM coverage
 tools, but no third-party crates.
+
+## Native C coverage
+
+Run `bash .groundwork/scripts/check-runtime.sh` from the repository root.
+This check measures the top-level runtime C files and `runtime/ui/bindings.c`.
+The total and each measured file must reach 95 percent line coverage.
+On Linux, use GCC and GNU gcov. On macOS, use Homebrew LLVM 23 or newer
+and `openssl@3`. LLVM's gcov mode writes an intermediate text report.
+Both platforms use the same coverage gate and report format.
+On macOS, install Homebrew coreutils for GNU `timeout`.
+See the [runtime check guide](runtime.md#checks) for the other prerequisites.

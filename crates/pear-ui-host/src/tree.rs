@@ -77,6 +77,8 @@ pub struct Tree {
     still: bool,
     /// A position or a size is on its way.
     moving: bool,
+    /// The last looks found a stack layer by its rect, so a new geometry needs new looks.
+    layered: bool,
     pointer: Pointer,
     focus: Focus,
     copied: Option<String>,
@@ -107,6 +109,7 @@ impl Tree {
             now: Duration::ZERO,
             still: false,
             moving: false,
+            layered: false,
             pointer: Pointer::default(),
             focus: Focus::default(),
             copied: None,
@@ -209,7 +212,7 @@ impl Tree {
 
     /// Brings layout and positions up to date.
     fn settle(&mut self) {
-        let layout = std::mem::take(&mut self.dirty.layout);
+        let (layout, moved) = (std::mem::take(&mut self.dirty.layout), self.moving);
         if layout {
             self.arrange();
         }
@@ -222,6 +225,8 @@ impl Tree {
             self.place();
             self.placed();
         }
+        // A new layout or the end of a move can change which stack layer covers a node.
+        self.dirty.look |= self.layered && (layout || (moved && !self.moving));
         self.focus.follow = false;
     }
 

@@ -98,6 +98,11 @@ fn event(node: Id, kind: EventKind) -> Option<Event> {
 
 /// Checks the native window, and saves a picture of its scene.
 pub fn native_check(screenshot: &str, press: Press) {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("PEAR_UI_X11_CHECK").is_some() {
+        return linux_desktop(screenshot);
+    }
+
     clipboard();
 
     let mut window = open("Pear UI probe 0");
@@ -134,6 +139,53 @@ pub fn native_check(screenshot: &str, press: Press) {
     }
     close(window);
     println!("native: three sequential windows closed; own close-button action verified");
+}
+
+#[cfg(target_os = "linux")]
+fn linux_desktop(screenshot: &str) {
+    let mut window = open("Pear Linux probe");
+    let presented = |w: &Window| w.display().unwrap().renderer.presented();
+    until(&mut window, "presentation", presented);
+    window.display().unwrap().renderer.destroy_device();
+    window.redraw = true;
+    window.request_redraw();
+    until(&mut window, "presentation after device loss", presented);
+    println!("linux: device lost callback received; replacement surface presented");
+
+    // The X11 driver sends the keys and waits for each change over AT-SPI.
+    window.input(Input::Focus(2)).unwrap();
+    until(&mut window, "IBus preedit", |w| {
+        w.tree.composing()
+            && w.tree
+                .accessible()
+                .iter()
+                .any(|item| item.id == 2 && item.value == "Read one chapterue9")
+    });
+    assert!(window.events.is_empty());
+    println!("linux: New book preedit = ue9; no edit event");
+    until(&mut window, "IBus commit", |w| !w.events.is_empty());
+    let text = EventKind::Text("Read one chapteré".into());
+    assert_eq!(window.pop_event(), event(2, text));
+    assert!(!window.tree.composing());
+    println!("linux: New book commit = Read one chapteré");
+
+    until(&mut window, "external resize and scale", |w| {
+        w.display().unwrap().scale == 1.5
+            && w.scene()
+                .is_some_and(|s| (s.width, s.height) == (1200, 720))
+            && !w.redraw
+            && presented(w)
+    });
+    println!("linux: scale = 1.5; presented 1200x720");
+    until(&mut window, "AT-SPI click", |w| !w.events.is_empty());
+    assert_eq!(window.pop_event(), event(4, EventKind::Click));
+    // The driver clicks after it reads the scaled field, so a stale-scale resize cannot follow.
+    let items = window.tree.accessible();
+    let field = items.iter().find(|item| item.id == 2).unwrap();
+    assert_eq!(field.bounds.w, 752.);
+    println!("linux: Add book click reached Pear; New book stays 752 logical px wide");
+    window.screenshot(screenshot).unwrap();
+    close(window);
 }
 
 fn clipboard() {

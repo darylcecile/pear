@@ -24,12 +24,14 @@
   ],
   "main": "./client/extension.js",
   "scripts": {
-    "package": "vsce package"
+    "package": "vsce package",
+    "test:live": "node test/run.js"
   },
   "dependencies": {
     "vscode-languageclient": "12.0.0"
   },
   "devDependencies": {
+    "@vscode/test-electron": "4.0.0",
     "@vscode/vsce": "4.1.1"
   },
   "overrides": {

@@ -53,6 +53,8 @@ pub(crate) struct Loan {
 pub(crate) struct Environment {
     pub scopes: Vec<BTreeMap<String, Binding>>,
     pub moved: BTreeSet<Place>,
+    // A move on any path prevents reads. Only a move on every path prevents cleanup.
+    pub definitely_moved: BTreeSet<Place>,
     // Present only in a fired view handler. Reassignment cannot revive a row index.
     pub row_changes: Option<views::RowChanges>,
     pub loans: Vec<Loan>,
@@ -64,6 +66,7 @@ impl Default for Environment {
         Self {
             scopes: vec![BTreeMap::new()],
             moved: BTreeSet::new(),
+            definitely_moved: BTreeSet::new(),
             row_changes: None,
             loans: vec![],
             pending_assertions: BTreeMap::new(),
@@ -108,6 +111,14 @@ impl Environment {
             }
         }
         self.moved.clear();
+        self.definitely_moved.clear();
+        if let Some((first, rest)) = branches.split_first() {
+            self.definitely_moved.clone_from(&first.definitely_moved);
+            self.definitely_moved.retain(|place| {
+                rest.iter()
+                    .all(|edge| edge.definitely_moved.contains(place))
+            });
+        }
         self.loans.clear();
         self.pending_assertions.clear();
         for branch in branches {
@@ -189,6 +200,19 @@ impl Checker {
         }
     }
 
+    pub(crate) fn global_conflict(&mut self, global: &str, mode: Ownership, span: &Span) {
+        let access = match mode {
+            Ownership::Ref => "read",
+            Ownership::Mut => "change",
+            Ownership::Take => "take",
+        };
+        self.error(
+            "P204",
+            format!("This call can {access} global `{global}` while it is borrowed."),
+            span,
+        );
+    }
+
     pub(crate) fn access(&mut self, expression: &Expr, mode: Ownership) {
         let Some((place, binding)) = self.place(expression) else {
             if mode == Ownership::Mut {
@@ -246,21 +270,37 @@ impl Checker {
                 && loan.place.overlaps(&place)
                 && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
         }) {
-            self.error(
-                "P204",
-                format!(
-                    "Access to `{}` overlaps an active exclusive borrow or ownership transfer.",
-                    self.source_text(expression)
-                ),
-                &expression.span,
-            );
+            let source = self.source_text(expression);
+            if let ExprKind::Name(name) = &expression.kind
+                && binding.global.is_some()
+                && *name != source
+            {
+                self.global_conflict(name, mode, &expression.span);
+            } else {
+                self.error(
+                    "P204",
+                    format!("Access to `{source}` overlaps an active exclusive borrow or ownership transfer."),
+                    &expression.span,
+                );
+            }
         }
         if mode == Ownership::Take {
+            if self.has_capturing_destructors {
+                self.environment.definitely_moved.insert(place.clone());
+            }
             self.environment.moved.insert(place);
         }
     }
 
     pub(crate) fn release_last_uses(&mut self, future: &BTreeSet<String>) {
+        if self
+            .environment
+            .loans
+            .iter()
+            .all(|loan| loan.task.is_some())
+        {
+            return;
+        }
         let mut future = future.clone();
         let called = future
             .iter()
@@ -285,6 +325,8 @@ impl Checker {
                             }
                         }
                     }
+                    // The module-wide scan already includes all remaining callees.
+                    break;
                 }
             }
         }

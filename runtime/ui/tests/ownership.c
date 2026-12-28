@@ -136,7 +136,7 @@ static void ordered_remove(void) {
     assert(dropped == 1);
 }
 
-int main(void) {
+void runtime_ui_ownership(void) {
     state_lifetime(0);
     state_lifetime(1);
     row_lifetime();
@@ -145,3 +145,9 @@ int main(void) {
     worker_release();
     ordered_remove();
 }
+
+#ifndef PEAR_UI_RUNTIME_TEST
+int main(void) {
+    runtime_ui_ownership();
+}
+#endif

@@ -127,10 +127,13 @@ Pure runtime operations execute in an actual Wasmtime process.
 The [Apple Silicon journey](releases.md#journey) runs ASan and UBSan.
 Check large integer and Float comparisons without assuming extended
 precision for `long double`.
-The Linux native driver runs ASan, UBSan, LSan, and a separate TSan execution.
-`runtime/tests/lsan.supp` suppresses only the host libp11-kit constructor's
-29-byte locale allocation. It does not suppress Pear code.
-The log retains the suppression count.
+The native driver runs ASan, UBSan, LSan, and a separate TSan execution on
+Linux and macOS. The Linux suppression covers the host libp11-kit constructor's
+29-byte locale allocation. The macOS suppressions match Apple's libcurl proxy
+discovery and font cache frames. Standalone libcurl and AppKit/CoreText programs
+reproduce the allocations after releasing owned objects. The suppressions do
+not match Pear code.
+The sanitizer log records the suppression count.
 TSan checks the real overlap, lock, provider, and shared-read journeys.
 It supplements the explicit synchronization and join assertions.
 
@@ -203,15 +206,24 @@ node /path/to/groundwork/skills/verify-work/verify.mjs verify runtime-native run
 
 `runtime-native` builds and runs the C tests three times.
 The first execution uses memory and undefined-behavior sanitizers.
+It stops on the first undefined-behavior report.
 The second execution uses ThreadSanitizer.
-The third execution collects GCC coverage.
-The driver runs each invocation in `.groundwork/cache/runtime-check-PID`.
+The third execution collects C coverage. Linux uses GCC and GNU gcov.
+macOS uses Homebrew LLVM 23 or newer, `llvm-cov gcov`, and `openssl@3`.
+Apple Clang does not support LeakSanitizer at the required setting.
+Both platforms need Node.js, Cargo, libcurl, and GNU `timeout`.
+On macOS, install Homebrew coreutils.
+The driver builds `pear-ui-host` with Cargo. It enables `PEAR_UI` and links the
+real host library in all three builds. The C driver does not instrument the
+Rust host library. The UI tests use headless windows.
+
+The driver runs each invocation in a new `.groundwork/cache/runtime-check-ID`.
 It copies full build, test, sanitizer, and coverage evidence to Groundwork.
 Build logs include actual compiler versions, quoted commands, and exit statuses.
-Successful clean builds therefore retain nonempty, meaningful build evidence.
-`runtime-coverage.mjs` requires every `runtime/*.c` file in the GCC report.
-There are no C implementation exclusions.
-Each source file must meet 95 percent line coverage.
+`runtime-coverage.mjs` measures every `runtime/*.c` file and
+`runtime/ui/bindings.c`. The total and each measured file must reach 95 percent
+line coverage. The driver saves the raw gcov report for the current platform
+and writes the same `coverage.json` and `report.txt` on both platforms.
 Branch and function coverage are reported, not mislabeled as line coverage.
 
 `runtime-metadata` runs only `cargo test -p pear-runtime`.

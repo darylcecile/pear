@@ -30,9 +30,30 @@ The host never calls Pear code. Only the main task can use a window.
 
 ## Checks
 
-The `ui-*` checks need no display. They use headless windows.
-Before a release, also use a real window with the keyboard and a screen reader
-on Linux x86_64 and macOS arm64. Record these results separately.
+Most `ui-*` checks use headless windows. Two checks open native windows:
+
+- `ui-session-native` checks the window life cycle on macOS. It also replays
+  input method, preference and scale events.
+- `ui-linux-desktop` runs `bash .groundwork/scripts/check-ui-linux.sh`.
+  Use the Ubuntu packages in the Linux desktop step of `release.yml`.
+  The check starts Xvfb and a private D-Bus session. Mesa draws the window
+  before and after the test destroys the GPU device. A separate AT-SPI client
+  checks control names and roles and clicks **Add book**. IBus composes `é`
+  in **New book**. The check reads the field bounds after an external resize
+  and a change from 96 to 144 DPI. It does not move the window. The probe
+  checks Pear's scale and the field width after the click.
+  Inspect `native-ui.png` and `linux-ui.log`.
+
+After an X11 DPI change, winit 0.30 `scale_factor()` keeps the old value until
+the window moves. Thus Pear keeps the scale from the last `ScaleFactorChanged`.
+The first move after the change makes winit send the scale again, and the
+window grows by 1.5 times a second time. This is a winit fault. Do not hide
+it in the driver. The fix is open upstream:
+<https://github.com/rust-windowing/winit/pull/4852>.
+
+Before a release, check spoken screen-reader output and live window resize on
+physical Linux and macOS desktops. Move a window between monitors. Check
+Wayland separately. The software GPU test does not cover hardware failure.
 
 User documentation is in `docs/ui.md`. Its performance numbers are targets.
 Do not change them to results without a saved measurement.

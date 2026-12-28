@@ -10,16 +10,15 @@ class Pear < Formula
   depends_on "openssl@3"
 
   def install
-    ENV["LLVM_SYS_201_PREFIX"] = Formula["llvm@20"].opt_prefix
-    system "cargo", "build", "--locked", "--release", "-p", "pear-cli", "--bin", "pear"
-    system "cargo", "build", "--locked", "--release", "-p", "pear-ui-host"
-    bin.install "target/release/pear"
-    (share/"pear/runtime").install Dir["runtime/*.{c,h,inc}"]
-    (share/"pear/runtime").install "runtime/desktop"
-    (share/"pear/runtime/ui").install "runtime/ui/bindings.c", "runtime/ui/pear_ui.h",
-                                      "target/release/libpear_ui_host.a",
-                                      "target/release/libpear_ui_host.dylib"
-    (share/"pear").install "stdlib", "examples", "docs"
+    ENV["LLVM_SYS_201_PREFIX"] = formula_opt_prefix("llvm@20")
+    system "cargo", "install", *std_cargo_args(path: "crates/pear-cli")
+    system "cargo", "build", "--locked", "--release", "--lib", "-p", "pear-ui-host"
+    (pkgshare/"runtime").install Dir["runtime/*.{c,h,inc}"]
+    (pkgshare/"runtime").install "runtime/desktop"
+    (pkgshare/"runtime/ui").install "runtime/ui/bindings.c", "runtime/ui/pear_ui.h",
+                                    "target/release/libpear_ui_host.a",
+                                    "target/release/libpear_ui_host.dylib"
+    pkgshare.install "stdlib", "examples", "docs"
   end
 
   test do

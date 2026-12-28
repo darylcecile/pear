@@ -248,6 +248,7 @@ settings. The names are `background`, `surface`, `raised`, `text`, `muted`,
 `accent`, `on_accent`, `danger`, `on_danger`, `border`, `focus` and `track`.
 `ui.rgb(63, 112, 24)` gives a fixed color. It does not change with the settings.
 If you set only `background`, Pear picks a text color with enough contrast.
+For a translucent `background`, Pear uses the color that shows through it.
 
 ## Built-in widgets
 
@@ -656,8 +657,9 @@ Close it before you open the next one. Headless windows have no such limit.
 ## Platforms and limits
 
 - `std.ui` supports macOS on arm64 and Linux on x86_64.
-  The Linux window and screen reader code has not run on a real desktop yet.
-  Headless windows and the checks in this page run on macOS.
+  On Linux, an automated check runs the window, the AT-SPI screen reader
+  interface and the IBus input method on X11 under Xvfb, with software Vulkan.
+  It does not check Wayland, spoken output, a real GPU or physical monitors.
 - On macOS, a screen reader can reveal an item in a scroll area,
   but it gets no action to scroll by one page.
 - The host is a Rust library. It uses winit, wgpu, taffy, parley and AccessKit.

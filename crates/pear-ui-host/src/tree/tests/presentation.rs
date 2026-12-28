@@ -96,7 +96,19 @@ fn a_reader_sees_the_color_behind_a_stacked_label_and_skips_empty_text() {
         ..bounds.clone()
     });
     let label = part(4, Kind::Text, Role::None, "Title", Flags::default()).style(bounds);
-    let stack = group(2, Kind::Stack, vec![back, label]);
+    // A small layer does not hide the one behind it.
+    let dot = part(7, Kind::Canvas, Role::Image, "", Flags::default())
+        .flags(|flags| flags.decorative = true)
+        .style(Style {
+            width: Some(8.0),
+            height: Some(8.0),
+            look: Look {
+                background: Some(Color::Fixed(Rgba([1.0; 4]))),
+                ..Look::default()
+            },
+            ..Style::default()
+        });
+    let stack = group(2, Kind::Stack, vec![back, dot, label]);
     let field = part(5, Kind::Input, Role::None, "value", FOCUS);
     let tree = open(column(vec![stack, field, text(6, "")]));
     let items = tree.accessible();
@@ -176,4 +188,154 @@ fn a_chart_label_scales_with_its_canvas_and_custom_slider_uses_the_full_width() 
     tree.commit(frame(column(vec![chart])));
     tree.input(Input::Focus(2));
     assert_eq!(values(&key(&mut tree, Key::Right)), [2000.0]);
+}
+
+#[test]
+fn a_translucent_background_gets_text_that_the_audit_accepts() {
+    let gray = Rgba([0.9, 0.9, 0.9, 0.5]);
+    let shade = Rgba([0.0, 0.0, 0.0, 0.6]);
+    let mid = Rgba([150.0 / 255.0, 150.0 / 255.0, 150.0 / 255.0, 192.0 / 255.0]);
+    let faint = Rgba([1.0, 1.0, 1.0, 10.0 / 255.0]);
+    let clear = Rgba([0.0; 4]);
+    let slate = Rgba([119.0 / 255.0, 119.0 / 255.0, 119.0 / 255.0, 1.0]);
+    let filled = |color| Style {
+        look: Look {
+            background: Some(Color::Fixed(color)),
+            ..Look::default()
+        },
+        ..Style::default()
+    };
+    let cases = [
+        (true, gray, clear),
+        (false, shade, clear),
+        (true, mid, clear),
+        (false, faint, slate),
+    ];
+    for (dark, background, page) in cases {
+        let button = button(2, "Save").style(filled(background));
+        let mut tree = Tree::new(400.0, 300.0, 2.0);
+        tree.input(Input::DarkMode(dark));
+        let page = group(3, Kind::Column, vec![button]).style(filled(page));
+        tree.commit(frame(column(vec![page])));
+        let scene = tree.tick(Duration::ZERO).scene.unwrap();
+        let painted = scene.items.iter().find_map(|item| match &item.shape {
+            Shape::Glyphs(run) => Some(run.color),
+            _ => None,
+        });
+        let items = tree.accessible();
+        let (color, behind) = items[0].colors.unwrap();
+        assert_eq!(painted, Some(color));
+        assert!(contrast(color, behind) >= 4.5);
+        assert!(crate::a11y::audit(&items).is_empty());
+        // The hover and press shades keep the text readable.
+        point(&mut tree, 2);
+        tree.tick(Duration::ZERO);
+        assert!(crate::a11y::audit(&tree.accessible()).is_empty());
+        tree.input(Input::PointerDown);
+        tree.tick(Duration::ZERO);
+        assert!(crate::a11y::audit(&tree.accessible()).is_empty());
+    }
+}
+
+#[test]
+fn a_stacked_label_follows_the_layer_that_covers_it_after_a_resize_or_a_move() {
+    let black = Rgba([0.0, 0.0, 0.0, 1.0]);
+    let glass = Rgba([1.0, 1.0, 1.0, 0.2]);
+    let filled = |color| Look {
+        background: Some(Color::Fixed(color)),
+        ..Look::default()
+    };
+    let page = |width| {
+        let back = group(3, Kind::Column, vec![]).style(Style {
+            width: Some(width),
+            height: Some(40.0),
+            animate_ms: Some(100),
+            look: filled(black),
+            ..Style::default()
+        });
+        let label = text(4, "Title").style(Style {
+            look: filled(glass),
+            ..Style::default()
+        });
+        column(vec![group(2, Kind::Stack, vec![back, label])])
+    };
+    let behind = |tree: &Tree| node(tree, 4).colors.unwrap().1;
+    let mut tree = open(page(200.0));
+    let page_color = behind(&tree);
+    let on_black = crate::tree::theme::over(glass, black);
+    let resize = |tree: &mut Tree, width| {
+        tree.input(Input::Resize {
+            width,
+            height: 300.0,
+            scale: 2.0,
+        });
+        tree.tick(Duration::ZERO);
+        behind(tree)
+    };
+    assert_eq!(resize(&mut tree, 200.0), on_black);
+    assert_eq!(resize(&mut tree, 400.0), page_color);
+    tree.commit(frame(page(400.0)));
+    tree.tick(Duration::ZERO);
+    tree.tick(Duration::from_millis(100));
+    assert_eq!(behind(&tree), on_black);
+}
+
+#[test]
+fn a_stacked_label_reads_on_the_top_layer_that_covers_it() {
+    let glass = Rgba([1.0, 1.0, 1.0, 0.2]);
+    let filled = |color| Look {
+        background: Some(color),
+        ..Look::default()
+    };
+    let layer = |id, width, color| {
+        group(id, Kind::Column, vec![]).style(Style {
+            width: Some(width),
+            height: Some(40.0),
+            look: filled(color),
+            ..Style::default()
+        })
+    };
+    let black = layer(3, 200.0, Color::Fixed(Rgba([0.0, 0.0, 0.0, 1.0])));
+    // This layer has the color of the page, but it still hides the black layer.
+    let page = layer(4, 400.0, Color::Theme(Token::Background));
+    let label = text(5, "Title").style(Style {
+        width: Some(120.0),
+        look: filled(Color::Fixed(glass)),
+        ..Style::default()
+    });
+    let stack = group(2, Kind::Stack, vec![black, page, label]);
+    let tree = open(column(vec![stack]));
+    let background = crate::tree::theme::Theme::default().token(Token::Background);
+    let behind = crate::tree::theme::over(glass, background);
+    assert_eq!(node(&tree, 5).colors.unwrap().1, behind);
+}
+
+#[test]
+fn a_stacked_label_uses_its_parent_when_the_covering_layer_is_too_deep() {
+    let filled = |color| Look {
+        background: Some(Color::Fixed(color)),
+        ..Look::default()
+    };
+    let layer = |id, size, color| {
+        group(id, Kind::Column, vec![]).style(Style {
+            width: Some(size),
+            height: Some(size),
+            look: filled(color),
+            ..Style::default()
+        })
+    };
+    let mut inside = vec![layer(3, 200.0, Rgba([0.0, 0.0, 0.0, 1.0]))];
+    // Small dots above the black layer that do not cover the label.
+    let dots = (0..crate::tree::hover::LAYERS as Id)
+        .map(|n| layer(10 + n, 4.0, Rgba([1.0, 0.0, 0.0, 1.0])));
+    inside.extend(dots);
+    inside.push(text(5, "Title").style(Style {
+        width: Some(120.0),
+        look: filled(Rgba([1.0, 1.0, 1.0, 0.2])),
+        ..Style::default()
+    }));
+    let tree = open(column(vec![group(2, Kind::Stack, inside)]));
+    let background = crate::tree::theme::Theme::default().token(Token::Background);
+    let behind = crate::tree::theme::over(Rgba([1.0, 1.0, 1.0, 0.2]), background);
+    assert_eq!(node(&tree, 5).colors.unwrap().1, behind);
 }

@@ -1,0 +1,11 @@
+# Apple's libcurl retains a 64-byte libdispatch allocation in proxy discovery.
+# A program with only curl_global_init and curl_global_cleanup reproduces it.
+leak:Curl_macos_init
+
+# AppKit/CoreText alone reproduce these font registry, fallback and class-init
+# allocations after all owned objects are released and the autorelease pool drains.
+leak:TRequestCache::AddResultForRequest
+leak:TGlobalFontRegistryImp::RendezvousWithServer
+leak:TDescriptorSource::CopyDescriptorUncached
+leak:XTypeXPCClient XTCopyPropertiesForFont:keys:scope:options:
+leak:+[NSFont initialize]

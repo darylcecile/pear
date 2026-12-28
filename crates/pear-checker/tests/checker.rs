@@ -1599,6 +1599,194 @@ fn methods_alias_modes_and_scope_end_release() {
     );
 }
 
+fn rejects_fruits_alias(text: &str) {
+    rejects_alias_at(text, "fruits");
+}
+
+fn rejects_alias_at(text: &str, target: &str) {
+    let result = checked(text);
+    let start = text.rfind(target).unwrap();
+    assert!(
+        result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "P204"
+                && diagnostic.span.file == "test.pr"
+                && diagnostic.span.start.offset == start
+                && diagnostic.span.end.offset == start + target.len()
+        }),
+        "expected P204 at the final `{target}` in:\n{text}\n{:#?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn implicit_calls_borrow_the_globals_they_change() {
+    rejects_alias_at(
+        r#"var fruits = ["Anjou", "Bosc"]
+class Clear { destruct() { fruits = [] } }
+let x = fruits[0]
+if true {
+  let fruits = 1
+  scope { let c = Clear() }
+}
+log(x)"#,
+        "{ let c = Clear() }",
+    );
+    for (declarations, action) in [
+        (
+            "class Clear { construct() { fruits = [] } }",
+            "let make = Clear\nlet c = make()",
+        ),
+        (
+            "fn reset() -> Nat { fruits = []\nreturn 0 }\nclass Clear { var count: Nat = reset() }",
+            "let c = Clear()",
+        ),
+        (
+            "class Clear { destruct() { fruits = [] } }\nfn reset() { let c = Clear()\nreturn }",
+            "reset()",
+        ),
+        (
+            "class Clear { destruct() { fruits = [] } }
+state S { start Empty
+Empty on Put(take c: Clear) -> Full(c)
+Full(c) on Discard -> Empty }
+let full = Put(take S(), take Clear())",
+            "let empty = Discard(take full)",
+        ),
+        (
+            "class Clear { destruct() { fruits = [] } }
+state S { start Empty
+Empty on Put(take c: Clear) -> Full(c) }
+var holder = S()",
+            "scope { let c = Clear()\nif len(items) == 0 { holder = Put(take holder, take c) } }",
+        ),
+        (
+            "effect Reset { fn clear() }\nclass Provider { fn clear() { fruits = [] } }\nfn reset() { Reset.clear() }",
+            "provide Reset = Provider() { reset() }",
+        ),
+        (
+            "effect Reset { fn clear() }
+class Wipe { fn clear() { fruits = [] } }
+class Guard { destruct() { Reset.clear() } }
+fn work() { let g = Guard() }",
+            "provide Reset = Wipe() { work() }",
+        ),
+        (
+            "effect Audit { fn record(line: String)
+  fn flush() }
+class Forward { fn record(line: String) { Audit.flush() }
+  fn flush() { fruits = [] } }",
+            "provide Audit = Forward() { Audit.record(\"x\") }",
+        ),
+        (
+            "effect Audit { fn note() }
+effect Store { fn save() uses Audit
+  fn clear() }
+class Disk { fn save() uses Audit { Audit.note() }
+  fn clear() { fruits = [] } }
+class Quiet { fn note() {} }
+class Reset { fn note() { Store.clear() } }",
+            "provide Audit = Quiet() {
+    provide Store = Disk() {
+      provide Audit = Reset() { Store.save() }
+    }
+  }",
+        ),
+    ] {
+        let source = format!(
+            "var fruits = [\"Anjou\", \"Bosc\"]\n{declarations}
+fn show(mut items: List[String]) {{
+  {action}
+  log(items[0])
+}}
+show(mut fruits)"
+        );
+        rejects_fruits_alias(&source);
+        if declarations.contains("uses Audit") {
+            rejects_fruits_alias(&source.replace("Audit", "Trace"));
+        }
+    }
+}
+
+#[test]
+fn releasing_an_existing_owner_borrows_its_nested_destructor_globals() {
+    for release in [
+        "pending = []",
+        "data.remove(mut pending, 0)",
+        "discard(take pending)",
+        "provide Dispose = Provider() { Dispose.drop_all(take pending) }",
+        "match pending { _ => {} }",
+    ] {
+        rejects_fruits_alias(&format!(
+            r#"
+import std.data as data
+var fruits = ["Anjou", "Bosc"]
+class Clear {{ destruct() {{ fruits = [] }} }}
+class Box[T] {{ construct(take value: T) {{}} }}
+var pending = [Box(take Box(take Clear()))]
+fn discard(take boxes: List[Box[Box[Clear]]]) {{}}
+effect Dispose {{ fn drop_all[T](take value: T) }}
+class Provider {{ fn drop_all[U](take value: U) {{}} }}
+fn show(mut items: List[String]) {{
+  {release}
+  log(items[0])
+}}
+show(mut fruits)
+"#
+        ));
+    }
+}
+
+#[test]
+fn try_releases_an_owner_returned_only_on_success() {
+    for action in [
+        "let n = try approve()\n  return lease",
+        "return keep(take lease, try approve())",
+    ] {
+        rejects_fruits_alias(&format!(
+            r#"var fruits = ["Anjou", "Bosc"]
+class Lease {{ destruct() {{ fruits = [] }} }}
+class Refused {{}}
+fn approve() -> Nat fails Refused {{ return Err(Refused()) }}
+fn keep(take lease: Lease, n: Nat) -> Lease {{ return lease }}
+fn open(take lease: Lease) -> Lease fails Refused {{
+  {action}
+}}
+fn show(mut items: List[String]) -> Lease fails Refused {{
+  match open(take Lease()) {{
+    Ok(lease) => {{ return lease }}
+    Err(problem) => {{ log(items[0])
+      return Err(problem) }}
+  }}
+}}
+match show(mut fruits) {{ Ok(lease) => log("open")
+Err(problem) => log("refused") }}"#
+        ));
+    }
+}
+
+#[test]
+fn callbacks_use_the_active_provider_and_can_return_an_owner() {
+    accepts(
+        r#"var lines: List[String] = []
+effect Audit { fn record(line: String) }
+class Memory { fn record(line: String) { lines = [line] } }
+class Silent { fn record(line: String) { log(line) } }
+class Lease { destruct() { lines = [] } }
+fn each(names: List[String], f: fn(String) -> Unit uses Audit) {
+  for n in names { f(n) }
+}
+fn greet(mut names: List[String], take lease: Lease) -> Lease {
+  each(names, fn(n: String) { Audit.record(n) })
+  return lease
+}
+provide Audit = Memory() { Audit.record("m") }
+provide Audit = Silent() {
+  let owner = greet(mut lines, take Lease())
+  each(lines, fn(n: String) { Audit.record(n) })
+}"#,
+    );
+}
+
 #[test]
 fn global_and_closure_captures_participate_in_task_race_checks() {
     rejects(

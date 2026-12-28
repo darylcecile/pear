@@ -27,6 +27,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ownership::{Binding, Environment};
 
+enum Resource<'a> {
+    Destructor(&'a str),
+    Parameter(&'a str),
+    Opaque,
+}
+
 #[derive(Clone)]
 struct Definition {
     exported: bool,
@@ -57,6 +63,7 @@ struct Namespace {
 #[derive(Clone)]
 struct FunctionContext {
     signature: FunctionType,
+    first_local: u64,
     exported: bool,
     observed_uses: BTreeSet<String>,
     observed_fails: BTreeSet<Type>,
@@ -69,8 +76,18 @@ struct FunctionContext {
 
 #[derive(Default)]
 struct LoopFrame {
+    scope_depth: usize,
+    owner_depth: usize,
     breaks: Vec<Environment>,
     continues: Vec<Environment>,
+}
+
+type ProviderOperations = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(PartialEq, Eq)]
+struct ProviderSummary {
+    captures: BTreeMap<String, Ownership>,
+    uses: BTreeSet<String>,
 }
 
 struct Checker {
@@ -95,9 +112,12 @@ struct Checker {
     reused: BTreeSet<String>,
     previous_functions: BTreeMap<String, FunctionType>,
     function_captures: BTreeMap<String, BTreeMap<String, Ownership>>,
+    has_capturing_destructors: bool,
+    unfinished_owners: Vec<String>,
     state_fields: BTreeMap<String, BTreeMap<String, Vec<Type>>>,
     previous_captures: BTreeMap<String, BTreeMap<String, Ownership>>,
-    provided_effects: BTreeSet<String>,
+    provided_effects: BTreeMap<String, ProviderOperations>,
+    provider_summaries: BTreeMap<String, ProviderSummary>,
     builtin_bounds: BTreeMap<String, BTreeMap<String, BTreeSet<pear_runtime::BuiltinBound>>>,
     closure_captures: BTreeMap<String, Vec<ownership::Place>>,
     literal_inference_errors: BTreeMap<NodeId, Vec<Diagnostic>>,
@@ -158,7 +178,7 @@ impl Checker {
         let mut previous_functions = BTreeMap::new();
         let builtin_bounds = pear_runtime::builtin_bounds();
         let mut policy = BTreeSet::from([format!(
-            "source-stdlib-call-contracts-v4:{builtin_bounds:?}"
+            "source-stdlib-call-contracts-v5:{builtin_bounds:?}"
         )]);
         if result.entry.program.has_views || result.modules.contains_key("std.ui") {
             policy.insert("view-build-contracts-v1".into());
@@ -217,11 +237,17 @@ impl Checker {
             next_identity: 1,
             emit: true,
             reused,
+            has_capturing_destructors: captures.keys().any(|name| name.ends_with(".destruct"))
+                || previous_functions
+                    .iter()
+                    .any(|(name, f)| name.ends_with(".destruct") && !f.uses.is_empty()),
+            unfinished_owners: vec![],
             previous_functions,
             function_captures: captures.clone(),
             state_fields: BTreeMap::new(),
             previous_captures: captures,
-            provided_effects: BTreeSet::new(),
+            provided_effects: BTreeMap::new(),
+            provider_summaries: BTreeMap::new(),
             builtin_bounds,
             closure_captures: BTreeMap::new(),
             literal_inference_errors: BTreeMap::new(),
@@ -300,18 +326,21 @@ impl Checker {
             .retain(|name, _| self.definitions.contains_key(name) || primitives.contains_key(name));
         self.resolve_imports(&units);
         self.resolve_declarations();
-        // Effects, errors, and inferred call requirements form a finite
-        // monotone fixed point over declared types and generic parameters.
+        // All inference passes and the diagnostic pass check the same bodies.
+        let functions = self
+            .definitions
+            .iter()
+            .filter_map(|(name, definition)| {
+                let DefinitionKind::Function(function) = &definition.kind else {
+                    return None;
+                };
+                let mut function = function.clone();
+                function.exported = definition.exported;
+                Some((name.clone(), definition.module.clone(), function))
+            })
+            .collect::<Vec<_>>();
         self.emit = false;
-        let bound = self.definitions.len().saturating_mul(2) + 2;
-        for _ in 0..bound {
-            let before = self.result.functions.clone();
-            let captures = self.function_captures.clone();
-            self.check_units(&units);
-            if before == self.result.functions && captures == self.function_captures {
-                break;
-            }
-        }
+        self.infer_contracts(&units, &functions);
         if !self.reused.is_empty()
             && (self.result.functions != self.previous_functions
                 || self.function_captures.iter().any(|(name, captures)| {
@@ -324,16 +353,10 @@ impl Checker {
         {
             self.reused.clear();
             self.result.dependencies.remove("cache:reused");
-            for _ in 0..bound {
-                let before = self.result.functions.clone();
-                self.check_units(&units);
-                if before == self.result.functions {
-                    break;
-                }
-            }
+            self.infer_contracts(&units, &functions);
         }
         self.emit = true;
-        self.check_units(&units);
+        self.check_units(&units, &functions);
         if self.has_views {
             views::check_purity(&mut self, &units);
         }
@@ -361,7 +384,34 @@ impl Checker {
         self.result
     }
 
-    fn check_units(&mut self, units: &BTreeMap<String, ModuleUnit>) {
+    fn infer_contracts(
+        &mut self,
+        units: &BTreeMap<String, ModuleUnit>,
+        functions: &[(String, String, FunctionDecl)],
+    ) {
+        // Effects, errors, global captures and inferred call requirements form a finite
+        // monotone fixed point over declared types and generic parameters.
+        let bound = self.definitions.len().saturating_mul(2) + 2;
+        for _ in 0..bound {
+            let before = self.result.functions.clone();
+            let captures = self.function_captures.clone();
+            self.check_units(units, functions);
+            let providers = self.provider_summaries();
+            if before == self.result.functions
+                && captures == self.function_captures
+                && providers == self.provider_summaries
+            {
+                break;
+            }
+            self.provider_summaries = providers;
+        }
+    }
+
+    fn check_units(
+        &mut self,
+        units: &BTreeMap<String, ModuleUnit>,
+        functions: &[(String, String, FunctionDecl)],
+    ) {
         for (module, unit) in units {
             self.module = module.clone();
             self.environment = Environment::default();
@@ -369,31 +419,20 @@ impl Checker {
             self.generics.clear();
             self.task_scopes.clear();
             self.provided_effects.clear();
-            self.check_block(
-                &Block {
-                    statements: unit.program.statements.clone(),
-                    span: unit.program.span.clone(),
-                },
-                false,
-                false,
-            );
+            self.check_statements(&unit.program.statements, &unit.program.span, false, false);
             self.globals
                 .insert(module.clone(), self.environment.clone());
         }
-        let declarations = self.definitions.clone();
-        for (name, definition) in declarations {
-            if let DefinitionKind::Function(mut function) = definition.kind {
-                if self.reused.contains(&format!("body:{name}")) {
-                    self.result
-                        .dependencies
-                        .entry("cache:reused".into())
-                        .or_default()
-                        .extend([format!("body:{name}"), format!("type:{name}")]);
-                    continue;
-                }
-                function.exported = definition.exported;
-                self.check_function(&name, &definition.module, &function);
+        for (name, module, function) in functions {
+            if self.reused.contains(&format!("body:{name}")) {
+                self.result
+                    .dependencies
+                    .entry("cache:reused".into())
+                    .or_default()
+                    .extend([format!("body:{name}"), format!("type:{name}")]);
+                continue;
             }
+            self.check_function(name, module, function);
         }
     }
 
@@ -433,7 +472,9 @@ impl Checker {
     }
 
     fn dependency(&mut self, name: &str) {
-        if let Some(context) = &mut self.context {
+        if self.emit
+            && let Some(context) = &mut self.context
+        {
             context.dependencies.insert(format!("type:{name}"));
         }
     }
@@ -512,31 +553,39 @@ impl Checker {
     }
 
     fn linear_type(&self, ty: &Type) -> bool {
-        self.ownership_type(ty, true)
+        self.any_resource(ty, |_| true)
     }
 
-    fn ownership_type(&self, ty: &Type, destructors: bool) -> bool {
+    fn any_resource(&self, ty: &Type, mut matches: impl FnMut(Resource<'_>) -> bool) -> bool {
         fn visit(
             checker: &Checker,
             ty: &Type,
-            destructors: bool,
+            matches: &mut impl FnMut(Resource<'_>) -> bool,
             visiting: &mut BTreeSet<String>,
         ) -> bool {
             match ty {
                 Type::Named(name, arguments) => {
                     if let Some(refinement) = checker.result.refinements.get(name) {
-                        return visit(checker, &refinement.base, destructors, visiting);
+                        return visit(checker, &refinement.base, matches, visiting);
                     }
                     if let Some(Definition {
                         kind: DefinitionKind::Class(class),
                         ..
                     }) = checker.definitions.get(name)
                     {
-                        if destructors && class.destructor.is_some() {
+                        if class.destructor.is_some() && matches(Resource::Destructor(name)) {
                             return true;
                         }
-                        if !visiting.insert(name.clone()) {
+                        let Some(fields) =
+                            checker.fields.get(name).filter(|fields| !fields.is_empty())
+                        else {
                             return false;
+                        };
+                        if !visiting.insert(name.clone()) {
+                            // A nested Box[Box[T]] may still own T. Do not expand recursive fields.
+                            return arguments
+                                .iter()
+                                .any(|ty| visit(checker, ty, matches, visiting));
                         }
                         let substitutions = class
                             .type_parameters
@@ -544,19 +593,14 @@ impl Checker {
                             .cloned()
                             .zip(arguments.iter().cloned())
                             .collect();
-                        let linear = checker
-                            .fields
-                            .get(name)
-                            .into_iter()
-                            .flat_map(|fields| fields.values())
-                            .any(|(field, _)| {
-                                visit(
-                                    checker,
-                                    &declarations::substitute(field, &substitutions),
-                                    destructors,
-                                    visiting,
-                                )
-                            });
+                        let linear = fields.values().any(|(field, _)| {
+                            visit(
+                                checker,
+                                &declarations::substitute(field, &substitutions),
+                                matches,
+                                visiting,
+                            )
+                        });
                         visiting.remove(name);
                         linear
                     } else {
@@ -566,23 +610,27 @@ impl Checker {
                                 name.as_str(),
                                 "std.secret.Secret" | "std.json.Value" | "std.json.Cursor"
                             )
+                            && matches(Resource::Opaque)
                             || arguments
                                 .iter()
-                                .any(|argument| visit(checker, argument, destructors, visiting))
+                                .any(|argument| visit(checker, argument, matches, visiting))
                     }
                 }
                 Type::Tuple(items) => items
                     .iter()
-                    .any(|item| visit(checker, item, destructors, visiting)),
+                    .any(|item| visit(checker, item, matches, visiting)),
                 Type::Result(ok, error) => {
-                    visit(checker, ok, destructors, visiting)
-                        || visit(checker, error, destructors, visiting)
+                    visit(checker, ok, matches, visiting)
+                        || visit(checker, error, matches, visiting)
                 }
-                Type::Task(value) => visit(checker, value, destructors, visiting),
-                Type::Function(function) => function
-                    .call_contracts
-                    .iter()
-                    .any(|contract| contract.starts_with("$closure:")),
+                Type::Task(value) => visit(checker, value, matches, visiting),
+                Type::Function(function) => {
+                    function
+                        .call_contracts
+                        .iter()
+                        .any(|contract| contract.starts_with("$closure:"))
+                        && matches(Resource::Opaque)
+                }
                 Type::State { machine, stage } => checker
                     .state_fields
                     .get(machine)
@@ -590,12 +638,13 @@ impl Checker {
                     .flat_map(|stages| stages.iter())
                     .filter(|(name, _)| stage.as_ref().is_none_or(|stage| stage == *name))
                     .flat_map(|(_, fields)| fields)
-                    .any(|field| visit(checker, field, destructors, visiting)),
-                Type::Variable(_) | Type::Unknown => true,
+                    .any(|field| visit(checker, field, matches, visiting)),
+                Type::Variable(name) => matches(Resource::Parameter(name)),
+                Type::Unknown => matches(Resource::Opaque),
                 _ => false,
             }
         }
-        visit(self, ty, destructors, &mut BTreeSet::new())
+        visit(self, ty, &mut matches, &mut BTreeSet::new())
     }
 
     fn populate_linear_types(&mut self) {

@@ -17,6 +17,12 @@
       "expect": "The VS Code client parses, dependencies have no known npm advisories, and vsce produces an installable extension package.",
       "paths": ["editors/vscode/**"],
       "covers": ["pear-editor"]
+    },
+    "vscode-live": {
+      "command": "cargo build --locked -p pear-lsp && cd editors/vscode && npm ci && npm run test:live",
+      "expect": "A real VS Code loads the extension with pear-lsp from this checkout. Completion, hover and rename work on view code.",
+      "paths": ["editors/vscode/**", "crates/pear-lsp/**", "crates/pear-core/**", "crates/pear-parser/**", "crates/pear-checker/**", "stdlib/**"],
+      "covers": ["pear-editor"]
     }
   },
   "behaviours": {

@@ -1,10 +1,9 @@
 //! The tree as assistive technology and tests see it, after the last settled commit.
 use super::node::{Control, Node};
-use super::scroll::intersect;
-use super::theme::{fade, over};
+use super::theme::fade;
 use super::{Tree, reading};
 use crate::model::{Accessible, Kind, Role, Scrolled, Token};
-use crate::scene::{Rect, Rgba};
+use crate::scene::Rgba;
 
 /// What a node gives to its children.
 #[derive(Clone, Copy)]
@@ -12,13 +11,8 @@ struct Context {
     /// The depth of the next included node.
     depth: u32,
     color: Rgba,
-    opacity: f32,
-    /// The opaque color behind the content.
-    background: Rgba,
     /// A control reads the text inside it as its own name.
     absorbs: bool,
-    /// The last child of a stack is in front of the earlier ones.
-    layer: Option<usize>,
     /// The number of children so far.
     children: usize,
 }
@@ -28,10 +22,7 @@ impl Tree {
         let mut contexts = vec![Context {
             depth: 0,
             color: self.theme.token(Token::Text),
-            opacity: 1.0,
-            background: self.theme.token(Token::Background),
             absorbs: false,
-            layer: None,
             children: 0,
         }];
         contexts.resize(self.nodes.len(), contexts[0]);
@@ -45,7 +36,12 @@ impl Tree {
                 index = node.end;
                 continue;
             }
-            let mut context = self.context(&contexts, index);
+            let parent = contexts[node.parent];
+            let mut context = Context {
+                color: node.shown.target.color.unwrap_or(parent.color),
+                children: 0,
+                ..parent
+            };
             let role = self.role(index);
             if role != Role::None && !(role == Role::Text && context.absorbs) {
                 let list = self.nodes[node.parent].spec.role == Role::List;
@@ -57,30 +53,9 @@ impl Tree {
             }
             context.absorbs |= absorbs(node);
             contexts[index] = context;
-            contexts[node.parent].layer = Some(index);
             index += 1;
         }
         items
-    }
-
-    fn context(&self, contexts: &[Context], index: usize) -> Context {
-        let node = &self.nodes[index];
-        let look = node.shown.target;
-        let parent = contexts[node.parent];
-        let behind = parent
-            .layer
-            .filter(|_| self.nodes[node.parent].spec.kind == Kind::Stack)
-            .filter(|layer| covers(self.nodes[*layer].rect, node.rect))
-            .map_or(parent.background, |layer| contexts[layer].background);
-        let opacity = parent.opacity * look.opacity;
-        Context {
-            color: look.color.unwrap_or(parent.color),
-            opacity,
-            background: over(fade(look.fill, opacity), behind),
-            layer: None,
-            children: 0,
-            ..parent
-        }
     }
 
     /// `None` for a node that only arranges others.
@@ -129,7 +104,10 @@ impl Tree {
                 max: scroll.max,
             }),
             bounds: node.rect,
-            colors: has_text.then(|| (fade(color, context.opacity), context.background)),
+            colors: has_text.then(|| {
+                let backdrop = node.backdrop;
+                (fade(color, backdrop.opacity), backdrop.color)
+            }),
             text_size: node.metrics.font.size,
             weight: node.metrics.font.weight as u32,
             edit: reading::characters(node, self.scale),
@@ -167,8 +145,4 @@ fn absorbs(node: &Node) -> bool {
         node.control,
         Control::Button | Control::Link | Control::Check | Control::Switch
     )
-}
-
-fn covers(outer: Rect, inner: Rect) -> bool {
-    intersect(outer, inner) == inner
 }

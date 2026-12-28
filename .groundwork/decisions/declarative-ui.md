@@ -1,7 +1,11 @@
 # Declarative UI: checked views, retained host tree, Rust host
 
-- Status: implemented and checked on macOS arm64. The Linux x86_64 code has not
-  run on a real Linux desktop.
+- Status: implemented and checked on macOS arm64 and Linux arm64 (X11 under
+  Xvfb). The Linux x86_64 CI job includes the same X11 check. It uses Mesa,
+  AT-SPI and IBus. It checks resize, DPI changes and simulated device loss.
+  After an X11 DPI change, the first window move grows the window again. This
+  is a winit fault. See the [ui guide](../guides/ui.md#checks).
+  Wayland, spoken output and physical monitor changes still need manual checks.
 - Scope: `view` syntax, `crates/pear-checker/src/views.rs` and `views/**`,
   `stdlib/std/ui.pr`, `runtime/ui/`, `crates/pear-ui-host`.
 - User guide: [docs/ui.md](../../docs/ui.md). Behaviour guide: [ui](../guides/ui.md).
@@ -47,6 +51,20 @@ Consequences:
 - The 4 ms target for 1,000 widgets in [performance](../../docs/performance.md#user-interface-targets)
   is a target. The ignored host test `measures_frames` measures the host only.
 
+Text contrast:
+
+- `Tree::aim` stores one backdrop per node: the solid colour behind its content,
+  and its opacity. The painter, field hints and `ui.audit` read this value.
+- Pick theme text against the fill blended over the backdrop. Check hover and
+  press shades against the composited colour.
+- For a stack child, use the topmost earlier sibling that paints a visible fill
+  and covers it. Otherwise use the parent. Search at most 8 filled layers, so
+  `aim` stays linear.
+- After layout or a finished move, re-aim looks only if a filled stack layer was
+  compared. Idle frames do no extra work.
+- Known approximations: partly covering layers, canvas drawings and fills inside
+  a layer are not modelled.
+
 ## Decision 3: a Rust host behind one C ABI
 
 `crates/pear-ui-host` builds a static and a shared library. Pear calls it only
@@ -63,6 +81,14 @@ Safety limits, because the checker cannot prove the host:
 - `abi.rs` checks every tag, number, length and handle, and stops panics with
   `catch_unwind`.
 - The host never calls Pear code. A native window opens only on the main thread.
+
+Window scale:
+
+- Pear keeps its own scale from `ScaleFactorChanged`. It uses that scale for
+  resize, pointer, wheel, AccessKit and the IME area (in physical pixels).
+- Reason: winit 0.30.13 on X11 keeps a stale `scale_factor()` after an in-place
+  DPI change. The [winit fix](https://github.com/rust-windowing/winit/pull/4852)
+  is open at time of writing.
 
 ## Not included
 

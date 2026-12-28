@@ -69,6 +69,10 @@ struct Display {
     adapter: accesskit_winit::Adapter,
     renderer: Renderer,
     window: Arc<OsWindow>,
+    /// The scale from the last `ScaleFactorChanged`. After an X11 DPI change, winit 0.30
+    /// `scale_factor()` keeps the old value until the window moves:
+    /// <https://github.com/rust-windowing/winit/pull/4852>
+    scale: f32,
 }
 
 impl Native {
@@ -316,12 +320,8 @@ impl Window {
                 {
                     native.accessibility_updates += 1;
                 }
-                a11y::update(
-                    &self.tree.accessible(),
-                    &native.title,
-                    display.window.scale_factor() as f32,
-                )
-                .expect("active accessibility adapter requires a tree")
+                a11y::update(&self.tree.accessible(), &native.title, display.scale)
+                    .expect("active accessibility adapter requires a tree")
             });
         }
     }
@@ -338,9 +338,11 @@ impl Window {
         self.rebuild |= tick.rebuild;
         if let Some(display) = self.native.as_mut().and_then(|n| n.display.as_mut()) {
             if let Some(rect) = self.tree.caret() {
+                // winit X11 keeps a stale scale after a DPI change, so convert with Pear's scale.
+                let scale = f64::from(display.scale);
                 display.window.set_ime_cursor_area(
-                    LogicalPosition::new(rect.x, rect.y),
-                    LogicalSize::new(rect.w.max(1.), rect.h.max(1.)),
+                    LogicalPosition::new(rect.x, rect.y).to_physical::<f64>(scale),
+                    LogicalSize::new(rect.w.max(1.), rect.h.max(1.)).to_physical::<f64>(scale),
                 );
             }
             if self.dirty {
@@ -484,6 +486,7 @@ impl Window {
             adapter,
             renderer,
             window,
+            scale: scale as f32,
         });
         Ok(())
     }
@@ -492,7 +495,7 @@ impl Window {
         let native = self.native.as_mut().unwrap();
         let display = native.display.as_mut().unwrap();
         display.adapter.process_event(&display.window, &event);
-        let scale = display.window.scale_factor() as f32;
+        let scale = display.scale;
         let input = match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 native.closed = true;
@@ -513,11 +516,12 @@ impl Window {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                display.scale = scale_factor as f32;
                 let size = display.window.inner_size().to_logical::<f32>(scale_factor);
                 Input::Resize {
                     width: size.width.max(1.),
                     height: size.height.max(1.),
-                    scale: scale_factor as f32,
+                    scale: display.scale,
                 }
             }
             WindowEvent::Occluded(occluded) => {

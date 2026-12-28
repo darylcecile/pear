@@ -4,11 +4,31 @@ use ownership::Loan;
 
 impl Checker {
     pub(crate) fn expression(&mut self, expression: &Expr) -> Type {
+        let ty = self.owned_expression(expression);
+        if self.has_capturing_destructors {
+            let drops = self.destructors(&ty);
+            if !drops.is_empty() && self.place(expression).is_none() {
+                self.check_drop(drops, &expression.span);
+            }
+        }
+        ty
+    }
+
+    // An owned input transfers its temporaries into the new owner instead of dropping them.
+    pub(crate) fn owned_expression(&mut self, expression: &Expr) -> Type {
         let ty = self.check_expression(expression);
         if self.emit && assertion_result(&ty) && !matches!(expression.kind, ExprKind::Name(_)) {
             self.discarded_assertion(&expression.span);
         }
         ty
+    }
+
+    // Until its enclosing call or literal completes, an input belongs to
+    // neither the source binding nor the result. An early exit releases it.
+    pub(crate) fn hold_owner(&mut self, ty: &Type) {
+        if self.has_capturing_destructors {
+            self.unfinished_owners.extend(self.destructors(ty));
+        }
     }
 
     // Only these callers handle the Result or transfer it to another checked position.
@@ -26,6 +46,7 @@ impl Checker {
     }
 
     fn check_expression(&mut self, expression: &Expr) -> Type {
+        let owners = self.unfinished_owners.len();
         let ty = match &expression.kind {
             ExprKind::ViewBlock(_) => {
                 self.error(
@@ -53,7 +74,7 @@ impl Checker {
                 let types = items
                     .iter()
                     .map(|item| {
-                        let ty = self.expression(item);
+                        let ty = self.owned_expression(item);
                         self.check_owned_input(item, &ty);
                         ty
                     })
@@ -72,21 +93,12 @@ impl Checker {
                 Type::Named(name.into(), vec![ty])
             }
             ExprKind::Map(items) => {
-                let (keys, values) = if self.environment.row_changes.is_some() {
-                    // Each value runs before the next key. Check row uses in that order.
-                    let (mut keys, mut values) = (Type::Never, Type::Never);
-                    for (k, v) in items {
-                        keys = self.collection_item(k, keys, expression.id);
-                        values = self.collection_item(v, values, expression.id);
-                    }
-                    views::recheck_row_operands(self, items.iter().flat_map(|(k, v)| [k, v]));
-                    (keys, values)
-                } else {
-                    (
-                        self.collection_element(items.iter().map(|(k, _)| k), expression.id),
-                        self.collection_element(items.iter().map(|(_, v)| v), expression.id),
-                    )
-                };
+                let (mut keys, mut values) = (Type::Never, Type::Never);
+                for (key, value) in items {
+                    keys = self.collection_item(key, keys, expression.id);
+                    values = self.collection_item(value, values, expression.id);
+                }
+                views::recheck_row_operands(self, items.iter().flat_map(|(k, v)| [k, v]));
                 Type::Named("Map".into(), vec![keys, values])
             }
             ExprKind::Unary { operator, operand } => self.unary(expression, operator, operand),
@@ -160,7 +172,7 @@ impl Checker {
                         &expression.span,
                     );
                 }
-                if self.ownership_type(&ty, false) {
+                if self.any_resource(&ty, |resource| !matches!(resource, Resource::Destructor(_))) {
                     self.error(
                         "P203",
                         "With cannot make an independent copy of a resource field.",
@@ -170,7 +182,8 @@ impl Checker {
                 let known = self.fields.get(&type_name(&ty)).cloned();
                 let mut seen = BTreeSet::new();
                 for (name, value) in fields {
-                    let actual = self.expression(value);
+                    let actual = self.owned_expression(value);
+                    self.hold_owner(&actual);
                     if !seen.insert(name) {
                         self.error(
                             "P112",
@@ -203,6 +216,12 @@ impl Checker {
                         self.access(value, Ownership::Take);
                     }
                     self.propagate_errors(&errors, &expression.span);
+                    if self.has_capturing_destructors && *errors != Type::Never {
+                        // Only the error edge leaves the function. Keep its captures, not its moves.
+                        let success = self.environment.clone();
+                        self.drop_on_exit(0, 0, None, &expression.span);
+                        self.environment = success;
+                    }
                     *ok
                 } else {
                     self.error("P101", "Try requires a Result value.", &expression.span);
@@ -224,7 +243,7 @@ impl Checker {
                 if let Some(group) = self.task_scopes.last() {
                     self.task_groups.insert(expression.id.0, *group);
                 }
-                let result = self.expression(value);
+                let result = self.owned_expression(value);
                 self.spawning = old;
                 Type::Task(Box::new(result))
             }
@@ -259,8 +278,31 @@ impl Checker {
                 return_type,
             } => self.lambda(expression, parameters, body, return_type.as_ref()),
         };
+        self.unfinished_owners.truncate(owners);
         self.result.types.insert(expression.id, ty.clone());
         ty
+    }
+
+    fn callable_type(&self, name: &str) -> Option<Type> {
+        let function = self.result.functions.get(name)?;
+        let declared = name
+            .rsplit_once('.')
+            .and_then(|(effect, op)| self.effects.get(effect)?.get(op));
+        let mut signature = declared.unwrap_or(function).clone();
+        // Provider choices belong to the call site, not to the type of a callback.
+        if declared.is_some()
+            && self.has_capturing_destructors
+            && !signature.type_parameters.is_empty()
+        {
+            signature.call_contracts.extend(
+                function
+                    .call_contracts
+                    .iter()
+                    .filter(|target| target.starts_with("$drop:"))
+                    .cloned(),
+            );
+        }
+        Some(Type::Function(Box::new(signature)))
     }
 
     fn name(&mut self, expression: &Expr, name: &str) -> Type {
@@ -284,8 +326,8 @@ impl Checker {
             self.visible(&canonical, &expression.span);
             self.symbol(expression, canonical.clone());
             self.dependency(&canonical);
-            if let Some(function) = self.result.functions.get(&canonical) {
-                return Type::Function(Box::new(function.clone()));
+            if let Some(function) = self.callable_type(&canonical) {
+                return function;
             }
             if self.effects.contains_key(&canonical) {
                 self.error(
@@ -343,7 +385,7 @@ impl Checker {
     }
 
     fn collection_item(&mut self, item: &Expr, element: Type, literal: NodeId) -> Type {
-        let ty = self.expression(item);
+        let ty = self.owned_expression(item);
         self.check_owned_input(item, &ty);
         let diagnostics = self.result.diagnostics.len();
         let element = self.join_types(&element, &ty, &item.span);
@@ -570,6 +612,7 @@ impl Checker {
     }
 
     fn check_owned_input(&mut self, expression: &Expr, ty: &Type) {
+        self.hold_owner(ty);
         if self.linear_type(ty)
             && self.place(expression).is_some()
             && !matches!(&expression.kind, ExprKind::Unary { operator, .. } if operator == "take")
@@ -624,8 +667,8 @@ impl Checker {
             self.visible(&canonical, &expression.span);
             self.symbol(expression, canonical.clone());
             self.dependency(&canonical);
-            if let Some(function) = self.result.functions.get(&canonical) {
-                return Type::Function(Box::new(function.clone()));
+            if let Some(function) = self.callable_type(&canonical) {
+                return function;
             }
             if self.effects.contains_key(&canonical) {
                 self.error(
@@ -766,7 +809,7 @@ impl Checker {
             let ty = arguments
                 .first()
                 .map(|argument| {
-                    let ty = self.expression(&argument.value);
+                    let ty = self.owned_expression(&argument.value);
                     if argument.mode != Ownership::Ref {
                         self.access(&argument.value, argument.mode);
                     } else {
@@ -796,6 +839,12 @@ impl Checker {
             return Type::Unknown;
         };
         let mut function = *function;
+        if let Some((effect, operation)) =
+            canonical.as_deref().and_then(|name| name.rsplit_once('.'))
+            && let Some(provider) = self.provided_effects.get(effect)
+        {
+            function.call_contracts = provider.get(operation).cloned().unwrap_or_default();
+        }
         if self.has_views {
             views::record_call(self, callee, arguments);
             if matches!(&callee.kind, ExprKind::Name(n) if n == "$mut_list_len$")
@@ -833,6 +882,7 @@ impl Checker {
         }) = canonical
             .as_ref()
             .and_then(|name| self.definitions.get(name))
+            .filter(|definition| matches!(definition.kind, DefinitionKind::Event { .. }))
             .cloned()
         {
             if let Some(argument) = arguments.first() {
@@ -898,7 +948,10 @@ impl Checker {
                 });
             }
         }
-        self.borrow_function_globals(callee, call_identity);
+        let defer_captures = self.defer_captures(canonical.as_deref(), &mut function);
+        if !defer_captures {
+            self.borrow_function_globals(callee, &function, call_identity);
+        }
         if let ExprKind::Member { value, .. } = &callee.kind
             && parameters
                 .first()
@@ -963,10 +1016,14 @@ impl Checker {
                     &argument.value.span,
                 );
             }
-            let actual = if argument.mode == Ownership::Ref {
-                self.expression(&argument.value)
-            } else {
-                self.place_type(&argument.value)
+            let actual = match argument.mode {
+                Ownership::Ref => self.expression(&argument.value),
+                Ownership::Take
+                    if self.has_capturing_destructors && self.place(&argument.value).is_none() =>
+                {
+                    self.owned_expression(&argument.value)
+                }
+                _ => self.place_type(&argument.value),
             };
             if let Some(parameter) = parameter {
                 if parameter.mode != argument.mode {
@@ -1014,8 +1071,11 @@ impl Checker {
                     self.error("P203", "This constructor field cannot copy a linear argument; declare a take parameter.", &argument.value.span);
                 }
                 self.borrow_argument(&argument.value, argument.mode, call_identity);
-                if starts_thread {
-                    self.borrow_function_globals(&argument.value, call_identity);
+                if argument.mode == Ownership::Take && index + 1 < arguments.len() {
+                    self.hold_owner(&actual);
+                }
+                if starts_thread && let Type::Function(callback) = &actual {
+                    self.borrow_function_globals(&argument.value, callback, call_identity);
                 }
             } else {
                 self.error(
@@ -1024,6 +1084,14 @@ impl Checker {
                     &argument.value.span,
                 );
             }
+        }
+        if defer_captures {
+            // Merge destructor captures with the callee's own captures once T is known.
+            // Borrowing them separately could conflict with the same call's own loan.
+            let drops = self.instantiated_drops(&function, &substitutions);
+            self.infer_drops(&drops);
+            function.call_contracts.extend(drops);
+            self.borrow_function_globals(callee, &function, call_identity);
         }
         if !arguments.is_empty() {
             views::recheck_row_operands(
@@ -1122,10 +1190,11 @@ impl Checker {
             }
         }
         self.observe_effects(&function.uses, &expression.span);
-        if let Some(name) = canonical {
-            if let Some(context) = &mut self.context {
-                context.dependencies.insert(format!("body:{name}"));
-            }
+        if self.emit
+            && let Some(name) = canonical
+            && let Some(context) = &mut self.context
+        {
+            context.dependencies.insert(format!("body:{name}"));
         }
         let result = substitute(&result_type(&function), &substitutions);
         self.result.types.insert(
@@ -1136,30 +1205,27 @@ impl Checker {
         result
     }
 
-    pub(crate) fn borrow_function_globals(&mut self, expression: &Expr, borrower: u64) {
-        let ty = self
-            .result
-            .types
-            .get(&expression.id)
-            .cloned()
-            .unwrap_or(Type::Unknown);
-        let mut targets = BTreeSet::new();
-        if let Some(name) = self.result.symbols.get(&expression.id) {
-            targets.insert(name.clone());
+    fn defer_captures(&self, name: Option<&str>, function: &mut FunctionType) -> bool {
+        if self.has_capturing_destructors && name == Some("pear.runtime.data.remove") {
+            function.call_contracts.insert("$drop:T".into());
         }
-        if let Type::Function(function) = &ty {
-            targets.extend(function.call_contracts.iter().cloned());
-        }
-        let mut captures = BTreeMap::<String, Ownership>::new();
-        for target in targets {
-            for (global, mode) in self.function_captures.get(&target).into_iter().flatten() {
-                captures
-                    .entry(global.clone())
-                    .and_modify(|old| *old = (*old).max(*mode))
-                    .or_insert(*mode);
-            }
-        }
-        for place in self.callable_local_captures(&ty) {
+        // A callback argument may itself use the effect. Check provider loans
+        // only once the callback is defined and all type arguments are known.
+        !function.uses.is_empty()
+            || self.has_capturing_destructors
+                && function
+                    .call_contracts
+                    .iter()
+                    .any(|target| target.starts_with("$drop:"))
+    }
+
+    fn borrow_function_globals(
+        &mut self,
+        expression: &Expr,
+        function: &FunctionType,
+        borrower: u64,
+    ) {
+        for place in self.callable_local_captures(&self.result.types[&expression.id]) {
             if self
                 .environment
                 .moved
@@ -1191,53 +1257,281 @@ impl Checker {
                 task: self.spawning,
             });
         }
-        for (global, mode) in captures {
-            let local = self
+        let mut targets = function.call_contracts.clone();
+        let mut provider_loans = vec![];
+        if !function.uses.is_empty() && (self.emit || !self.provided_effects.is_empty()) {
+            let symbol = self.result.symbols.get(&expression.id).map(String::as_str);
+            let possible = self.resolve_providers(&function.uses, symbol, &mut targets);
+            provider_loans = self.possible_provider_loans(possible, &expression.span, borrower);
+        }
+        self.borrow_global_targets(targets, &expression.span, borrower);
+        self.environment.loans.extend(provider_loans);
+    }
+
+    // Fold each operation's candidates once per inference pass. Keep the effects
+    // separate so a forwarding call still uses the provider at its own site.
+    pub(crate) fn provider_summaries(&self) -> BTreeMap<String, ProviderSummary> {
+        let mut summaries = BTreeMap::new();
+        for (effect, operations) in &self.effects {
+            for name in operations.keys() {
+                let operation = format!("{effect}.{name}");
+                let targets = &self.result.functions[&operation].call_contracts;
+                if targets.is_empty() {
+                    continue;
+                }
+                let captures = self.global_captures(targets);
+                let uses = targets
+                    .iter()
+                    .filter_map(|target| self.result.functions.get(target))
+                    .flat_map(|method| method.uses.iter().cloned())
+                    .collect();
+                summaries.insert(operation, ProviderSummary { captures, uses });
+            }
+        }
+        summaries
+    }
+
+    // A known provider discharges the effect. Otherwise `uses` carries it to
+    // the caller; its possible implementations still need local alias checks.
+    fn resolve_providers(
+        &self,
+        effects: &BTreeSet<String>,
+        symbol: Option<&str>,
+        targets: &mut BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let direct = symbol.and_then(|name| name.rsplit_once('.'));
+        // A direct operation and an effect reached through a provider are
+        // distinct visits, even when they have the same effect name.
+        let mut pending = effects
+            .iter()
+            .map(|effect| {
+                let operation = direct.filter(|(name, _)| name == effect).map(|(_, op)| op);
+                (effect, operation)
+            })
+            .collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        let mut possible = BTreeSet::new();
+        while let Some((effect, operation)) = pending.pop() {
+            if operation.is_none() && !seen.insert(effect) {
+                continue;
+            }
+            let provider = self.provided_effects.get(effect);
+            for name in self.effects.get(effect).into_iter().flat_map(|e| e.keys()) {
+                if operation.is_some_and(|op| op != name) {
+                    continue;
+                }
+                let Some(provider) = provider else {
+                    if let Some((operation, summary)) = self
+                        .provider_summaries
+                        .get_key_value(&format!("{effect}.{name}"))
+                    {
+                        possible.insert(operation.clone());
+                        pending.extend(summary.uses.iter().map(|effect| (effect, None)));
+                    }
+                    continue;
+                };
+                for target in provider.get(name).into_iter().flatten() {
+                    if target.starts_with("$drop:") {
+                        continue;
+                    }
+                    targets.insert(target.clone());
+                    // A provider can forward the call to another effect.
+                    if let Some(method) = self.result.functions.get(target) {
+                        pending.extend(method.uses.iter().map(|effect| (effect, None)));
+                    }
+                }
+            }
+        }
+        possible
+    }
+
+    fn possible_provider_loans(
+        &mut self,
+        targets: BTreeSet<String>,
+        span: &Span,
+        borrower: u64,
+    ) -> Vec<Loan> {
+        let mut loans = vec![];
+        for (global, mode) in self.global_captures(&targets) {
+            let Some((name, binding, _)) = self.global_binding(&global) else {
+                continue;
+            };
+            let place = binding.place.clone();
+            if self
                 .environment
-                .scopes
+                .moved
                 .iter()
-                .rev()
-                .flat_map(|scope| scope.iter())
-                .find(|(_, binding)| binding.global.as_deref() == Some(global.as_str()))
-                .map(|(name, _)| name.clone());
-            if let Some(local) = local {
-                let synthetic = Expr::new(ExprKind::Name(local), expression.span.clone());
-                self.borrow_argument(&synthetic, mode, borrower);
-            } else if let Some((module, local)) = global.rsplit_once('.')
-                && let Some(binding) = self
-                    .globals
-                    .get(module)
-                    .and_then(|environment| environment.get(local))
-                    .cloned()
+                .any(|other| other.overlaps(&place))
             {
-                if mode != Ownership::Ref
-                    && let Some(changes) = &mut self.environment.row_changes
-                {
-                    changes.insert(binding.place.clone());
-                }
-                if self.environment.loans.iter().any(|loan| {
-                    loan.place.overlaps(&binding.place)
-                        && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
-                }) {
-                    self.error(
-                        "P204",
-                        format!("Global capture `{global}` overlaps an active task."),
-                        &expression.span,
-                    );
-                }
-                self.environment.loans.push(Loan {
-                    place: binding.place,
+                self.error(
+                    "P201",
+                    format!("An effect provider can access global `{name}` after it was taken."),
+                    span,
+                );
+            }
+            if mode == Ownership::Take {
+                self.environment.moved.insert(place.clone());
+            }
+            if mode != Ownership::Ref
+                && let Some(changes) = &mut self.environment.row_changes
+            {
+                changes.insert(place.clone());
+            }
+            // An outer call's arguments are not local aliases of the callback.
+            // Check them against the selected provider when the callback runs.
+            let first_local = self.context.as_ref().map_or(0, |c| c.first_local);
+            if self.environment.loans.iter().any(|loan| {
+                (loan.task.is_some() || loan.borrower >= first_local)
+                    && loan.place.overlaps(&place)
+                    && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
+            }) {
+                self.global_conflict(name, mode, span);
+            }
+            if self.spawning.is_some() {
+                loans.push(Loan {
+                    place,
                     mode,
                     borrower,
                     task: self.spawning,
                 });
             }
+        }
+        loans
+    }
+
+    pub(crate) fn instantiated_drops(
+        &self,
+        function: &FunctionType,
+        substitutions: &BTreeMap<String, Type>,
+    ) -> BTreeSet<String> {
+        function
+            .call_contracts
+            .iter()
+            .filter_map(|contract| contract.strip_prefix("$drop:"))
+            .filter_map(|var| substitutions.get(var))
+            .flat_map(|ty| self.destructors(ty))
+            .collect()
+    }
+
+    pub(crate) fn destructors(&self, ty: &Type) -> BTreeSet<String> {
+        let mut targets = BTreeSet::new();
+        self.any_resource(ty, |resource| {
+            let target = match resource {
+                Resource::Destructor(class) => format!("{class}.destruct"),
+                Resource::Parameter(var) => format!("$drop:{var}"),
+                Resource::Opaque => return false,
+            };
+            targets.insert(target);
+            false
+        });
+        let effects = targets
+            .iter()
+            .filter_map(|target| self.result.functions.get(target))
+            .flat_map(|destructor| destructor.uses.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        if !effects.is_empty() {
+            // Implicit releases do not carry `uses` to the caller. Include
+            // every candidate when no lexical provider selects one.
+            let possible = self.resolve_providers(&effects, None, &mut targets);
+            targets.extend(possible);
+        }
+        targets
+    }
+
+    fn infer_drops(&mut self, targets: &BTreeSet<String>) {
+        if let Some(context) = &mut self.context {
+            context.inferred_contracts.extend(
+                targets
+                    .iter()
+                    .filter(|target| target.starts_with("$drop:"))
+                    .cloned(),
+            );
+        }
+    }
+
+    pub(crate) fn check_drop(&mut self, targets: BTreeSet<String>, span: &Span) {
+        if targets.is_empty() {
+            return;
+        }
+        self.infer_drops(&targets);
+        let borrower = self.identity();
+        self.borrow_global_targets(targets, span, borrower);
+        self.environment
+            .loans
+            .retain(|loan| loan.borrower != borrower || loan.task.is_some());
+    }
+
+    fn global_captures(&self, targets: &BTreeSet<String>) -> BTreeMap<String, Ownership> {
+        let mut captures = BTreeMap::<String, Ownership>::new();
+        for target in targets {
+            let globals = self.function_captures.get(target).or_else(|| {
+                self.provider_summaries
+                    .get(target)
+                    .map(|summary| &summary.captures)
+            });
+            for (global, mode) in globals.into_iter().flatten() {
+                captures
+                    .entry(global.clone())
+                    .and_modify(|old| *old = (*old).max(*mode))
+                    .or_insert(*mode);
+            }
+        }
+        captures
+    }
+
+    fn global_binding<'a>(&self, global: &'a str) -> Option<(&'a str, &Binding, bool)> {
+        let (module, name) = global.rsplit_once('.')?;
+        if let Some(binding) = self.environment.get(name)
+            && binding.global.as_deref() == Some(global)
+        {
+            return Some((name, binding, true));
+        }
+        // A local can hide the global. Its current place is in the outermost scope.
+        let binding = self
+            .environment
+            .scopes
+            .first()?
+            .get(name)
+            .filter(|binding| binding.global.as_deref() == Some(global))
+            .or_else(|| self.globals.get(module)?.get(name))?;
+        Some((name, binding, false))
+    }
+
+    fn borrow_global_targets(&mut self, targets: BTreeSet<String>, span: &Span, borrower: u64) {
+        for (global, mode) in self.global_captures(&targets) {
             if let Some(context) = &mut self.context {
                 context
                     .captures
-                    .entry(global)
+                    .entry(global.clone())
                     .and_modify(|old| *old = (*old).max(mode))
                     .or_insert(mode);
+            }
+            if !self.emit && mode != Ownership::Take {
+                continue;
+            }
+            let binding = self.global_binding(&global);
+            if let Some((local, _, true)) = binding {
+                let synthetic = Expr::new(ExprKind::Name(local.into()), span.clone());
+                self.borrow_argument(&synthetic, mode, borrower);
+            } else if let Some((name, binding, false)) = binding {
+                let place = binding.place.clone();
+                if mode != Ownership::Ref
+                    && let Some(changes) = &mut self.environment.row_changes
+                {
+                    changes.insert(place.clone());
+                }
+                if self.environment.loans.iter().any(|loan| {
+                    loan.place.overlaps(&place)
+                        && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
+                }) {
+                    self.global_conflict(name, mode, span);
+                }
+                self.environment.loans.push(Loan {
+                    place,
+                    mode,
+                    borrower,
+                    task: self.spawning,
+                });
             }
         }
     }
@@ -1304,7 +1598,8 @@ impl Checker {
 
     pub(crate) fn observe_effects(&mut self, effects: &BTreeSet<String>, span: &Span) {
         let effects = effects
-            .difference(&self.provided_effects)
+            .iter()
+            .filter(|effect| !self.provided_effects.contains_key(*effect))
             .cloned()
             .collect::<BTreeSet<_>>();
         let Some(context) = &mut self.context else {
@@ -1481,6 +1776,7 @@ impl Checker {
         self.environment.pending_assertions.clear();
         let old_context = self.context.take();
         let old_providers = std::mem::take(&mut self.provided_effects);
+        let old_owners = std::mem::take(&mut self.unfinished_owners);
         let old_spawning = self.spawning.take();
         let old_tasks = std::mem::take(&mut self.task_scopes);
         let old_loops = std::mem::take(&mut self.loop_frames);
@@ -1510,6 +1806,7 @@ impl Checker {
         }
         self.context = Some(FunctionContext {
             signature: function.clone(),
+            first_local: self.next_identity,
             exported: false,
             observed_uses: BTreeSet::new(),
             observed_fails: BTreeSet::new(),
@@ -1574,23 +1871,7 @@ impl Checker {
             let contract = format!("${kind}:{}", expression.id.0);
             function.call_contracts.insert(contract.clone());
             self.closure_captures.insert(contract.clone(), captures);
-            self.function_captures
-                .insert(contract.clone(), context.captures.clone());
-            for (tag, mode) in [
-                ("ref", Ownership::Ref),
-                ("mut", Ownership::Mut),
-                ("take", Ownership::Take),
-            ] {
-                self.result.dependencies.insert(
-                    format!("capture:{tag}:{contract}"),
-                    context
-                        .captures
-                        .iter()
-                        .filter(|(_, actual)| **actual == mode)
-                        .map(|(name, _)| name.clone())
-                        .collect(),
-                );
-            }
+            self.record_captures(&contract, &mut function, context.captures);
         }
         for scope in &before.scopes {
             for binding in scope.values() {
@@ -1615,6 +1896,7 @@ impl Checker {
         self.environment = before;
         self.context = old_context;
         self.provided_effects = old_providers;
+        self.unfinished_owners = old_owners;
         self.spawning = old_spawning;
         self.task_scopes = old_tasks;
         self.loop_frames = old_loops;

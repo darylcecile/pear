@@ -1,6 +1,6 @@
 //! Colors for each state, and the fade between two states.
 use super::node::{Control, Node};
-use super::theme::{Theme, mix};
+use super::theme::{Theme, fade, mix, over};
 use crate::model::{Color, Look, Role, Token};
 use crate::scene::Rgba;
 use std::time::Duration;
@@ -47,6 +47,26 @@ impl Visual {
             radius: number(self.radius, to.radius),
             on: number(self.on, to.on),
             hover: number(self.hover, to.hover),
+        }
+    }
+}
+
+/// What the content of a node shows on, after the last look change.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Backdrop {
+    /// The opaque color behind the content.
+    pub color: Rgba,
+    /// The opacity of the content, with the opacity of the nodes around it.
+    pub opacity: f32,
+}
+
+impl Backdrop {
+    /// The backdrop inside a node with this fill and opacity, in front of `self`.
+    pub fn inside(self, fill: Rgba, opacity: f32) -> Self {
+        let opacity = self.opacity * opacity;
+        Self {
+            color: over(fade(fill, opacity), self.color),
+            opacity,
         }
     }
 }
@@ -108,22 +128,30 @@ pub(super) fn fade_ms(node: &Node, state: State) -> u32 {
     node.style().animate_ms.unwrap_or(default)
 }
 
-/// `inherited` is the text color of the parent.
-pub(super) fn target(node: &Node, state: State, theme: Theme, inherited: Rgba) -> Visual {
+/// `inherited` is the text color of the parent. `behind` is the opaque color behind the node.
+pub(super) fn target(
+    node: &Node,
+    state: State,
+    theme: Theme,
+    inherited: Rgba,
+    behind: Rgba,
+) -> Visual {
     let style = node.style();
     let look = merge(style, state);
     let color = |color: Option<Color>| color.map(|color| theme.color(color));
     let base = base_fill(node, theme);
     let fill = color(look.background).unwrap_or(base);
-    let text = color(look.color).or_else(|| text_color(node, theme));
-    let text = match text {
-        None if fill.0[3] >= 0.9 && fill != CLEAR => Some(theme.on(fill, inherited)),
-        Some(text) if look.color.is_none() => Some(theme.on(fill, text)),
+    // The node's own opacity fades text and fill together, so the choice leaves it out.
+    let on = |text| Some(theme.on(over(fill, behind), text));
+    let text = match color(look.color).or_else(|| text_color(node, theme)) {
+        text if fill.0[3] <= 0.0 => text,
+        None => on(inherited),
+        Some(text) if look.color.is_none() => on(text),
         text => text,
     };
     let shade = shade(node, state);
     let fill = if shade > 0.0 {
-        theme.tint(fill, text.unwrap_or(inherited), shade)
+        theme.tint(fill, text.unwrap_or(inherited), shade, behind)
     } else {
         fill
     };
