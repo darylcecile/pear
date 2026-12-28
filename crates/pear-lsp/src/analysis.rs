@@ -1,7 +1,7 @@
 //! Checker-backed facts for editor features: expression types, resolved
 //! symbols, member tables, and declaration sites across loaded modules.
 
-use crate::{COMMENT, Declaration, declaration_signature, lexical_spans};
+use crate::{COMMENT, Declaration, class_signature, declaration_signature, lexical_spans};
 use pear_core::{
     SourceFile,
     ast::{
@@ -88,6 +88,7 @@ pub(crate) struct Analysis {
     pub symbols: BTreeMap<NodeId, String>,
     pub functions: BTreeMap<String, FunctionType>,
     pub view_signatures: BTreeMap<String, String>,
+    pub struct_signatures: BTreeMap<String, String>,
     /// Source offsets, including named argument labels, mapped to their declarations.
     pub view_sites: BTreeMap<usize, Site>,
     pub view_types: BTreeMap<usize, Type>,
@@ -104,6 +105,12 @@ pub(crate) struct Analysis {
 }
 
 impl Analysis {
+    pub fn source_signature(&self, name: &str) -> Option<&String> {
+        self.struct_signatures
+            .get(name)
+            .or_else(|| self.view_signatures.get(name))
+    }
+
     pub fn new(checked: &CheckedProgram, original: &Program) -> Self {
         let mut analysis = Self {
             types: checked.types.clone(),
@@ -144,7 +151,7 @@ impl Analysis {
             analysis
                 .sources
                 .insert(unit.source.path.clone(), unit.source.text.clone());
-            collect_sites(&module, unit, &checked.symbols, &mut analysis.sites);
+            collect_sites(&module, unit, &checked.symbols, &mut analysis);
             if !checked.modules.contains_key("std.ui") {
                 continue;
             }
@@ -947,8 +954,9 @@ fn collect_sites(
     module: &str,
     unit: &ModuleUnit,
     symbols: &BTreeMap<NodeId, String>,
-    sites: &mut BTreeMap<String, Site>,
+    analysis: &mut Analysis,
 ) {
+    let sites = &mut analysis.sites;
     let text = &unit.source.text;
     let mut add = |canonical: String, span: &pear_core::Span, name: &str| {
         if span.file != unit.source.path {
@@ -976,11 +984,18 @@ fn collect_sites(
                 );
             }
             StmtKind::Class(class) => {
-                add(
-                    format!("{module}.{}", class.name),
-                    &statement.span,
-                    &class.name,
-                );
+                let canonical = format!("{module}.{}", class.name);
+                let span = if let Some(constructor) =
+                    class.constructor.as_ref().filter(|_| class.is_struct)
+                {
+                    analysis
+                        .struct_signatures
+                        .insert(canonical.clone(), class_signature(class, &unit.source));
+                    &constructor.span
+                } else {
+                    &statement.span
+                };
+                add(canonical, span, &class.name);
                 for field in &class.fields {
                     add(
                         format!("{module}.{}.{}", class.name, field.name),

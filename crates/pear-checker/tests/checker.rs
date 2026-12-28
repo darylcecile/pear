@@ -769,6 +769,127 @@ fn generic_classes_and_type_aliases() {
 }
 
 #[test]
+fn struct_values_copy_across_bindings_calls_and_modules() {
+    let library = unit(
+        "module rooms
+         export struct Size(columns: Nat, rows: Nat = columns)
+         export prototype Size { fn seats() -> Nat { columns * self.rows } }",
+    );
+    let entry = unit(
+        "import rooms as r
+         import rooms.{Size}
+         type Dimensions = r.Size
+         fn copy(size: Dimensions) -> Size { size }
+         fn replace(mut target: Size) { target = Size(8) }
+         var room = r.Size(6)
+         let original = room
+         room = room with {rows: 5}
+         replace(mut room)
+         let constructor = Size
+         let same: Bool = copy(room) == constructor(rows: 5, columns: 6)
+         let seats: Nat = original.seats()
+         class Plan { construct(size: Size) {} }
+         let plan = Plan(original)
+         let snapshot = plan.size
+         plan.size = room
+         log(snapshot.seats())",
+    );
+    let result = check(entry, BTreeMap::from([("rooms".into(), library)]));
+    assert!(result.is_ok(), "{:#?}", result.diagnostics);
+    assert_eq!(
+        result.fields["__main__.Plan"]["size"],
+        Type::named("rooms.Size")
+    );
+    assert_eq!(
+        result.functions["rooms.Size.seats"].parameters[0].mode,
+        Ownership::Ref
+    );
+}
+
+#[test]
+fn struct_fields_require_finite_immutable_values() {
+    accepts(
+        "type Count = Nat{self > 0}
+         struct Plan(label: String, data: Bytes, size: Size, range: (Count, Count))
+         struct Size(columns: Count, rows: Count = 1)
+         struct Choice(value: Result[Size, String], label: Option[String])
+         let plan = Plan(\"A\", \"A\".bytes(), Size(6), (1, 4))
+         let next = plan with {size: plan.size with {rows: 2}}
+         log(next.size.columns)",
+    );
+    for source in [
+        "class Cell { construct(value: Nat) {} }\nstruct Row(cell: Cell)",
+        "class Owner { destruct() {} }\nstruct Row(data: (Nat, Owner))",
+        "import std.net.{Socket}\ntype Handle = Socket\nstruct Connection(handle: Handle)",
+        "type Rows[T] = List[T]\nstruct Plan(rows: Rows[Nat])",
+        "struct Job(callback: fn() -> Nat)",
+        "struct Job(task: Task[Nat])",
+        "struct Loop(next: Loop)",
+        "type Next = B\nstruct A(next: Option[Next])\nstruct B(value: (Nat, A))",
+        "type Recursive = Recursive{self == self}\nstruct Holder(value: Recursive)",
+        "type Part = (Nat, Part){true}\nstruct Holder(value: Part)",
+    ] {
+        rejects(source, "P203");
+    }
+    let mut chain = String::from("struct S000(value: Nat)\n");
+    for i in 1..=100 {
+        chain.push_str(&format!("struct S{i:03}(value: S{:03})\n", i - 1));
+    }
+    rejects(&chain, "P203");
+}
+
+#[test]
+fn struct_projections_cannot_be_modified_or_taken() {
+    let setup = "struct Size(n: Nat)
+                 type Dimensions = Size
+                 struct Plan(size: Dimensions, bounds: (Nat, Nat))
+                 fn bump(mut n: Nat) -> Nat { n += 1\nn }
+                 fn consume(take n: Nat) {}
+                 fn reset(mut size: Size) { size = Size(2) }
+                 var plan = Plan(Size(1), (2, 3))\n";
+    for change in [
+        "plan.size = Size(2)",
+        "plan.size.n += 1",
+        "plan.bounds[0] = 4",
+        "bump(mut plan.size.n)",
+        "consume(take plan.size.n)",
+        "reset(mut plan.size)",
+        "let fixed = plan.size\nreset(mut fixed)",
+        "prototype Dimensions { fn change() { n = 3 } }",
+        "prototype Size { fn change() { self = Size(2) } }",
+        "prototype Plan { fn change() { bump(mut size.n) } }",
+        "struct Range(first: Nat, last: Nat = bump(mut first))",
+    ] {
+        rejects(&format!("{setup}{change}"), "P202");
+    }
+}
+
+#[test]
+fn struct_construction_preserves_type_and_effect_checks() {
+    for (source, code) in [
+        (
+            "struct A(n: Nat)\nstruct B(n: Nat)\nlog(A(1) == B(1))",
+            "P101",
+        ),
+        ("struct A(n: Nat = \"wrong\")", "P101"),
+        ("struct A(n: Nat, m: Nat = 2)\nlet a = A(m: 3)", "P101"),
+        ("struct A(n: Nat, n: Nat)", "P112"),
+        ("struct A(self: Nat)", "P112"),
+        (
+            "struct A(n: Nat)\nprototype A { fn change(mut self: A) { self = A(2) } }",
+            "P112",
+        ),
+        ("type Count = Nat{self > 0}\nstruct A(n: Count = 0)", "P104"),
+        (
+            "effect Input { fn read() -> Nat }\nexport struct A(n: Nat = Input.read())",
+            "P301",
+        ),
+    ] {
+        rejects(source, code);
+    }
+}
+
+#[test]
 fn borrow_last_use_aliases_and_read_only_fields() {
     accepts(&format!(
         "{IMAGE}var image=Image(1)\nlet alias=image\nlog(read(alias))\nwrite(mut image)\nconsume(take image)"

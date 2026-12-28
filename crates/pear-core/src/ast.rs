@@ -339,6 +339,9 @@ pub struct FieldDecl {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClassDecl {
     pub name: String,
+    /// A struct declares its immutable fields through a bodyless constructor.
+    #[serde(default)]
+    pub is_struct: bool,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<FunctionDecl>,
     pub constructor: Option<FunctionDecl>,

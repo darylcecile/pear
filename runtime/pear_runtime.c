@@ -128,6 +128,10 @@ struct PearValue {
         Task *task;
     } as;
 };
+typedef struct {
+    PearValue value;
+    PearValue *fields[];
+} Object;
 struct Entry {
     char *name, *modes;
     PearFunction function;
@@ -271,9 +275,12 @@ static void *allocate(PearContext *c, size_t n, size_t size) {
     if (!p) pear_fail(c, "out of memory");
     return p;
 }
+static void value_init(PearValue *v, PearTag tag) {
+    memset(v, 0, sizeof(*v)); atomic_init(&v->references, 1); v->tag = tag;
+}
 static PearValue *value_new(PearTag tag) {
     PearValue *v = malloc(sizeof(*v));
-    if (v) { memset(v, 0, sizeof(*v)); atomic_init(&v->references, 1); v->tag = tag; }
+    if (v) value_init(v, tag);
     return v;
 }
 static int require(PearContext *c, const PearValue *v, PearTag tag) {
@@ -606,8 +613,11 @@ static Shape *shape_of(const PearValue *v) {
     char **names = v->as.object.names;
     return names ? (Shape *)((char *)names - offsetof(Shape, names)) : NULL;
 }
-void pear_drop(PearContext *c, PearValue *v) {
-    if (!v || !release(&v->references)) return;
+/* Assignment moves the header into a stable cell, but not the field array. */
+static void *object_storage(const PearValue *v) {
+    return (char *)v->as.object.fields - offsetof(Object, fields);
+}
+static void drop_payload(PearContext *c, PearValue *v, const PearValue *cell) {
     switch (v->tag) {
         case PEAR_STRING: case PEAR_BYTES:
             text_drop(v->as.text.storage); break;
@@ -634,7 +644,9 @@ void pear_drop(PearContext *c, PearValue *v) {
                 }
             }
             for (size_t i = 0; i < v->as.object.count; ++i) pear_drop(c, v->as.object.fields[i]);
-            shape_drop(shape_of(v)); free(v->as.object.fields); break;
+            shape_drop(shape_of(v));
+            if (object_storage(v) != cell) free(object_storage(v));
+            break;
         case PEAR_RESULT: pear_drop(c, v->as.result.value); break;
         case PEAR_FUNCTION:
             for (size_t i = 0; i < v->as.function.count; ++i)
@@ -644,6 +656,10 @@ void pear_drop(PearContext *c, PearValue *v) {
         case PEAR_TASK: task_drop(c, v->as.task); break;
         default: break;
     }
+}
+void pear_drop(PearContext *c, PearValue *v) {
+    if (!v || !release(&v->references)) return;
+    drop_payload(c, v, v);
     free(v);
 }
 /* Map keys can come from untrusted input, so the index uses SipHash-1-3 with a
@@ -858,11 +874,14 @@ static Shape *shape_new(const char *name, size_t count, const char *const *names
 }
 /* Takes shape. The caller fills the fields and counts each one it stores. */
 static PearValue *object_new(PearContext *c, Shape *shape, size_t count) {
-    PearValue *v = shape ? value_new(PEAR_OBJECT) : NULL;
-    if (!v) { shape_drop(shape); pear_fail(c, "out of memory"); return NULL; }
+    Object *object = NULL;
+    if (shape && count <= (SIZE_MAX - sizeof(Object)) / sizeof(PearValue *))
+        object = malloc(sizeof(Object) + count * sizeof(PearValue *));
+    if (!object) { shape_drop(shape); pear_fail(c, "out of memory"); return NULL; }
+    PearValue *v = &object->value;
+    value_init(v, PEAR_OBJECT);
     v->as.object.name = shape->name; v->as.object.names = shape->names;
-    v->as.object.fields = malloc((count ? count : 1) * sizeof(PearValue *));
-    if (!v->as.object.fields) { pear_drop(c, v); pear_fail(c, "out of memory"); return NULL; }
+    v->as.object.fields = object->fields;
     return v;
 }
 static PearValue *clone_fields(PearContext *c, PearValue *v, size_t count, PearValue *const *values,
@@ -1128,24 +1147,24 @@ PearValue *pear_with(PearContext *c, const PearValue *v, size_t count, const cha
     if (pear_context_failed(c)) { pear_drop(c, copy); return NULL; }
     return copy;
 }
+static void assign_payload(PearContext *c, PearValue *destination, PearValue *owned) {
+    /* Keep the incoming allocation if its tail holds the new fields. */
+    int keep_storage = owned->tag == PEAR_OBJECT && object_storage(owned) == owned;
+    size_t references = atomic_load(&destination->references);
+    PearValue old = *destination; *destination = *owned; *owned = old;
+    atomic_store(&destination->references, references); atomic_store(&owned->references, 1);
+    drop_payload(c, owned, destination);
+    if (!keep_storage) free(owned);
+}
 void pear_assign(PearContext *c, PearValue *destination, const PearValue *replacement) {
     if (!mutable(c, destination)) return;
     PearValue *copy = pear_clone(c, replacement);
-    if (!copy) return;
-    PearValue old = *destination;
-    *destination = *copy;
-    *copy = old;
-    atomic_store(&destination->references, atomic_load(&copy->references));
-    atomic_store(&copy->references, 1);
-    pear_drop(c, copy);
+    if (copy) assign_payload(c, destination, copy);
 }
 void pear_assign_owned(PearContext *c, PearValue *destination, PearValue *owned) {
     if (destination == owned) return;
     if (!mutable(c, destination) || !owned) { pear_drop(c, owned); return; }
-    size_t references = atomic_load(&destination->references);
-    PearValue old = *destination; *destination = *owned; *owned = old;
-    atomic_store(&destination->references, references); atomic_store(&owned->references, 1);
-    pear_drop(c, owned);
+    assign_payload(c, destination, owned);
 }
 static int numeric_index(PearContext *c, const PearValue *index, size_t count, size_t *out) {
     uint64_t n = pear_as_nat(c, index);
@@ -1339,6 +1358,36 @@ PearValue *pear_box(PearScalar n) {
     PearValue *v = value_new((PearTag)n.tag);
     if (v) scalar_fill(v, n);
     return v;
+}
+PearValue *pear_box_fields(PearContext *c, const char *class_name, size_t count,
+                           const char *const *names, const PearScalar *fields, int frozen) {
+    if (!class_name || (count && (!names || !fields))) { pear_fail(c, "invalid object"); return NULL; }
+    PearValue *v = object_new(c, shape_new(class_name, count, names), count);
+    if (!v) return NULL;
+    for (size_t i = 0; i < count; ++i) {
+        PearValue *field = pear_box(fields[i]);
+        if (!field) {
+            const char *message = is_scalar(fields[i].tag) ? "out of memory" : "runtime type mismatch";
+            pear_drop(c, v);
+            pear_fail(c, message);
+            return NULL;
+        }
+        v->as.object.fields[v->as.object.count++] = field;
+    }
+    if (frozen) pear_freeze(v);
+    return v;
+}
+int pear_unbox_fields(PearContext *c, const PearValue *v, const char *class_name,
+                      size_t count, const char *const *names, PearScalar *fields) {
+    if (!v || v->tag != PEAR_OBJECT || v->as.object.destructor || v->as.object.count != count ||
+        !class_name || strcmp(v->as.object.name, class_name) || (count && (!names || !fields))) {
+        pear_fail(c, "runtime type mismatch"); return 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        fields[i] = pear_unbox(c, pear_field_at(c, v, i, names[i]));
+        if (fields[i].tag == PEAR_NO_SCALAR) return 0;
+    }
+    return v->frozen;
 }
 int pear_is_text(const PearValue *v, const char *data, size_t length) {
     return v && v->tag == PEAR_STRING && v->as.text.size == length && !memcmp(v->as.text.bytes, data, length);

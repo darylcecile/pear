@@ -2,11 +2,27 @@
 use super::analysis::{Node, walk_block};
 use super::*;
 use pear_core::types::{FunctionType, Type};
+use std::rc::Rc;
 
-/// The parameters and result that a direct entry passes as `PearScalar`.
+pub(super) type Layout = Rc<RecordLayout>;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct RecordLayout {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub is_struct: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Storage {
+    Boxed,
+    Scalar,
+    Record(Layout),
+}
+
 pub(super) struct Abi {
-    pub parameters: Vec<bool>,
-    pub result: bool,
+    pub parameters: Vec<Storage>,
+    pub result: Storage,
 }
 
 /// A place is its root name followed by the fields before the first index.
@@ -21,6 +37,7 @@ fn mark(names: &mut BTreeSet<String>, expression: &Expr) {
         ExprKind::Name(name) => {
             names.insert(name.clone());
         }
+        ExprKind::Member { value, .. } | ExprKind::Index { value, .. } => mark(names, value),
         ExprKind::Tuple(items) => {
             for item in items {
                 mark(names, item);
@@ -58,6 +75,63 @@ impl Catalog<'_> {
             .is_some_and(|ty| self.is_scalar(ty))
     }
 
+    pub(super) fn is_struct(&self, ty: &Type) -> bool {
+        matches!(self.base(ty), Type::Named(name, _) if matches!(
+            self.definitions.get(name).map(|d| &d.body),
+            Some(Body::Constructor(class)) if class.is_struct
+        ))
+    }
+
+    pub(super) fn record_layout(
+        &self,
+        name: &str,
+        class: &ClassDecl,
+        fields: &[String],
+    ) -> Option<Layout> {
+        let constructor = class.constructor.as_ref()?;
+        let signature = self.checked.functions.get(name)?;
+        if !class.type_parameters.is_empty()
+            || !class.fields.is_empty()
+            || class.destructor.is_some()
+            || !(1..=4).contains(&fields.len())
+            || constructor
+                .body
+                .as_ref()
+                .is_some_and(|b| !b.statements.is_empty())
+            || !signature.fails.is_empty()
+            || signature.parameters.len() != fields.len()
+            || !signature.parameters.iter().zip(fields).all(|(p, field)| {
+                p.name == *field && p.mode == Ownership::Ref && self.is_scalar(&p.ty)
+            })
+        {
+            return None;
+        }
+        Some(Rc::new(RecordLayout {
+            name: name.into(),
+            fields: fields.to_vec(),
+            is_struct: class.is_struct,
+        }))
+    }
+
+    pub(super) fn layout(&self, ty: &Type) -> Option<Layout> {
+        match self.base(ty) {
+            Type::Named(name, args) if args.is_empty() => self.layouts.get(name).cloned(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn record_expression(&self, expression: &Expr) -> Option<Layout> {
+        self.layout(self.checked.types.get(&expression.id)?)
+    }
+
+    fn storage(&self, ty: &Type) -> Storage {
+        if self.is_scalar(ty) {
+            Storage::Scalar
+        } else {
+            self.layout(ty).map_or(Storage::Boxed, Storage::Record)
+        }
+    }
+
     /// Like `scalar_expression` for the value a block leaves behind.
     pub(super) fn scalar_block(&self, block: &Block) -> bool {
         match block.statements.last().map(|statement| &statement.kind) {
@@ -74,22 +148,34 @@ impl Catalog<'_> {
         let direct = matches!(definition.body, Body::Function(_) | Body::Constructor(_));
         let parameters = (0..definition.parameters.len())
             .map(|index| {
-                direct
-                    && signature
-                        .and_then(|signature| signature.parameters.get(index))
-                        .is_some_and(|parameter| {
-                            parameter.mode == Ownership::Ref && self.is_scalar(&parameter.ty)
-                        })
+                let Some(parameter) = signature.and_then(|s| s.parameters.get(index)) else {
+                    return Storage::Boxed;
+                };
+                if !direct || parameter.mode != Ownership::Ref {
+                    return Storage::Boxed;
+                }
+                if matches!(definition.body, Body::Constructor(_)) && !self.is_scalar(&parameter.ty)
+                {
+                    return Storage::Boxed;
+                }
+                self.storage(&parameter.ty)
             })
             .collect();
-        let mut result = false;
+        let mut result = Storage::Boxed;
+        if let Body::Constructor(_) = &definition.body
+            && let Some(layout) = self.layouts.get(&definition.name)
+        {
+            result = Storage::Record(layout.clone());
+        }
         if let Body::Function(FunctionDecl {
             body: Some(body), ..
         }) = &definition.body
+            && let Some(signature) = signature.filter(|s| s.fails.is_empty())
         {
-            result = signature.is_some_and(|signature| {
-                signature.fails.is_empty() && self.is_scalar(&signature.returns)
-            }) && self.scalar_block(body);
+            result = self.storage(&signature.returns);
+            if result == Storage::Scalar && !self.scalar_block(body) {
+                result = Storage::Boxed;
+            }
             // A task scope and `try` can both leave a Result behind.
             walk_block(body, false, &mut |node, _| match node {
                 Node::Statement(Stmt {
@@ -99,11 +185,13 @@ impl Catalog<'_> {
                 | Node::Expression(Expr {
                     kind: ExprKind::Try(_),
                     ..
-                }) => result = false,
+                }) => result = Storage::Boxed,
                 Node::Statement(Stmt {
                     kind: StmtKind::Return(Some(value)),
                     ..
-                }) => result &= self.scalar_expression(value),
+                }) if result == Storage::Scalar && !self.scalar_expression(value) => {
+                    result = Storage::Boxed;
+                }
                 _ => {}
             });
         }
@@ -127,11 +215,22 @@ impl Catalog<'_> {
     pub(super) fn boxed_names(&self, block: &Block) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         walk_block(block, false, &mut |node, nested| match node {
+            Node::Statement(Stmt {
+                kind:
+                    StmtKind::Provide { provider, .. }
+                    | StmtKind::ValuePrototype {
+                        value: provider, ..
+                    },
+                ..
+            }) => {
+                mark(&mut names, provider);
+            }
             Node::Statement(statement) => {
                 if let StmtKind::Assignment { target, value, .. } = &statement.kind
                     && (nested
                         || !matches!(target.kind, ExprKind::Name(_))
-                        || !self.scalar_expression(value))
+                        || (!self.scalar_expression(value)
+                            && self.record_expression(value).is_none()))
                 {
                     mark(&mut names, target);
                 }

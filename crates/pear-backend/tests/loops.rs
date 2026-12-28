@@ -109,6 +109,105 @@ fn faults(source: &str, stdout: &str, message: &str) {
 }
 
 #[test]
+fn scalar_records_keep_copies_and_class_mutations_distinct() {
+    prints(
+        r#"
+struct Size(columns: Nat, rows: Nat = columns)
+prototype Size {
+  fn area() -> Nat { columns * self.rows }
+  fn read() -> Nat { let get = fn() -> Nat { rows }; get() }
+}
+struct Label(text: String)
+class Plan { construct(size: Size, title: Label) {} }
+class Panel {
+  construct(width: Nat, height: Nat = width) {}
+  fn area() -> Nat { width * self.height }
+  fn grow() { width += 1 }
+}
+fn larger(size: Size) -> Size { size with { columns: size.columns + 1 } }
+fn choose(flag: Bool, size: Size = Size(3)) -> Size {
+  return if flag { larger(size) } else { size }
+}
+fn snapshot(ref label: Label) -> Label { let copy = label; copy }
+fn preview(ref size: Size) -> Size {
+  prototype current = size
+  log(current.area())
+  match current.columns { 0 => Size(1); _ => current }
+}
+fn wider(panel: Panel) -> Panel { panel with { width: panel.width + 1 } }
+fn replace(mut panel: Panel) { panel = Panel(3) }
+fn measure(n: Nat) -> Nat {
+  prototype edge = n
+  var screen = Size(edge)
+  let before = screen
+  repeat n { screen = larger(screen) }
+  let screens: List[Size] = [before, larger(screen), screen]
+  log(len(screens))
+  var total = screens[1].columns + len(screens)
+  for item in screens { prototype sample = item; total += sample.area() }
+  total
+}
+fn show() {
+  let original = Panel(2)
+  let alias = original
+  var next = wider(alias)
+  next.grow()
+  log(next.area())
+  log(original.area())
+  replace(mut next)
+  log(next.area())
+  let apply = wider
+  var panels = [original, apply(next)]
+  panels[0].width = 10
+  for item in panels { log(item.area()) }
+  log(original.area())
+  var plan = Plan(Size(7), Label("before"))
+  let size = plan.size
+  let title = snapshot(ref plan.title)
+  plan.size = Size(8)
+  plan.title = Label("after")
+  let snapshots = [size, plan.size]
+  let read = fn() -> Nat { size.rows + snapshots[1].rows }
+  log((read(), title.text, plan.title.text))
+  var titles = [title]
+  let first = titles[0]
+  titles[0] = Label("changed")
+  log(first.text)
+  let apply_size = choose
+  log((choose(true).area(), apply_size(false, size).read()))
+  preview(ref size)
+  log(preview(Size(0)).rows)
+}
+log(measure(2))
+show()
+var saved = Plan(Size(9), Label("saved"))
+let old = saved.title
+saved.title = Label("new")
+log(old.text)
+"#,
+        "3\n30\n8\n4\n9\n20\n12\n4\n(15, before, after)\nbefore\n(12, 7)\n49\n0\n1\nsaved\n",
+    );
+}
+
+#[test]
+fn scalar_records_check_bounds_and_arithmetic() {
+    for (index, message) in [(1, "index out of bounds"), (0, "overflow")] {
+        faults(
+            &format!(
+                "struct Size(n: Nat)\nfn update(index: Nat) -> Nat {{
+                   let sizes = [Size(18446744073709551615)]
+                   let current = sizes[index]
+                   let next = current with {{ n: current.n + 1 }}
+                   next.n
+                 }}\nlog(update({index}))"
+            ),
+            "",
+            message,
+        );
+    }
+}
+
+#[test]
 fn range_loops_count_without_a_list() {
     prints(
         r#"

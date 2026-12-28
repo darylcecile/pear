@@ -23,6 +23,7 @@ target/debug/pear run examples/fibonacci.pr
 - [Language reference](docs/language.md)
 - [Visual Studio Code extension](editors/vscode/README.md)
 - [Values, operators, and control flow](docs/expressions.md)
+- [Choose a tuple, struct or class](docs/language.md#03-structs-classes-and-prototypes)
 - [Annotations and macros](docs/macros.md)
 - [Write a command-line tool](docs/cli-programs.md)
 - [Match text with regular expressions](docs/regex.md)

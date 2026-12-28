@@ -19,6 +19,7 @@ fn associated_helpers_use_their_module_for_calls_and_type_dependencies() {
             .push(stmt(if associated.starts_with("Rules") {
                 StmtKind::Class(ClassDecl {
                     name: "Rules".into(),
+                    is_struct: false,
                     fields: vec![],
                     methods: vec![method],
                     constructor: None,

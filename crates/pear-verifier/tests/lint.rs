@@ -229,6 +229,7 @@ fn nested_declarations_and_control_statements_keep_import_references() {
     generic.type_parameters = vec!["T".into()];
     let class = ClassDecl {
         name: "Holder".into(),
+        is_struct: false,
         fields: vec![FieldDecl {
             name: "field".into(),
             annotation: TypeExpr::named("x"),

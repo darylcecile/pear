@@ -30,6 +30,12 @@ typedef enum PearOperator {
 PearScalar pear_unbox(PearContext *context, const PearValue *value);
 PearScalar pear_unbox_owned(PearContext *context, PearValue *owned);
 PearValue *pear_box(PearScalar value);
+/* Compiler-only bridge for plain objects with scalar fields. Unboxing borrows
+ * the object and returns its frozen flag. Ignore fields on context failure. */
+PearValue *pear_box_fields(PearContext *context, const char *class_name, size_t count,
+                           const char *const *names, const PearScalar *fields, int frozen);
+int pear_unbox_fields(PearContext *context, const PearValue *value, const char *class_name,
+                      size_t count, const char *const *names, PearScalar *fields);
 PearValue *pear_operate(PearContext *context, PearOperator operation,
                         const PearValue *left, const PearValue *right);
 PearScalar pear_operate_scalar(PearContext *context, PearOperator operation,

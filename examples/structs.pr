@@ -1,0 +1,11 @@
+struct Size(columns: Nat, rows: Nat)
+
+prototype Size {
+  fn seats() -> Nat { self.columns * self.rows }
+}
+
+let room = Size(6, 4)
+let larger = room with { rows: 5 }
+log(room.seats())
+log(larger.seats())
+log(larger == Size(rows: 5, columns: 6))

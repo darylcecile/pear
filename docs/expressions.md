@@ -321,7 +321,8 @@ For concurrent calls, see [tasks](language.md#06-concurrent-tasks).
 ## Reuse code for different types
 
 Use a type parameter when the operation does not depend on one concrete type.
-Use a type alias to name a common shape. Use a class to give a value a field.
+Use a type alias to name a common shape. The [class](language.md#03-structs-classes-and-prototypes)
+below takes ownership of its field.
 
 ```pear
 type Pair[T] = (T, T)

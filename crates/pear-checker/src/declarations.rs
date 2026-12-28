@@ -1,5 +1,7 @@
 use crate::*;
 
+const TYPE_DEPTH_LIMIT: usize = 64;
+
 impl Checker {
     pub(crate) fn collect_declarations(&mut self, units: &BTreeMap<String, ModuleUnit>) {
         for (module, unit) in units {
@@ -332,7 +334,20 @@ impl Checker {
                 if let Some(predicate) = &alias.target.refinement {
                     let mut base = alias.target.clone();
                     base.refinement = None;
-                    let base = self.resolve_type(&base);
+                    let mut base = self.resolve_type(&base);
+                    // Break a refinement cycle before checking predicates or field defaults.
+                    let mut parent = &base;
+                    while let Type::Named(target, _) = parent {
+                        if target == &name {
+                            self.error("P101", "Cyclic type alias.", &alias.target.span);
+                            base = Type::Unknown;
+                            break;
+                        }
+                        let Some(refinement) = self.result.refinements.get(target) else {
+                            break;
+                        };
+                        parent = &refinement.base;
+                    }
                     let (lower, upper) = refinement::bounds(predicate);
                     self.result.refinements.insert(
                         name.clone(),
@@ -377,7 +392,7 @@ impl Checker {
                         for parameter in &constructor.parameters {
                             fields
                                 .entry(parameter.name.clone())
-                                .or_insert((parameter.ty.clone(), true));
+                                .or_insert((parameter.ty.clone(), !class.is_struct));
                         }
                     } else {
                         for field in &class.fields {
@@ -415,9 +430,33 @@ impl Checker {
                 _ => {}
             }
         }
+        let mut layouts = BTreeMap::new();
         for (name, definition) in self.definitions.clone() {
             self.module = definition.module.clone();
             match definition.kind {
+                DefinitionKind::Class(class) if class.is_struct => {
+                    let Some(constructor) = &class.constructor else {
+                        continue;
+                    };
+                    for field in &constructor.parameters {
+                        let ty = &self.fields[&name][&field.name].0;
+                        if field.name == "self" {
+                            self.error("P112", "A struct field cannot hide `self`.", &field.span);
+                        } else if self
+                            .struct_field_depth(ty, TYPE_DEPTH_LIMIT, &mut layouts)
+                            .is_none()
+                        {
+                            self.error(
+                                "P203",
+                                format!(
+                                    "Struct field `{}` needs immutable, copyable data without cycles (limit: {TYPE_DEPTH_LIMIT} levels). Found {ty}.",
+                                    field.name
+                                ),
+                                &field.span,
+                            );
+                        }
+                    }
+                }
                 DefinitionKind::Function(function) => {
                     if self.reused.contains(&format!("body:{name}"))
                         && let Some(previous) = self.previous_functions.get(&name)
@@ -474,10 +513,19 @@ impl Checker {
                             .get(parent)
                             .map(|fields| fields.keys().cloned().collect())
                             .unwrap_or_default();
-                        let mutates = function
-                            .body
-                            .as_ref()
-                            .is_some_and(|body| flow::writes_receiver(body, &fields));
+                        let is_struct = self.is_struct(parent);
+                        if is_struct && ty.parameters.iter().any(|p| p.name == "self") {
+                            self.error(
+                                "P112",
+                                "A method parameter cannot hide `self`.",
+                                &function.span,
+                            );
+                        }
+                        let mutates = !is_struct
+                            && function
+                                .body
+                                .as_ref()
+                                .is_some_and(|body| flow::writes_receiver(body, &fields));
                         ty.parameters.insert(
                             0,
                             ParameterType {
@@ -550,6 +598,58 @@ impl Checker {
             self.result.functions.insert(format!("{name}.check"), ty);
         }
         self.generics.clear();
+    }
+
+    fn struct_field_depth(
+        &self,
+        ty: &Type,
+        remaining: usize,
+        layouts: &mut BTreeMap<String, usize>,
+    ) -> Option<usize> {
+        // Cache completed layouts only. A cycle exhausts the same budget as a deep chain.
+        if let Type::Named(name, _) = ty
+            && let Some(depth) = layouts.get(name)
+        {
+            return (*depth <= remaining).then_some(*depth);
+        }
+        let remaining = remaining.checked_sub(1)?;
+        let mut depth = 1;
+        let mut field = |ty: &Type| {
+            depth = depth.max(1 + self.struct_field_depth(ty, remaining, layouts)?);
+            Some(())
+        };
+        match ty {
+            Type::Unit
+            | Type::Bool
+            | Type::Int
+            | Type::Nat
+            | Type::Float
+            | Type::String
+            | Type::Bytes
+            | Type::Never => {}
+            Type::Tuple(items) => items.iter().try_for_each(field)?,
+            Type::Result(ok, error) => {
+                field(ok)?;
+                field(error)?;
+            }
+            Type::Named(name, items) if name == "Option" => {
+                items.iter().try_for_each(field)?;
+            }
+            Type::Named(name, _) => {
+                if let Some(refinement) = self.result.refinements.get(name) {
+                    field(&refinement.base)?;
+                } else if self.is_struct(name) {
+                    self.fields[name]
+                        .values()
+                        .try_for_each(|(ty, _)| field(ty))?;
+                } else {
+                    return None;
+                }
+                layouts.insert(name.clone(), depth);
+            }
+            _ => return None,
+        }
+        Some(depth)
     }
 
     pub(crate) fn function_signature(&mut self, function: &FunctionDecl) -> FunctionType {
@@ -634,7 +734,7 @@ impl Checker {
     }
 
     fn resolve_type_depth(&mut self, annotation: &TypeExpr, depth: usize) -> Type {
-        if depth >= 64 {
+        if depth >= TYPE_DEPTH_LIMIT {
             self.error("P101", "Cyclic type alias.", &annotation.span);
             return Type::Unknown;
         }

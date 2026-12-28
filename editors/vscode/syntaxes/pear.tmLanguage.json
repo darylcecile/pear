@@ -110,6 +110,13 @@
           "match": "\\bstd\\.(?:terminal|desktop|ui)\\b"
         },
         {
+          "match": "\\b(struct)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)(?=\\s*\\()",
+          "captures": {
+            "1": { "name": "storage.type.pear" },
+            "2": { "name": "entity.name.pear" }
+          }
+        },
+        {
           "match": "\\b(fn|class|type|effect|state|model|module|macro|annotation)\\s+([A-Za-z_$][A-Za-z0-9_]*)",
           "captures": {
             "1": {
