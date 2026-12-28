@@ -102,6 +102,14 @@
       "verification": {"status": "unverified"}
     },
     {
+      "id": "structs",
+      "path": "examples/structs.pr",
+      "sections": ["03"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "24\n30\ntrue\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
       "id": "prototypes",
       "path": "examples/prototypes.pr",
       "sections": ["03"],

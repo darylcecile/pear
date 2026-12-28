@@ -714,6 +714,23 @@ static void positional_access(void) {
     CHECK(!pear_field_at(c, object, 0, "z")); clear_error();
     CHECK(!pear_field_at(c, list, 0, "x")); clear_error();
 
+    PearScalar coordinates[2];
+    CHECK(!pear_unbox_fields(c, object, "Point", 2, (const char *[]){"y", "x"}, coordinates));
+    CHECK(!pear_context_failed(c) && equal_scalars(coordinates[0], pear_scalar_int(2)));
+    PearValue *swapped = O(pear_box_fields(c, "Point", 2, names, coordinates, 1));
+    CHECK(pear_unbox_fields(c, swapped, "Point", 2, names, coordinates));
+    CHECK(coordinates[0].frozen && coordinates[1].frozen && equal_scalars(coordinates[1], pear_scalar_int(1)));
+    CHECK(!pear_unbox_fields(c, swapped, "Other", 2, names, coordinates)); clear_error();
+
+    PearValue *cell = pear_unit();
+    pear_assign(c, cell, object);
+    pear_set_field_owned(c, cell, "x", pear_int(9));
+    CHECK(integer(pear_field(c, object, "x")) == 1);
+    pear_assign_owned(c, object, cell);
+    CHECK(integer(pear_field(c, object, "x")) == 9);
+    pear_assign(c, object, swapped);
+    CHECK(pear_equal(object, swapped));
+
     PearValue *source = S("aé🍐"); size_t offset = 0;
     CHECK(pear_text_size(c, source) == 7);
     text(O(pear_character(c, source, &offset)), "a"); text(O(pear_character(c, source, &offset)), "é");

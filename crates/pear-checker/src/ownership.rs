@@ -167,6 +167,10 @@ impl Checker {
                 .map(|binding| (binding.place.clone(), binding.clone())),
             ExprKind::Member { value, name } => {
                 if let Some(path) = expression_path(expression)
+                    && self
+                        .environment
+                        .get(path.split('.').next().unwrap())
+                        .is_none()
                     && let Some(canonical) = self.canonical(&path)
                     && let Some((module, local)) = canonical.rsplit_once('.')
                     && let Some(binding) = self
@@ -176,7 +180,12 @@ impl Checker {
                 {
                     return Some((binding.place.clone(), binding.clone()));
                 }
-                let (mut place, binding) = self.place(value)?;
+                let (mut place, mut binding) = self.place(value)?;
+                if let Some(Type::Named(parent, _)) = self.result.types.get(&value.id)
+                    && self.is_struct(parent)
+                {
+                    binding.frozen = true;
+                }
                 place.projections.push(name.clone());
                 Some((place, binding))
             }
@@ -254,7 +263,7 @@ impl Checker {
         if mode != Ownership::Ref && (binding.frozen || binding.permission == Ownership::Ref) {
             self.error(
                 "P202",
-                "A read-only borrow or frozen prototype cannot be changed or taken.",
+                "A read-only borrow, struct field or frozen prototype cannot be changed or taken.",
                 &expression.span,
             );
         }
@@ -364,7 +373,7 @@ impl Checker {
             let target = views::call_target(self, expression);
             self.view_calls.aliases.insert(binding.identity, target);
         }
-        if is_copy(&binding.ty, &self.result.refinements) {
+        if self.is_copy(&binding.ty) {
             return;
         }
         let mode = match &expression.kind {

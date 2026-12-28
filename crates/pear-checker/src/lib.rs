@@ -552,6 +552,28 @@ impl Checker {
             })
     }
 
+    fn is_struct(&self, name: &str) -> bool {
+        matches!(
+            self.definitions.get(name).map(|d| &d.kind),
+            Some(DefinitionKind::Class(class)) if class.is_struct
+        )
+    }
+
+    fn is_copy(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Unit | Type::Bool | Type::Int | Type::Nat | Type::Float | Type::Never => true,
+            Type::Named(name, _) => {
+                self.is_struct(name)
+                    || self
+                        .result
+                        .refinements
+                        .get(name)
+                        .is_some_and(|refinement| self.is_copy(&refinement.base))
+            }
+            _ => false,
+        }
+    }
+
     fn linear_type(&self, ty: &Type) -> bool {
         self.any_resource(ty, |_| true)
     }
@@ -566,7 +588,12 @@ impl Checker {
             match ty {
                 Type::Named(name, arguments) => {
                     if let Some(refinement) = checker.result.refinements.get(name) {
-                        return visit(checker, &refinement.base, matches, visiting);
+                        if !visiting.insert(name.clone()) {
+                            return matches(Resource::Opaque);
+                        }
+                        let linear = visit(checker, &refinement.base, matches, visiting);
+                        visiting.remove(name);
+                        return linear;
                     }
                     if let Some(Definition {
                         kind: DefinitionKind::Class(class),
@@ -575,6 +602,10 @@ impl Checker {
                     {
                         if class.destructor.is_some() && matches(Resource::Destructor(name)) {
                             return true;
+                        }
+                        // Struct declarations already prove every nested field is a value.
+                        if class.is_struct {
+                            return false;
                         }
                         let Some(fields) =
                             checker.fields.get(name).filter(|fields| !fields.is_empty())
@@ -754,19 +785,6 @@ fn expression_path(expression: &Expr) -> Option<String> {
         ExprKind::Member { value, name } => Some(format!("{}.{}", expression_path(value)?, name)),
         _ => None,
     }
-}
-
-fn is_copy(ty: &Type, refinements: &BTreeMap<String, Refinement>) -> bool {
-    if let Type::Named(name, _) = ty
-        && let Some(refinement) = refinements.get(name)
-    {
-        return is_copy(&refinement.base, refinements);
-    }
-
-    matches!(
-        ty,
-        Type::Unit | Type::Bool | Type::Int | Type::Nat | Type::Float | Type::Never
-    )
 }
 
 fn contains_type_variable(ty: &Type) -> bool {

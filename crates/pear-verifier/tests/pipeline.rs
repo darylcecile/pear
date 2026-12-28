@@ -65,6 +65,39 @@ fn parsed_import_warning_does_not_count_a_shadowed_parameter_use() {
 }
 
 #[test]
+fn imported_struct_invalidates_class_cache_and_tracks_defaults() {
+    let check = |decl: &str| {
+        let entry = parse("import sizes.{Size}\nfn height() -> Nat { Size(80).rows }");
+        let sizes = parse(&format!("module sizes\nexport {decl}"));
+        let checked = pear_checker::check(entry, BTreeMap::from([("sizes".into(), sizes)]));
+        assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+        checked
+    };
+    let class = check("class Size { construct(columns: Nat, rows: Nat = 24) }");
+    let value = check("struct Size(columns: Nat, rows: Nat = 24)");
+    let edited = check("struct Size(columns: Nat, rows: Nat = 32)");
+    let directory = PathBuf::from(format!("target/verifier-struct-{}", std::process::id()));
+    let mut cache = IncrementalCache::new(directory.clone());
+    cache.update(&class).unwrap();
+    assert!(
+        cache
+            .prepare(&class.entry, &class.modules)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        cache
+            .prepare(&value.entry, &value.modules)
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir_all(directory).unwrap();
+    let caller = |p| IncrementalCache::fingerprints(p)["code:__main__.height:native"].clone();
+    assert_ne!(caller(&class), caller(&value));
+    assert_ne!(caller(&value), caller(&edited));
+}
+
+#[test]
 fn prototype_cache_queries_follow_the_checked_target_and_its_callers() {
     let directory = PathBuf::from(format!("target/verifier-prototype-{}", std::process::id()));
     let entry =

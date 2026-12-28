@@ -81,6 +81,9 @@ const TOKEN_TYPES: &[&str] = &[
     "operator",
 ];
 const TOKEN_MODIFIERS: &[&str] = &["declaration", "readonly", "defaultLibrary"];
+const SYMBOL_STRUCT: u32 = 23;
+const SYMBOL_STRUCT_FIELD: u32 = 8;
+const COMPLETION_STRUCT: u32 = 22;
 
 #[derive(Clone, Debug)]
 struct Declaration {
@@ -329,7 +332,7 @@ fn library_members(
                     );
                 }
                 StmtKind::Class(class) if class.exported => {
-                    members.insert(class.name.clone(), format!("class {}", class.name));
+                    members.insert(class.name.clone(), class_signature(class, &module.source));
                 }
                 StmtKind::ValuePrototype {
                     name,
@@ -385,8 +388,7 @@ fn check_source(
             (
                 name.clone(),
                 analysis
-                    .view_signatures
-                    .get(name)
+                    .source_signature(name)
                     .cloned()
                     .unwrap_or_else(|| format_function_type(name, signature)),
             )
@@ -670,7 +672,7 @@ impl Server {
             return items;
         }
         let mut items = BTreeMap::<String, Value>::new();
-        for keyword in KEYWORDS.iter().chain(["view", "cached"].iter()) {
+        for keyword in KEYWORDS.iter().chain(["view", "cached", "struct"].iter()) {
             if keyword.starts_with(&prefix) {
                 items.insert(
                     (*keyword).to_owned(),
@@ -705,6 +707,9 @@ impl Server {
             }
         }
         for declaration in self.all_declarations() {
+            if declaration.kind == SYMBOL_STRUCT_FIELD {
+                continue;
+            }
             if !document.view_keywords.is_empty() || !document.recovered_views.is_empty() {
                 if let Some(scope) = &declaration.scope
                     && (declaration.uri != document.uri
@@ -723,7 +728,7 @@ impl Server {
                 items.entry(declaration.name.clone()).or_insert_with(|| {
                     json!({
                         "label": declaration.name,
-                        "kind": declaration.kind,
+                        "kind": if declaration.kind == SYMBOL_STRUCT { COMPLETION_STRUCT } else { declaration.kind },
                         "detail": declaration.detail,
                         "sortText": format!("1-{}", declaration.name)
                     })
@@ -753,7 +758,7 @@ impl Server {
                 items.entry(short_name.to_owned()).or_insert_with(|| {
                     json!({
                         "label": short_name,
-                        "kind": 3,
+                        "kind": if signature.starts_with("struct ") { COMPLETION_STRUCT } else { 3 },
                         "detail": signature,
                         "sortText": format!("2-{short_name}")
                     })
@@ -849,7 +854,7 @@ impl Server {
                 .or_else(|| {
                     self.all_declarations()
                         .into_iter()
-                        .find(|decl| decl.name == callee && decl.kind == 3)
+                        .find(|decl| decl.name == callee && matches!(decl.kind, 3 | SYMBOL_STRUCT))
                         .map(|decl| decl.detail)
                 })
                 .or_else(|| {
@@ -1063,7 +1068,7 @@ impl Server {
             .filter(|d| d.is_view())
             .map(|d| d.offset)
             .collect();
-        let mut tokens = lexical_tokens(&document.source)
+        let mut tokens = lexical_tokens(document)
             .into_iter()
             .map(|token| {
                 let resolved = overrides.get(&(token.start, token.end));
@@ -1218,7 +1223,7 @@ impl Server {
         self.documents
             .values()
             .flat_map(|document| {
-                scan_identifier_occurrences(&document.source, word)
+                scan_identifier_occurrences(document, word)
                     .into_iter()
                     .map(|range| (document.uri.clone(), range))
             })
@@ -1535,16 +1540,32 @@ fn collect_statements(
                 );
             }
             StmtKind::Class(class) => {
+                let constructor = class.constructor.as_ref().filter(|_| class.is_struct);
                 add_declaration(
                     uri,
                     source,
                     &class.name,
-                    format!("class {}", class.name),
-                    5,
-                    &statement.span,
+                    class_signature(class, source),
+                    if class.is_struct { SYMBOL_STRUCT } else { 5 },
+                    constructor.map_or(&statement.span, |c| &c.span),
                     container,
                     declarations,
                 );
+                if let Some(constructor) = constructor {
+                    for field in &constructor.parameters {
+                        add_declaration(
+                            uri,
+                            source,
+                            &field.name,
+                            parameter_detail(field),
+                            SYMBOL_STRUCT_FIELD,
+                            &field.span,
+                            Some(&class.name),
+                            declarations,
+                        );
+                    }
+                    continue;
+                }
                 for field in &class.fields {
                     add_declaration(
                         uri,
@@ -1932,13 +1953,21 @@ fn view_signature(view: &ast::ViewDecl, source: &SourceFile) -> String {
     )
 }
 
-fn declaration_signature(
+fn class_signature(class: &ast::ClassDecl, source: &SourceFile) -> String {
+    if let Some(constructor) = class.constructor.as_ref().filter(|_| class.is_struct) {
+        let params = declaration_parameters(constructor, source, 0);
+        format!("struct {}({params})", class.name)
+    } else {
+        format!("class {}", class.name)
+    }
+}
+
+fn declaration_parameters(
     function: &ast::FunctionDecl,
     source: &SourceFile,
-    keyword: &str,
     hidden_inputs: usize,
 ) -> String {
-    let params = function
+    function
         .parameters
         .iter()
         .skip(hidden_inputs)
@@ -1961,7 +1990,16 @@ fn declaration_signature(
             detail
         })
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+fn declaration_signature(
+    function: &ast::FunctionDecl,
+    source: &SourceFile,
+    keyword: &str,
+    hidden_inputs: usize,
+) -> String {
+    let params = declaration_parameters(function, source, hidden_inputs);
     let generics = if function.type_parameters.is_empty() {
         String::new()
     } else {
@@ -2172,11 +2210,26 @@ struct LexicalToken {
     range: (usize, usize, usize, usize),
 }
 
-fn lexical_tokens(source: &SourceFile) -> Vec<LexicalToken> {
-    lexical_spans(&source.text)
+fn lexical_tokens(document: &Document) -> Vec<LexicalToken> {
+    let source = &document.source;
+    let mut tokens: Vec<_> = lexical_spans(&source.text)
         .into_iter()
         .map(|(start, end, kind)| make_lexical_token(source, start, end, kind, kind))
-        .collect()
+        .collect();
+    for declaration in document
+        .declarations
+        .iter()
+        .filter(|d| d.kind == SYMBOL_STRUCT)
+    {
+        let index = tokens.partition_point(|token| token.start < declaration.offset);
+        if let Some(keyword) = tokens[..index].iter_mut().rev().find(|t| t.kind != COMMENT) {
+            keyword.kind = 0;
+        }
+        if let Some(name) = tokens.get_mut(index) {
+            name.declaration_type = 1;
+        }
+    }
+    tokens
 }
 
 const COMMENT: usize = 8;
@@ -2308,8 +2361,9 @@ fn json_range_to_tuple(range: &Value) -> (usize, usize, usize, usize) {
     )
 }
 
-fn scan_identifier_occurrences(source: &SourceFile, target: &str) -> Vec<Value> {
-    lexical_tokens(source)
+fn scan_identifier_occurrences(document: &Document, target: &str) -> Vec<Value> {
+    let source = &document.source;
+    lexical_tokens(document)
         .into_iter()
         .filter(|token| token.kind == 2 || token.kind == 3 || token.kind == 1)
         .filter(|token| source.text.get(token.start..token.end) == Some(target))
@@ -2657,6 +2711,43 @@ mod tests {
             prefix.matches('\n').count() as u64,
             prefix.rsplit('\n').next().unwrap().encode_utf16().count() as u64,
         )
+    }
+
+    #[test]
+    fn struct_symbols_and_named_calls_use_source_fields() {
+        let mut server = Server::default();
+        let uri = "file:///workspace/sizes.pr";
+        let text = "export struct Size(columns: Nat, rows: Nat = 24)\n\
+                    let struct = Size(rows: 32, columns: 80)\nstruct.columns";
+        open(&mut server, uri, text);
+        let point = |mark| marker(uri, text, mark);
+        let symbols = server.document_symbols(&point("struct |Size"));
+        assert_eq!(symbols[0]["kind"], 23);
+        assert_eq!(symbols[1]["containerName"], "Size");
+        assert_eq!(symbols[1]["kind"], 8);
+        let completions = server.completion(&point("= Si|ze"));
+        let size = completions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["label"] == "Size")
+            .unwrap();
+        assert_eq!(size["kind"], 22);
+        let fields = server.completion(&point("struct.|columns"));
+        assert_eq!(labels(&fields), ["columns", "rows"]);
+        assert_eq!(fields["items"][0]["kind"], 5);
+        let help = server.signature_help(&point("Size(rows: |32"));
+        assert_eq!(
+            help["signatures"][0]["label"],
+            "struct Size(columns: Nat, rows: Nat = 24)"
+        );
+        assert_eq!(help["activeParameter"], 1);
+        let field = server.definition(&point("struct.|columns"));
+        assert_eq!(field["range"]["start"], point("Size(|columns")["position"]);
+        let rename = server.rename(&json!({
+            "textDocument": {"uri":uri}, "position":point("let |struct")["position"], "newName":"size"
+        }));
+        assert_eq!(rename["changes"][uri].as_array().unwrap().len(), 2);
     }
 
     #[test]

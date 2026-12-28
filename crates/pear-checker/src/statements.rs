@@ -58,8 +58,7 @@ impl Checker {
             let mut binding =
                 self.make_binding(parameter.ty.clone(), parameter.mode == Ownership::Mut);
             binding.permission = parameter.mode;
-            binding.borrowed = parameter.mode != Ownership::Take
-                && !is_copy(&parameter.ty, &self.result.refinements);
+            binding.borrowed = parameter.mode != Ownership::Take && !self.is_copy(&parameter.ty);
             self.environment.insert(parameter.name.clone(), binding);
         }
         if let Some(receiver) = self.environment.get("self").cloned() {
@@ -947,8 +946,7 @@ impl Checker {
             );
         }
         if let Some((_, source)) = self.place(value)
-            && (source.borrowed && !is_copy(actual, &self.result.refinements)
-                || !source.captures.is_empty())
+            && (source.borrowed && !self.is_copy(actual) || !source.captures.is_empty())
         {
             self.error(
                 "P203",
@@ -977,7 +975,9 @@ impl Checker {
             .retain(|moved| !place.contains(moved));
         self.access(target, Ownership::Mut);
         self.environment.moved = saved;
-        if let ExprKind::Member { value, name } = &target.kind {
+        if let ExprKind::Member { value, name } = &target.kind
+            && !binding.frozen
+        {
             let ty = self
                 .result
                 .types
@@ -1017,9 +1017,7 @@ impl Checker {
             );
         }
         if let Some((_, binding)) = self.place(expression) {
-            if binding.borrowed && !is_copy(actual, &self.result.refinements)
-                || !binding.captures.is_empty()
-            {
+            if binding.borrowed && !self.is_copy(actual) || !binding.captures.is_empty() {
                 self.error(
                     "P203",
                     "A borrowed value or capturing closure cannot outlive its owner.",
@@ -1039,7 +1037,7 @@ impl Checker {
                 .iter()
                 .filter(|name| !parameters.contains(name))
                 .filter_map(|name| self.environment.get(name))
-                .any(|binding| !is_copy(&binding.ty, &self.result.refinements))
+                .any(|binding| !self.is_copy(&binding.ty))
             {
                 self.error(
                     "P203",
@@ -1121,7 +1119,8 @@ impl Checker {
                     let actual = self.owned_expression(default);
                     self.expect(&parameter.ty, &actual, default);
                 }
-                if self.linear_type(&parameter.ty)
+                if !class.is_struct
+                    && self.linear_type(&parameter.ty)
                     && parameter.mode != Ownership::Take
                     && !contains_type_variable(&parameter.ty)
                 {
@@ -1134,8 +1133,11 @@ impl Checker {
                         &constructor.span,
                     );
                 }
-                let binding =
+                let mut binding =
                     self.make_binding(parameter.ty.clone(), parameter.mode == Ownership::Mut);
+                if class.is_struct {
+                    binding.permission = Ownership::Ref;
+                }
                 self.environment.insert(parameter.name.clone(), binding);
             }
             let mut receiver = self.make_binding(

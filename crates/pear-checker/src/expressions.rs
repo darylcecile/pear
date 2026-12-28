@@ -1540,6 +1540,17 @@ impl Checker {
         self.access(expression, mode);
         if let Some((place, binding)) = self.place(expression) {
             if mode == Ownership::Mut
+                && !binding.mutable
+                && place.projections.is_empty()
+                && matches!(&binding.ty, Type::Named(name, _) if self.is_struct(name))
+            {
+                self.error(
+                    "P202",
+                    "A mutable borrow cannot replace a fixed struct binding. Use `var`.",
+                    &expression.span,
+                );
+            }
+            if mode == Ownership::Mut
                 && self
                     .environment
                     .pending_assertions
@@ -1772,8 +1783,8 @@ impl Checker {
         body: &Block,
         return_type: Option<&TypeExpr>,
     ) -> Type {
-        let before = self.environment.clone();
-        self.environment.pending_assertions.clear();
+        let mut captured = self.environment.clone();
+        captured.pending_assertions.clear();
         let old_context = self.context.take();
         let old_providers = std::mem::take(&mut self.provided_effects);
         let old_owners = std::mem::take(&mut self.unfinished_owners);
@@ -1781,13 +1792,14 @@ impl Checker {
         let old_tasks = std::mem::take(&mut self.task_scopes);
         let old_loops = std::mem::take(&mut self.loop_frames);
         let old_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
-        for scope in &mut self.environment.scopes {
+        for scope in &mut captured.scopes {
             for binding in scope.values_mut() {
                 binding.permission = Ownership::Ref;
-                binding.borrowed = !is_copy(&binding.ty, &self.result.refinements);
+                binding.borrowed = !self.is_copy(&binding.ty);
                 binding.mutable = false;
             }
         }
+        let before = std::mem::replace(&mut self.environment, captured);
         self.environment.scopes.push(BTreeMap::new());
         let mut function = signature(
             return_type
@@ -1799,8 +1811,7 @@ impl Checker {
             let mut binding =
                 self.make_binding(parameter.ty.clone(), parameter.mode == Ownership::Mut);
             binding.permission = parameter.mode;
-            binding.borrowed = parameter.mode != Ownership::Take
-                && !is_copy(&parameter.ty, &self.result.refinements);
+            binding.borrowed = parameter.mode != Ownership::Take && !self.is_copy(&parameter.ty);
             self.environment.insert(parameter.name.clone(), binding);
             function.parameters.push(parameter);
         }
@@ -1855,7 +1866,7 @@ impl Checker {
             .into_iter()
             .filter(|name| !parameters.contains(name))
             .filter_map(|name| before.get(&name))
-            .filter(|binding| !is_copy(&binding.ty, &self.result.refinements))
+            .filter(|binding| !self.is_copy(&binding.ty))
             .flat_map(|binding| {
                 std::iter::once(binding.place.clone()).chain(binding.captures.iter().cloned())
             })

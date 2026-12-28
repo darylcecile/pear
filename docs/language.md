@@ -9,7 +9,7 @@ Add a stronger rule when you need to prevent a specific error.
 | Write a script or calculate a value | [01. Functions](#01-scripts-functions-and-values), [operators and control flow](expressions.md) |
 | Store or transform data | [Collections](expressions.md#choose-a-collection), [lambdas](expressions.md#pass-a-function), [generics](expressions.md#reuse-code-for-different-types) |
 | Search text or check its format | [String methods](standard-library.md#value-methods), [regular expressions](regex.md) |
-| Share code or group data with methods | [02. Modules](#02-modules-and-names), [03. Classes and prototypes](#03-classes-and-prototypes) |
+| Share code or group data with methods | [02. Modules](#02-modules-and-names), [03. Structs, classes and prototypes](#03-structs-classes-and-prototypes) |
 | Describe a declaration or generate related functions | [Annotations and macros](macros.md) |
 | Control who can change or release a value | [04. Ownership](#04-ownership-and-borrows) |
 | Handle failure or replace live I/O | [05. Effects and errors](#05-effects-and-typed-errors), [Replay](#replay) |
@@ -139,9 +139,50 @@ Compare [aliases](../examples/modules/alias.pr), [named imports](../examples/mod
 and [separate namespaces](../examples/modules/namespaces.pr).
 An import cannot expose [private names](../examples/modules/error_private.pr).
 
-## 03. Classes and prototypes
+## 03. Structs, classes and prototypes
 
-Use a class for values with named fields and methods.
+- Use a tuple for a few values that you identify by position, such as `(6, 4)`.
+- Use a struct for a copyable value with a distinct type and named fields.
+- Use a class if you need to change fields, run a custom constructor or release a resource.
+
+### Copy a struct
+
+A classroom has four rows of six seats. Add one row to a copy of the seating plan.
+
+```pear
+struct Size(columns: Nat, rows: Nat)
+
+prototype Size {
+  fn seats() -> Nat { self.columns * self.rows }
+}
+
+let room = Size(6, 4)
+let larger = room with { rows: 5 }
+log(room.seats())                         // 24
+log(larger.seats())                       // 30
+log(larger == Size(rows: 5, columns: 6))  // true
+```
+
+Specify a type for each field. Do not add a body to the struct declaration.
+Supply the arguments in field order or name each argument.
+`let copy = room` copies the value. You can still use `room`.
+`with` makes a copy with new values for the specified fields.
+`==` compares the fields of two values of the same struct type.
+Two different struct declarations define different types, even if their fields match.
+
+Use `prototype Size` to add read-only methods. `self` refers to the current value.
+With `var`, you can replace the whole value. You cannot change a field
+or pass it with `mut` or `take`. This includes nested fields.
+
+Use immutable, copyable field types such as `Nat`, `Bool`, `String` or another struct.
+A struct cannot contain itself, a class instance or an owned resource.
+It cannot have a `destruct()` method.
+
+Run the [seating example](../examples/structs.pr).
+See [how Pear stores these values](backends.md#structs-and-plain-classes).
+
+### Create a class instance
+
 `construct` initializes an instance. Its parameters also declare fields.
 Inside a method, a field name refers to the current instance.
 Pear selects the method at compile time.

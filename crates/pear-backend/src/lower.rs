@@ -133,6 +133,7 @@ impl Lowered {
 struct Catalog<'a> {
     checked: &'a CheckedProgram,
     definitions: BTreeMap<String, Definition>,
+    layouts: BTreeMap<String, facts::Layout>,
     globals: BTreeSet<String>,
     mutable_globals: bool,
     effects: BTreeSet<String>,
@@ -239,6 +240,9 @@ impl Catalog<'_> {
                         Body::Constructor(class.clone()),
                         parameters,
                     );
+                    if let Some(layout) = self.record_layout(&name, class, &fields) {
+                        self.layouts.insert(name.clone(), layout);
+                    }
                     for method in class.methods.iter().chain(class.destructor.iter()) {
                         let mut parameters = vec![parameter("self", Ownership::Ref)];
                         parameters.extend(method.parameters.clone());
@@ -271,10 +275,16 @@ impl Catalog<'_> {
                         let mut parameters = vec![parameter("self", Ownership::Ref)];
                         parameters.extend(method.parameters.clone());
                         let name = format!("{target}.{}", method.name);
+                        let fields = self
+                            .checked
+                            .fields
+                            .get(&target)
+                            .map(|fields| fields.keys().cloned().collect())
+                            .unwrap_or_default();
                         self.insert(
                             module,
                             name,
-                            vec![],
+                            fields,
                             Body::Function(method.clone()),
                             parameters,
                         );
@@ -343,6 +353,7 @@ pub(crate) fn lower(checked: &CheckedProgram, lazy: bool) -> Result<Lowered> {
     let mut catalog = Catalog {
         checked,
         definitions: BTreeMap::new(),
+        layouts: BTreeMap::new(),
         globals: BTreeSet::new(),
         mutable_globals: false,
         effects: BTreeSet::new(),

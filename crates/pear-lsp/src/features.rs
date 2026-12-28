@@ -2,8 +2,8 @@
 //! navigation, inlay hints, folding and selection ranges.
 
 use super::{
-    Document, KEYWORDS, Server, analyze_text, identifier_continue, lexical_spans,
-    lsp_character_to_byte, path_to_uri, position_to_json,
+    COMPLETION_STRUCT, Document, KEYWORDS, Server, analyze_text, identifier_continue,
+    lexical_spans, lsp_character_to_byte, path_to_uri, position_to_json,
 };
 use crate::analysis::{
     Analysis, Node, NodeKind, PROBE, Site, display_name, display_signature, display_type,
@@ -144,12 +144,19 @@ fn value_members(analysis: &Analysis, ty: &Type, items: &mut BTreeMap<String, Va
 fn namespace_members(analysis: &Analysis, namespace: &str, items: &mut BTreeMap<String, Value>) {
     for (canonical, function) in direct_members(analysis, namespace) {
         let name = &canonical[namespace.len() + 1..];
+        let kind = if analysis.struct_signatures.contains_key(canonical) {
+            COMPLETION_STRUCT
+        } else if is_method(function) {
+            KIND_METHOD
+        } else {
+            KIND_FUNCTION
+        };
         items.insert(
             name.to_owned(),
             json!({
                 "label": name,
-                "kind": if is_method(function) { KIND_METHOD } else { KIND_FUNCTION },
-                "detail": analysis.view_signatures.get(canonical).cloned().unwrap_or_else(|| signature_label(canonical, function, false)),
+                "kind": kind,
+                "detail": analysis.source_signature(canonical).cloned().unwrap_or_else(|| signature_label(canonical, function, false)),
                 "documentation": documentation(analysis, canonical),
                 "sortText": format!("1-{name}")
             }),
@@ -247,6 +254,7 @@ impl Server {
                     name.clone(),
                     json!({"label": name, "detail": detail,
                         "kind": if detail.starts_with("fn ") || detail.starts_with("view ") { KIND_FUNCTION }
+                            else if detail.starts_with("struct ") { COMPLETION_STRUCT }
                             else if detail.starts_with("prototype ") { KIND_VARIABLE } else { KIND_CLASS }}),
                 );
             }
@@ -347,8 +355,7 @@ impl Server {
             {
                 markdown(
                     &analysis
-                        .view_signatures
-                        .get(symbol)
+                        .source_signature(symbol)
                         .cloned()
                         .unwrap_or_else(|| display_signature(symbol, function)),
                     analysis.documentation(symbol),
@@ -372,7 +379,9 @@ impl Server {
             } else {
                 let symbol = symbol?;
                 let prefix = format!("{symbol}.");
-                let keyword = if analysis.fields.contains_key(symbol) {
+                let keyword = if analysis.struct_signatures.contains_key(symbol) {
+                    "struct"
+                } else if analysis.fields.contains_key(symbol) {
                     "class"
                 } else if symbol.starts_with(char::is_lowercase)
                     && symbol
@@ -458,8 +467,7 @@ impl Server {
                 && matches!(&callee.kind, NodeKind::Member { value, .. }
                     if analysis.type_of(*value).is_some());
             let label = analysis
-                .view_signatures
-                .get(&name)
+                .source_signature(&name)
                 .cloned()
                 .unwrap_or_else(|| signature_label(&name, &function, method_call));
             let parameters = visible_parameters(&function, method_call);
@@ -891,7 +899,9 @@ pub(crate) fn semantic_overrides(
                 .get(base)
                 .is_some_and(|fields| fields.contains_key(member))
         });
-        let kind = if analysis.functions.contains_key(symbol) {
+        let kind = if analysis.struct_signatures.contains_key(symbol) {
+            TYPE
+        } else if analysis.functions.contains_key(symbol) {
             FUNCTION
         } else if field {
             PROPERTY

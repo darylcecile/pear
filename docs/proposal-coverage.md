@@ -32,6 +32,7 @@ See [the accepted correction record](../.groundwork/decisions/review-corrections
 
 The [manifest](../examples/expected.json) contains requirements.
 Its initial `unverified` fields remain unchanged.
+The [struct example](../examples/structs.pr) is not part of the 49 cases in the saved run.
 Observed results live separately.
 The current run identity belongs to the retained verification report.
 

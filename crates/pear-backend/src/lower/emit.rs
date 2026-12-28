@@ -1,4 +1,6 @@
-use super::facts::Abi;
+mod records;
+
+use super::facts::{Abi, Layout, Storage};
 use super::*;
 use pear_core::types::Type;
 use std::fmt::Write;
@@ -12,6 +14,8 @@ enum Owner {
     Fresh,
     /// A local that holds a `PearScalar` instead of a boxed value.
     Scalar,
+    Record(Layout),
+    Records(Layout, usize),
     /// A nonescaping scalar Result; code is its payload and tag is its Ok flag.
     Compact(String),
 }
@@ -34,12 +38,14 @@ struct Scalar {
 enum Tail {
     Value { result: String, frame: String },
     Scalar(String),
+    Record(String, Layout),
     Discard,
 }
 
 enum Called {
     Owned(String),
     Scalar(Scalar),
+    Record(String, Layout),
 }
 
 /// Only checked private operations with owned returns. Fallible entries
@@ -110,6 +116,7 @@ fn fresh_result(name: &str) -> bool {
 enum Step<'p> {
     None,
     Scalar(&'p Pattern, String),
+    Record(&'p Pattern, String, Layout),
     Value(&'p Pattern, String, Owner),
     Entry(&'p Pattern, String, String),
 }
@@ -148,6 +155,7 @@ struct Emitter<'a, 'b> {
     abi: Abi,
     boxed: BTreeSet<String>,
     compact_names: BTreeSet<String>,
+    list_escapes: BTreeSet<String>,
     lazy: bool,
     direct: BTreeSet<String>,
 }
@@ -247,22 +255,10 @@ fn mode(catalog: &Catalog<'_>, definition: &Definition, index: usize) -> Ownersh
         })
 }
 
-fn result_type(abi: &Abi) -> &'static str {
-    if abi.result {
-        "PearScalar "
-    } else {
-        "PearValue *"
-    }
-}
-
 fn parameter_types(abi: &Abi) -> String {
     let mut types = String::from("PearContext*");
-    for scalar in &abi.parameters {
-        types.push_str(if *scalar {
-            ",PearScalar"
-        } else {
-            ",PearValue*"
-        });
+    for storage in &abi.parameters {
+        write!(types, ",{}", storage.c_type()).unwrap();
     }
     types
 }
@@ -446,7 +442,7 @@ pub(super) fn emit(
         .get(&definition.name)
         .is_some_and(|signature| !signature.fails.is_empty());
     let abi = catalog.abi(definition);
-    let boxed = match &definition.body {
+    let body = match &definition.body {
         Body::Function(FunctionDecl {
             body: Some(body), ..
         })
@@ -456,15 +452,22 @@ pub(super) fn emit(
                 body: Some(body), ..
             }),
             ..
-        }) => catalog.boxed_names(body),
-        _ => BTreeSet::new(),
+        }) => Some(body),
+        _ => None,
     };
+    let boxed = body
+        .map(|body| catalog.boxed_names(body))
+        .unwrap_or_default();
     let compact_names = match &definition.body {
         Body::Function(FunctionDecl {
             body: Some(body), ..
         }) => compact_result_names(body),
         _ => BTreeSet::new(),
     };
+    let list_escapes = body
+        .filter(|_| catalog.layouts.values().any(|layout| layout.is_struct))
+        .map(|body| records::list_escapes(catalog, body))
+        .unwrap_or_default();
     let mut emitter = Emitter {
         catalog,
         definition,
@@ -480,6 +483,7 @@ pub(super) fn emit(
         abi,
         boxed,
         compact_names,
+        list_escapes,
         lazy,
         direct: BTreeSet::new(),
     };
@@ -487,9 +491,26 @@ pub(super) fn emit(
     for (index, parameter) in definition.parameters.iter().enumerate() {
         let local = format!("arg_{index}");
         let mode = mode(emitter.catalog, definition, index);
-        let scalar = emitter.abi.parameters[index];
+        let storage = emitter.abi.parameters[index].clone();
         let missing = "pear_fail(ctx,\"compiled function argument is missing\");goto pear_exit;";
-        let value = if scalar {
+        let value = if let Storage::Record(layout) = storage {
+            emitter.line(format!("if({local}.fields[0].tag==PEAR_OMITTED){{"));
+            if let Some(default) = &parameter.default {
+                let value = emitter.record(default, &layout)?;
+                emitter.line(format!("{local}={value};"));
+            } else {
+                emitter.line(missing);
+            }
+            emitter.line("}");
+            if emitter.boxed.contains(&parameter.name) {
+                emitter.owned(layout.boxed(&local))
+            } else {
+                Value {
+                    code: local,
+                    owner: Owner::Record(layout),
+                }
+            }
+        } else if storage == Storage::Scalar {
             emitter.line(format!("if({local}.tag==PEAR_OMITTED){{"));
             if let Some(default) = &parameter.default {
                 let value = emitter.scalar(default)?;
@@ -628,7 +649,7 @@ pub(super) fn emit(
             emitter.return_value(value, false);
         }
     }
-    if !emitter.abi.result {
+    if emitter.abi.result == Storage::Boxed {
         emitter.line("if(!out) out=pear_unit();");
     }
     if emitter.failing {
@@ -638,16 +659,26 @@ pub(super) fn emit(
     for scope in emitter.all_scopes.clone().iter().rev() {
         emitter.cleanup(scope, false);
     }
-    emitter.line(if emitter.abi.result {
-        "if(*failed)return pear_no_scalar();\nif(out.tag==PEAR_OMITTED)out=pear_scalar_unit();\nreturn out;"
-    } else {
-        "if(!out)out=pear_unit();\nreturn out;"
+    emitter.line(match emitter.abi.result {
+        Storage::Scalar => "if(*failed)return pear_no_scalar();\nif(out.tag==PEAR_OMITTED)out=pear_scalar_unit();\nreturn out;",
+        Storage::Record(_) => "return out;",
+        Storage::Boxed => "if(!out)out=pear_unit();\nreturn out;",
     });
     let all_scopes = std::mem::take(&mut emitter.all_scopes);
     remove_unused_frames(&mut emitter.declarations, &mut emitter.code, &all_scopes);
     let symbol = symbol(&definition.name);
     let mut prefix =
         String::from("#include \"pear_scalar.h\"\n#include <string.h>\n#include <stdint.h>\n");
+    if emitter.declarations.contains("PearRecord")
+        || matches!(emitter.abi.result, Storage::Record(_))
+        || emitter
+            .abi
+            .parameters
+            .iter()
+            .any(|p| matches!(p, Storage::Record(_)))
+    {
+        prefix.push_str(records::DECLARATIONS);
+    }
     prefix.push_str(&emitter.boundaries.source());
     if let Body::Constructor(class) = &definition.body {
         if class.destructor.is_some() {
@@ -663,9 +694,14 @@ pub(super) fn emit(
     let mut invalid = vec![];
     let mut takes = String::new();
     let mut arguments = String::from("ctx");
-    for (index, scalar) in abi.parameters.iter().enumerate() {
-        if *scalar {
-            write!(parameters, ",PearScalar arg_{index}").unwrap();
+    for (index, storage) in abi.parameters.iter().enumerate() {
+        write!(parameters, ",{}arg_{index}", storage.c_type()).unwrap();
+        if let Storage::Record(layout) = storage {
+            writeln!(unboxed, "{}arg_{index}={{0}};\nif(argc>{index}&&argv[{index}]){{{}}}else arg_{index}.fields[0].tag=PEAR_OMITTED;",
+                storage.c_type(), layout.unbox(&format!("arg_{index}"), &format!("argv[{index}]"))).unwrap();
+            invalid.push("pear_context_failed(ctx)".into());
+            write!(arguments, ",arg_{index}").unwrap();
+        } else if storage == &Storage::Scalar {
             writeln!(
                 unboxed,
                 "PearScalar arg_{index}=argc>{index}&&argv[{index}]?pear_unbox(ctx,argv[{index}]):pear_omitted();"
@@ -674,7 +710,6 @@ pub(super) fn emit(
             invalid.push(format!("arg_{index}.tag==PEAR_NO_SCALAR"));
             write!(arguments, ",arg_{index}").unwrap();
         } else {
-            write!(parameters, ",PearValue *arg_{index}").unwrap();
             write!(arguments, ",argc>{index}?argv[{index}]:NULL").unwrap();
         }
         if mode(emitter.catalog, definition, index) == Ownership::Take {
@@ -695,22 +730,25 @@ pub(super) fn emit(
         )
         .unwrap();
     }
-    wrapper.push_str(&if abi.result {
-        format!(
+    wrapper.push_str(&match &abi.result {
+        Storage::Scalar => format!(
             "PearScalar out={symbol}_d({arguments});\nreturn out.tag<0?pear_unit():pear_box(out);\n}}\n"
-        )
-    } else {
-        format!("return {symbol}_d({arguments});\n}}\n")
+        ),
+        Storage::Record(layout) => format!(
+            "{}out={symbol}_d({arguments});\nreturn pear_context_failed(ctx)?pear_unit():{};\n}}\n",
+            abi.result.c_type(), layout.boxed("out")
+        ),
+        Storage::Boxed => format!("return {symbol}_d({arguments});\n}}\n"),
     });
     let source = format!(
         "{prefix}{}{symbol}_d({parameters}){{\n\
          {};\nconst char *const failed=pear_context_error(ctx);\n{}\
          {}\n}}\n{wrapper}",
-        result_type(abi),
-        if abi.result {
-            "PearScalar out=pear_omitted()"
-        } else {
-            "PearValue *out=NULL"
+        abi.result.c_type(),
+        match &abi.result {
+            Storage::Scalar => "PearScalar out=pear_omitted()".into(),
+            Storage::Record(_) => format!("{}out={{0}}", abi.result.c_type()),
+            Storage::Boxed => "PearValue *out=NULL".into(),
         },
         emitter.declarations,
         emitter.code
@@ -834,6 +872,7 @@ impl Emitter<'_, '_> {
         match called {
             Called::Owned(code) => self.owned(code),
             Called::Scalar(value) => self.owned(format!("pear_box({})", value.code)),
+            Called::Record(code, layout) => self.owned(layout.boxed(&code)),
         }
     }
 
@@ -851,6 +890,8 @@ impl Emitter<'_, '_> {
             Owner::Borrow => format!("pear_clone(ctx,{})", value.code),
             Owner::Fresh => value.code.clone(),
             Owner::Scalar => format!("pear_box({})", value.code),
+            Owner::Record(layout) => layout.boxed(&value.code),
+            Owner::Records(..) => unreachable!("direct list cannot escape"),
             Owner::Compact(_) => unreachable!("compact Result cannot escape its match"),
         }
     }
@@ -929,12 +970,19 @@ impl Emitter<'_, '_> {
     }
 
     fn return_expression(&mut self, expression: &Expr) -> Result<()> {
-        if self.abi.result {
-            let value = self.scalar(expression)?;
-            self.return_scalar(&value);
-        } else {
-            let value = self.expr(expression)?;
-            self.return_value(value, true);
+        match self.abi.result.clone() {
+            Storage::Scalar => {
+                let value = self.scalar(expression)?;
+                self.return_scalar(&value);
+            }
+            Storage::Record(layout) => {
+                let value = self.record(expression, &layout)?;
+                self.line(format!("out={value};goto pear_exit;"));
+            }
+            Storage::Boxed => {
+                let value = self.expr(expression)?;
+                self.return_value(value, true);
+            }
         }
         Ok(())
     }
@@ -987,10 +1035,10 @@ impl Emitter<'_, '_> {
             ));
         }
         if check {
-            self.line(if self.abi.result {
-                "if(out.tag!=PEAR_OMITTED||*failed)goto pear_exit;"
-            } else {
-                "if(out||*failed)goto pear_exit;"
+            self.line(match self.abi.result {
+                Storage::Scalar => "if(out.tag!=PEAR_OMITTED||*failed)goto pear_exit;",
+                Storage::Record(_) => "if(*failed)goto pear_exit;",
+                Storage::Boxed => "if(out||*failed)goto pear_exit;",
             });
         }
     }
@@ -1060,10 +1108,10 @@ impl Emitter<'_, '_> {
             .ok_or_else(|| error(format!("checked name {name} has no canonical symbol")))?;
         if let Some(local) = self.locals.get(&canonical) {
             let value = local.value.clone();
-            return Ok(if matches!(value.owner, Owner::Scalar) {
-                self.owned(format!("pear_box({})", value.code))
-            } else {
-                value
+            return Ok(match value.owner {
+                Owner::Scalar | Owner::Record(_) => self.owned(self.transfer(&value)),
+                Owner::Records(..) => return Err(error("direct list used outside a checked read")),
+                _ => value,
             });
         }
         if let Some(field) = canonical.strip_prefix("self.") {
@@ -1234,6 +1282,9 @@ impl Emitter<'_, '_> {
         if let Some(code) = self.raw_local(expression) {
             return Ok(Scalar { code, ready: true });
         }
+        if let Some(value) = self.record_field(expression)? {
+            return Ok(value);
+        }
         let computes = self.computes_scalar(expression);
         match &expression.kind {
             ExprKind::Literal(literal) if !matches!(literal, Literal::String(_)) => {
@@ -1307,6 +1358,12 @@ impl Emitter<'_, '_> {
                     && let [argument] = arguments.as_slice()
                     && argument.mode == Ownership::Ref
                 {
+                    if let Some((_, _, count)) = self.records(&argument.value)? {
+                        return Ok(Scalar {
+                            code: format!("pear_scalar_nat({count})"),
+                            ready: true,
+                        });
+                    }
                     let value = self.expr(&argument.value)?;
                     return Ok(self.settle_checked(
                         format!("pear_scalar_nat(pear_length(ctx,{}))", value.code),
@@ -1317,6 +1374,7 @@ impl Emitter<'_, '_> {
                 return Ok(match self.call(callee, arguments, false, ty)? {
                     Called::Scalar(value) => value,
                     Called::Owned(code) => self.settle(format!("pear_unbox_owned(ctx,{code})")),
+                    Called::Record(..) => return Err(error("expected a scalar call result")),
                 });
             }
             ExprKind::Try(operand) => {
@@ -1460,6 +1518,15 @@ impl Emitter<'_, '_> {
     }
 
     fn expr(&mut self, expression: &Expr) -> Result<Value> {
+        if let Some(value) = self.record_field(expression)? {
+            return Ok(self.owned(format!("pear_box({})", value.code)));
+        }
+        if (self.record_index(expression) || matches!(expression.kind, ExprKind::With { .. }))
+            && let Some(layout) = self.catalog.record_expression(expression)
+        {
+            let code = self.record(expression, &layout)?;
+            return Ok(self.owned(layout.boxed(&code)));
+        }
         if self.computes_scalar(expression) {
             let value = self.scalar(expression)?;
             return Ok(self.owned(format!("pear_box({})", value.code)));
@@ -1758,6 +1825,17 @@ impl Emitter<'_, '_> {
     ) -> Result<Called> {
         let canonical = self.call_name(callee);
         if !spawn
+            && canonical.as_deref() == Some("len")
+            && !self.catalog.definitions.contains_key("len")
+            && let [argument] = arguments
+            && let Some((_, _, count)) = self.records(&argument.value)?
+        {
+            return Ok(Called::Scalar(Scalar {
+                code: format!("pear_scalar_nat({count})"),
+                ready: true,
+            }));
+        }
+        if !spawn
             && let Some((_, op)) = canonical
                 .as_deref()
                 .and_then(|name| name.strip_prefix("pear.runtime."))
@@ -1794,10 +1872,11 @@ impl Emitter<'_, '_> {
             .and_then(|name| self.catalog.definitions.get(name))
             .filter(|definition| !matches!(definition.body, Body::Script(..)))
             .map(|definition| self.catalog.abi(definition));
-        let scalar = |index: usize| {
+        let storage = |index: usize| {
             direct
                 .as_ref()
-                .is_some_and(|abi| abi.parameters.get(index) == Some(&true))
+                .and_then(|abi| abi.parameters.get(index))
+                .unwrap_or(&Storage::Boxed)
         };
         let mut values = vec![];
         if let (Some(name), ExprKind::Member { value, .. }) = (&canonical, &callee.kind) {
@@ -1813,11 +1892,7 @@ impl Emitter<'_, '_> {
                         .is_some_and(|p| p.name == "self")
                 });
             if method && self.catalog.checked.types.contains_key(&value.id) {
-                values.push(if scalar(0) {
-                    self.scalar(value)?.code
-                } else {
-                    self.expr(value)?.code
-                });
+                values.push(self.argument(value, storage(0))?);
             }
         }
         let parameters = canonical
@@ -1843,10 +1918,13 @@ impl Emitter<'_, '_> {
         let mut positional = values.len();
         if let Some(parameters) = &parameters {
             for index in values.len()..parameters.len() {
-                values.push(if scalar(index) {
-                    "pear_omitted()".into()
-                } else {
-                    "NULL".into()
+                values.push(match storage(index) {
+                    Storage::Scalar => "pear_omitted()".into(),
+                    Storage::Record(_) => format!(
+                        "({}){{.fields={{pear_omitted()}}}}",
+                        storage(index).c_type()
+                    ),
+                    Storage::Boxed => "NULL".into(),
                 });
             }
         }
@@ -1866,10 +1944,8 @@ impl Emitter<'_, '_> {
             let value = if argument.mode == Ownership::Take {
                 let value = self.take(&argument.value)?;
                 self.transfer(&value)
-            } else if scalar(position) {
-                self.scalar(&argument.value)?.code
             } else {
-                self.expr(&argument.value)?.code
+                self.argument(&argument.value, storage(position))?
             };
             if parameters.is_some() {
                 *values
@@ -1938,6 +2014,21 @@ impl Emitter<'_, '_> {
         Ok(Called::Owned(call))
     }
 
+    fn argument(&mut self, expression: &Expr, storage: &Storage) -> Result<String> {
+        match storage {
+            Storage::Scalar => {
+                let value = self.scalar(expression)?;
+                Ok(if value.ready {
+                    value.code
+                } else {
+                    self.settle(value.code).code
+                })
+            }
+            Storage::Record(layout) => self.record(expression, layout),
+            Storage::Boxed => Ok(self.expr(expression)?.code),
+        }
+    }
+
     // Preserve the unboxed site and style scalars across the last call into C.
     // Mut arguments must still refer to the original Pear storage.
     fn ui_call(&mut self, op: &str, arguments: &[Argument]) -> Result<Called> {
@@ -1969,14 +2060,13 @@ impl Emitter<'_, '_> {
         let mut arguments = String::from("ctx");
         let mut takes = String::new();
         for (index, value) in values.iter().enumerate() {
-            let scalar = abi.parameters[index];
             let argument = if identifier(value) || value == "pear_omitted()" {
                 value.clone()
             } else {
-                let argument = if scalar {
-                    self.scalar_variable()
-                } else {
-                    self.variable("a")
+                let argument = match &abi.parameters[index] {
+                    Storage::Scalar => self.scalar_variable(),
+                    Storage::Record(layout) => self.record_variable(layout),
+                    Storage::Boxed => self.variable("a"),
                 };
                 self.line(format!("{argument}={value};"));
                 argument
@@ -2001,10 +2091,15 @@ impl Emitter<'_, '_> {
         }
         self.line(format!("if({ready}){{{takes}goto pear_exit;}}"));
         let call = format!("{target}({arguments})");
-        Ok(if abi.result {
-            Called::Scalar(self.settle(call))
-        } else {
-            Called::Owned(call)
+        Ok(match &abi.result {
+            Storage::Scalar => Called::Scalar(self.settle(call)),
+            Storage::Record(layout) => {
+                let result = self.record_variable(layout);
+                self.line(format!("{result}={call};"));
+                self.guard();
+                Called::Record(result, layout.clone())
+            }
+            Storage::Boxed => Called::Owned(call),
         })
     }
 
@@ -2013,7 +2108,7 @@ impl Emitter<'_, '_> {
     fn direct_declarations(&self, source: &mut String) {
         for name in &self.direct {
             let abi = self.catalog.abi(&self.catalog.definitions[name]);
-            let (result, parameters) = (result_type(&abi), parameter_types(&abi));
+            let (result, parameters) = (abi.result.c_type(), parameter_types(&abi));
             let target = format!("{}_d", symbol(name));
             // Reachability scans look for the registered symbol of each callee.
             writeln!(
@@ -2322,7 +2417,7 @@ impl Emitter<'_, '_> {
             finished = true;
             match tail {
                 Tail::Value { result, frame } => {
-                    let value = self.expr(expression)?;
+                    let value = self.struct_copy(expression)?;
                     let transferred = if matches!(value.owner, Owner::Global(_)) {
                         format!("pear_clone(ctx,{})", value.code)
                     } else {
@@ -2333,6 +2428,10 @@ impl Emitter<'_, '_> {
                 Tail::Scalar(result) => {
                     let value = self.scalar(expression)?;
                     self.store_scalar(result, &value);
+                }
+                Tail::Record(result, layout) => {
+                    let value = self.record(expression, layout)?;
+                    self.line(format!("{result}={value};"));
                 }
                 Tail::Discard => {
                     let value = self.scalar(expression)?;
@@ -2384,7 +2483,9 @@ impl Emitter<'_, '_> {
                 ));
             }
             StmtKind::Expression(expression) => {
-                if is_place(expression) {
+                if let Some(layout) = self.catalog.record_expression(expression) {
+                    self.record(expression, &layout)?;
+                } else if is_place(expression) {
                     self.expr(expression)?;
                 } else if self.catalog.scalar_expression(expression) {
                     let value = self.scalar(expression)?;
@@ -2420,27 +2521,39 @@ impl Emitter<'_, '_> {
                     self.bind_scalar(name, &value);
                     return Ok(());
                 }
-                let mut value = self.expr(source)?;
-                if is_place(source) {
-                    let mut ty = self.catalog.checked.types.get(&source.id);
-                    while let Some(Type::Named(name, _)) = ty {
-                        ty = self
-                            .catalog
-                            .checked
-                            .refinements
-                            .get(name)
-                            .map(|refinement| &refinement.base);
+                if let PatternKind::Name(name) = &pattern.kind
+                    && !global
+                    && !self.boxed.contains(name)
+                {
+                    if let Some(layout) = self.catalog.record_expression(source)
+                        && (layout.is_struct
+                            || !is_place(source)
+                            || self.raw_record(source).is_some())
+                    {
+                        let value = self.record(source, &layout)?;
+                        self.bind_record(name, &value, layout);
+                        return Ok(());
                     }
+                    if matches!(source.kind, ExprKind::List(_))
+                        && !self.list_escapes.contains(name)
+                        && let Some((code, layout, count)) = self.records(source)?
+                    {
+                        self.bind_name(
+                            name,
+                            Value {
+                                code,
+                                owner: Owner::Records(layout, count),
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+                let mut value = self.struct_copy(source)?;
+                let ty = self.catalog.checked.types.get(&source.id);
+                if is_place(source) && !ty.is_some_and(|ty| self.catalog.is_struct(ty)) {
                     if ty.is_some_and(|ty| {
-                        matches!(
-                            ty,
-                            Type::Unit
-                                | Type::Bool
-                                | Type::Int
-                                | Type::Nat
-                                | Type::Float
-                                | Type::Never
-                        )
+                        self.catalog.is_scalar(ty)
+                            || matches!(self.catalog.base(ty), Type::Unit | Type::Never)
                     }) {
                         value = self.owned(format!("pear_clone(ctx,{})", value.code));
                     } else {
@@ -2450,7 +2563,7 @@ impl Emitter<'_, '_> {
                 self.bind(pattern, value, global)?;
             }
             StmtKind::ValuePrototype { name, value, .. } => {
-                let value = self.expr(value)?;
+                let value = self.struct_copy(value)?;
                 self.line(format!("pear_freeze({});", value.code));
                 self.bind(
                     &Pattern {
@@ -2466,6 +2579,11 @@ impl Emitter<'_, '_> {
                 value,
                 operator,
             } => {
+                if let Some((raw, layout)) = self.raw_record(target) {
+                    let replacement = self.record(value, &layout)?;
+                    self.line(format!("{raw}={replacement};"));
+                    return Ok(());
+                }
                 let raw = self.raw_local(target);
                 if raw.as_ref().is_some_and(|code| code.starts_with("arg_")) {
                     return Err(error("cannot assign borrowed local"));
@@ -2511,7 +2629,7 @@ impl Emitter<'_, '_> {
                 }
                 if let Some(value) = value {
                     self.return_expression(value)?;
-                } else if self.abi.result {
+                } else if self.abi.result == Storage::Scalar {
                     self.line("out=pear_scalar_unit();goto pear_exit;");
                 } else {
                     let value = self.owned("pear_unit()".into());
@@ -2712,6 +2830,16 @@ impl Emitter<'_, '_> {
                 &format!("++{index};"),
             );
         }
+        if let Some((items, layout, count)) = self.records(iterable)? {
+            writeln!(self.declarations, "size_t {index};").unwrap();
+            self.line(format!("{index}=0;"));
+            return self.loop_body(
+                body,
+                Step::Record(pattern, format!("{items}[{index}]"), layout),
+                format!("{index}<{count}"),
+                &format!("++{index};"),
+            );
+        }
         let ty = self
             .catalog
             .checked
@@ -2779,6 +2907,12 @@ impl Emitter<'_, '_> {
                 PatternKind::Wildcard => Ok(()),
                 _ => Err(error("a scalar loop value cannot be taken apart")),
             },
+            Step::Record(pattern, code, layout) => {
+                if let PatternKind::Name(name) = &pattern.kind {
+                    self.bind_record(name, &code, layout);
+                }
+                Ok(())
+            }
             Step::Value(pattern, code, owner) => {
                 let mut value = self.owned(code);
                 if matches!(owner, Owner::Borrow) {
@@ -3218,6 +3352,13 @@ impl Emitter<'_, '_> {
     }
 
     fn constructor(&mut self, class: &ClassDecl) -> Result<()> {
+        if matches!(self.abi.result, Storage::Record(_)) {
+            for (index, field) in self.definition.fields.iter().enumerate() {
+                let value = &self.locals[field].value;
+                self.line(format!("out.fields[{index}]={};", value.code));
+            }
+            return Ok(());
+        }
         let mut names = vec![];
         let mut values = vec![];
         for name in &self.definition.fields {
@@ -3429,7 +3570,7 @@ impl Emitter<'_, '_> {
         let captures = captures
             .iter()
             .map(|(_, local)| match local.value.owner {
-                Owner::Scalar => self.owned(format!("pear_box({})", local.value.code)).code,
+                Owner::Scalar | Owner::Record(_) => self.owned(self.transfer(&local.value)).code,
                 _ => local.value.code.clone(),
             })
             .collect::<Vec<_>>();

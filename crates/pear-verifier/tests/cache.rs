@@ -277,6 +277,7 @@ fn refinement_alias_dependencies_and_associated_function_keys_are_transitive() {
     );
     let class = ClassDecl {
         name: "Rules".into(),
+        is_struct: false,
         fields: vec![],
         methods: vec![function("check", vec![], bool_(true))],
         constructor: Some(function("construct", vec![], bool_(true))),

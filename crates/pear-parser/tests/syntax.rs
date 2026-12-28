@@ -44,6 +44,40 @@ fn round_trip(text: &str) -> String {
 }
 
 #[test]
+fn struct_fields_keep_types_defaults_and_source_ranges() {
+    let text = "export struct Size(columns:Nat,\n rows:Nat=24,); struct Label(text:String)\n\
+                let struct = Size(80)\nSize(rows: 32, columns: struct.columns)\n\
+                struct with { rows: 25 }\nfn struct(struct: Nat) { struct }\nstruct(struct: 2)";
+    let ast = program(text);
+    let StmtKind::Class(size) = &ast.statements[0].kind else {
+        panic!()
+    };
+    assert!(size.is_struct && size.exported && size.fields.is_empty());
+    let constructor = size.constructor.as_ref().unwrap();
+    assert_eq!(constructor.name, "construct");
+    assert!(constructor.body.is_none());
+    assert_eq!(constructor.span.start.offset, text.find("Size").unwrap());
+    assert_eq!(constructor.span.end.offset, text.find(';').unwrap());
+    let [columns, rows] = constructor.parameters.as_slice() else {
+        panic!()
+    };
+    assert_eq!(columns.name, "columns");
+    assert_eq!(columns.mode, Ownership::Ref);
+    assert_eq!(columns.annotation.as_ref().unwrap().name, "Nat");
+    assert_eq!(
+        &text[rows.span.start.offset..rows.span.end.offset],
+        "rows:Nat=24"
+    );
+    assert_eq!(
+        rows.default.as_ref().unwrap().kind,
+        ExprKind::Literal(Literal::Int(24))
+    );
+    assert!(round_trip(text).starts_with(
+        "export struct Size(columns: Nat, rows: Nat = 24,)\nstruct Label(text: String)\n"
+    ));
+}
+
+#[test]
 fn view_declarations_widget_calls_and_keyed_loops() {
     let ast = program(
         r#"
@@ -281,6 +315,10 @@ export effect Files {
     let StmtKind::Class(class) = &ast.statements[6].kind else {
         panic!()
     };
+    assert!(!class.is_struct);
+    let mut legacy = serde_json::to_value(class).unwrap();
+    legacy.as_object_mut().unwrap().remove("is_struct");
+    assert_eq!(&serde_json::from_value::<ClassDecl>(legacy).unwrap(), class);
     assert_eq!(class.fields.len(), 2);
     assert_eq!(class.constructor.as_ref().unwrap().name, "construct");
     assert_eq!(class.destructor.as_ref().unwrap().name, "destruct");
@@ -592,6 +630,12 @@ fn malformed_syntax_produces_diagnostics() {
         "class C { x: Int }",
         "class C { construct() {} construct() {} }",
         "class C { destruct() {} destruct() {} }",
+        "struct Size(columns)",
+        "struct Size(ref columns: Nat)",
+        "struct Size(mut columns: Nat)",
+        "struct Size(take columns: Nat)",
+        "struct Size(columns: Nat) {}",
+        "struct Size(columns: Nat)\n{ fn area() {} }",
         "effect E { fn f() {} }",
         "prototype X[T] = 1",
         "prototype X { x }",

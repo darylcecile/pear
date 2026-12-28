@@ -82,6 +82,14 @@ impl<'a> Declarations<'a> {
                             .models
                             .insert(format!("{module}.{}", model.name), model);
                     }
+                    StmtKind::Class(class) if class.is_struct => {
+                        // Callers depend on the type name, not a `construct` member.
+                        if let Some(constructor) = &class.constructor {
+                            result
+                                .functions
+                                .insert(format!("{module}.{}", class.name), constructor);
+                        }
+                    }
                     StmtKind::Class(class) => {
                         for function in class
                             .methods

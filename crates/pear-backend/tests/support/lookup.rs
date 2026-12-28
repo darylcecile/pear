@@ -2,6 +2,45 @@ use super::*;
 use pear_core::{SourceFile, contracts::ModuleUnit};
 
 #[test]
+fn scalar_records_use_no_boxed_storage_in_direct_loops() {
+    let source = SourceFile::new(
+        "records.pr",
+        r#"
+struct Size(cols: Nat, rows: Nat)
+prototype Size { fn area() -> Nat { cols * self.rows } }
+class Point { construct(x: Nat, y: Nat) {} }
+fn larger(s: Size) -> Size { s with { cols: s.cols + 1 } }
+fn shift(p: Point) -> Point { p with { x: p.x + 1 } }
+fn total(n: Nat) -> Nat {
+  var s = Size(n, 2)
+  var p = Point(n, 3)
+  repeat n { s = larger(s); p = shift(p) }
+  let sizes: List[Size] = [s, Size(p.x, p.y)]
+  var sum = sizes[1].area() + len(sizes)
+  for size in sizes { sum += size.area() }
+  sum
+}
+log(total(3))
+"#,
+    );
+    let program = pear_parser::parse(&source).unwrap();
+    let checked = pear_checker::check(ModuleUnit { source, program }, BTreeMap::new());
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    for lazy in [false, true] {
+        let lowered = lower(&checked, lazy).unwrap();
+        for name in ["Size", "Size.area", "Point", "shift", "larger", "total"] {
+            let function = &lowered.functions[&format!("__main__.{name}")];
+            let wrapper = format!("PearValue *{}(PearContext *ctx", function.symbol);
+            let (direct, _) = function.source.split_once(&wrapper).unwrap();
+            assert!(
+                !direct.contains("pear_frame_new(") && !direct.contains("pear_box"),
+                "{name}: {direct}"
+            );
+        }
+    }
+}
+
+#[test]
 fn direct_wrappers_retain_runtime_families_and_forward_fresh_results() {
     let source = SourceFile::new(
         "lookup.pr",

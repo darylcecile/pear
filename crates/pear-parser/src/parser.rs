@@ -224,7 +224,9 @@ impl<'a> Parser<'a> {
                             StmtKind::View(view) => {
                                 (AnnotationTarget::Function, &view.function.name)
                             }
-                            StmtKind::Class(c) => (AnnotationTarget::Class, &c.name),
+                            StmtKind::Class(c) if !c.is_struct => {
+                                (AnnotationTarget::Class, &c.name)
+                            }
                             _ => return Err(self.error("Annotate a function or class.")),
                         };
                         self.attach(annotations, kind, None, name);
@@ -485,9 +487,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn begins_view_decl(&self) -> bool {
+    fn begins_declaration(&self, keyword: &str) -> bool {
         let at = self.at + usize::from(self.is("cached"));
-        self.tokens.get(at).is_some_and(|t| t.text == "view")
+        self.tokens.get(at).is_some_and(|t| t.text == keyword)
             && self
                 .tokens
                 .get(at + 1)
@@ -512,7 +514,7 @@ impl<'a> Parser<'a> {
         let start = self.token().span.clone();
         let exported = self.eat("export");
         let kind = match self.token().text.as_str() {
-            "view" | "cached" if self.begins_view_decl() => {
+            "view" | "cached" if self.begins_declaration("view") => {
                 let cached = self.view_keyword("cached");
                 self.view_keyword("view");
                 let name_start = self.token().span.clone();
@@ -569,6 +571,10 @@ impl<'a> Parser<'a> {
             "class" => {
                 self.bump();
                 StmtKind::Class(self.class(exported)?)
+            }
+            "struct" if self.begins_declaration("struct") => {
+                self.bump();
+                StmtKind::Class(self.struct_decl(exported)?)
             }
             "prototype" => {
                 self.bump();
@@ -634,8 +640,9 @@ impl<'a> Parser<'a> {
                 StmtKind::State(self.state(exported)?)
             }
             _ if exported => {
-                return Err(self
-                    .error("Export a function, view, type, class, prototype, effect, or state."));
+                return Err(self.error(
+                    "Export a function, view, type, class, struct, prototype, effect, or state.",
+                ));
             }
             "model" => {
                 self.bump();
@@ -950,15 +957,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parameters(&mut self) -> Result<Vec<Parameter>> {
+        self.parameter_list(false)
+    }
+
+    fn parameter_list(&mut self, struct_fields: bool) -> Result<Vec<Parameter>> {
         self.expect("(")?;
         self.lines();
         let mut parameters = vec![];
         while !self.is(")") {
             let start = self.token().span.clone();
+            if struct_fields && matches!(self.token().text.as_str(), "ref" | "mut" | "take") {
+                return Err(self.error("Declare a struct field without an ownership modifier."));
+            }
             let mode = self.mode();
             let name = self.name()?;
             let annotation = if self.eat(":") {
                 Some(self.type_expr(true)?)
+            } else if struct_fields {
+                return Err(self.error("Specify a type for each struct field."));
             } else {
                 None
             };
@@ -1044,6 +1060,38 @@ impl<'a> Parser<'a> {
         Ok(uses)
     }
 
+    fn struct_decl(&mut self, exported: bool) -> Result<ClassDecl> {
+        let start = self.token().span.clone();
+        let name = self.name()?;
+        let parameters = self.parameter_list(true)?;
+        let end = self.at;
+        self.lines();
+        if self.is("{") {
+            return Err(self.error("A struct declaration must not have a body."));
+        }
+        self.at = end;
+        Ok(ClassDecl {
+            name,
+            is_struct: true,
+            exported,
+            type_parameters: vec![],
+            fields: vec![],
+            methods: vec![],
+            constructor: Some(FunctionDecl {
+                name: "construct".into(),
+                parameters,
+                body: None,
+                return_type: None,
+                uses: vec![],
+                fails: vec![],
+                exported: false,
+                type_parameters: vec![],
+                span: self.span_from(&start),
+            }),
+            destructor: None,
+        })
+    }
+
     fn class(&mut self, exported: bool) -> Result<ClassDecl> {
         let name = self.name()?;
         let type_parameters = self.type_parameters()?;
@@ -1052,6 +1100,7 @@ impl<'a> Parser<'a> {
         self.separators();
         let mut class = ClassDecl {
             name,
+            is_struct: false,
             type_parameters,
             exported,
             fields: vec![],

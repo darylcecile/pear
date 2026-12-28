@@ -171,6 +171,32 @@ owner. Tasks borrow noncopyable read-only arguments until join. Closures keep
 the same checked loans. The first recorded group failure wins. A body error
 requests cancellation before the group joins.
 
+## Structs and plain classes
+
+Choose a [struct or class](language.md#03-structs-classes-and-prototypes)
+for its field and ownership rules. You do not need to replace a plain class
+with a struct to get direct storage.
+
+For a small struct such as `Size`, the compiler can use the fields directly
+instead of creating a runtime object. This optimization requires one to
+four fields, each of type `Bool`, `Int`, `Nat` or `Float`.
+
+A plain class can use the same optimization. The class must have no type
+parameters or destructor. Its read-only constructor parameters must supply
+all the fields. The constructor must have an empty body and no `fails` clause.
+
+For a small local list literal of type `List[Size]`, the compiler can store
+each element inline. This avoids a separate object for each `Size`.
+Use `len`, indexing or a `for` loop to read the list.
+If a function returns the list, Pear uses the boxed representation instead.
+
+Other uses keep the boxed representation. For example, you can copy a
+struct with a `String` field, but it needs a runtime object.
+The runtime allocates the object and its field slots together.
+The slots refer to field values. Those values can need separate storage.
+Neither declaration guarantees stack storage, zero allocations or faster execution.
+See the [value type decision](../.groundwork/decisions/value-types.md).
+
 ## Persistent artifacts
 
 Pear stores per-function artifacts under `CACHE/llvm-artifacts`. ORC reuses

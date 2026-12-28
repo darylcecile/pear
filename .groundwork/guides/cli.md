@@ -122,7 +122,7 @@ The unreleased v1 recording contract requires canonical error names.
 Valid recorded domain errors remain catchable. A missing call or provider,
 malformed recording or invalid typed result is a context failure before
 user `try`/`match` handling. The original `replay-missing` source stays unchanged;
-its manifest outcome is now a runtime failure. The total remains49 cases.
+its manifest outcome is now a runtime failure.
 Focused CLI tests retain unchanged live files and empty user output across
 both `try` and `match` miss paths.
 They reject short error names. They also check that a root custom-effect call
