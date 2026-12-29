@@ -34,6 +34,18 @@ test -s "$toolkit/share/pear/runtime/pear_unicode.c"
 test -s "$toolkit/share/pear/runtime/pear_categories.inc"
 test -s "$toolkit/share/pear/runtime/pear_runtime.h"
 test -s "$toolkit/share/pear/runtime/pear_scalar.h"
+for file in pear_task.h pear_task.c pear_wait.c pear_scheduler.h; do
+  test -s "$toolkit/share/pear/runtime/$file"
+done
+shared=so
+if [[ $(uname -s) == Darwin ]]; then shared=dylib; fi
+scheduler="$toolkit/share/pear/runtime/scheduler/libpear_scheduler"
+test -s "$scheduler.a"
+test -s "$scheduler.$shared"
+if [[ $shared == dylib ]]; then
+  lipo "$scheduler.$shared" -verify_arch arm64
+  codesign --verify --strict "$scheduler.$shared"
+fi
 for file in window.h bindings.c gtk.c appkit.m; do
   test -s "$toolkit/share/pear/runtime/desktop/$file"
 done
@@ -59,6 +71,50 @@ cp "$toolkit/share/pear/runtime/"*.{c,h,inc} "$legacy/share/pear/runtime/"
 ln -s "$legacy/bin/pear" "$work/pear"
 "$work/pear" run fib.pr > "$work/legacy-fib.txt"
 grep -qx '55' "$work/legacy-fib.txt"
+"$work/pear" compile fib.pr --target native -o ./fib
+[[ $(./fib) == 55 ]]
+cat > async.pr <<'EOF'
+import std.temporal as time
+
+fn answer() -> Nat { 42 }
+fn pause() -> String fails time.TimeError {
+  try time.sleep(1)
+  return "done"
+}
+
+let number = async answer()
+let text = async pause()
+log(await number)
+log(try await text)
+EOF
+printf '42\ndone\n' > "$work/async-expected.txt"
+"$pear" run async.pr > "$work/async-jit.txt"
+"$pear" compile async.pr --target native -o ./async
+./async > "$work/async-native.txt"
+cmp "$work/async-expected.txt" "$work/async-jit.txt"
+cmp "$work/async-expected.txt" "$work/async-native.txt"
+expect_missing_scheduler() {
+  local log=$1
+  shift
+  if "$work/pear" "$@" > "$log" 2>&1; then
+    echo "The older toolkit must report a missing scheduler" >&2
+    exit 1
+  fi
+  grep -q 'async requires libpear_scheduler' "$log"
+}
+expect_missing_scheduler "$work/legacy-async-run.txt" run async.pr
+expect_missing_scheduler "$work/legacy-async-compile.txt" compile async.pr --target native -o ./legacy-async
+"$pear" compile fib.pr --target native -o ./fib
+for program in fib async; do
+  nm "./$program" > "$work/$program-symbols.txt"
+  wc -c "./$program"
+  if [[ $shared == dylib ]]; then otool -L "./$program"; else ldd "./$program"; fi
+done > "$work/linkage.txt"
+grep -q 'pear_scheduler_' "$work/async-symbols.txt"
+if grep -q 'pear_scheduler_' "$work/fib-symbols.txt" || grep -q libpear_scheduler "$work/linkage.txt"; then
+  echo "Only async programs may link the scheduler, and only from the static library" >&2
+  exit 1
+fi
 cat > headless.pr <<'EOF'
 import std.ui as ui
 view Welcome() { Heading("Welcome") }
@@ -71,6 +127,23 @@ EOF
 ./headless > "$work/headless-native.txt"
 grep -qx 'true' "$work/headless-jit.txt"
 grep -qx 'true' "$work/headless-native.txt"
+# The native build links two Rust static libraries. Both contain the Rust standard library.
+cat > ui-async.pr <<'EOF'
+import std.ui as ui
+view Welcome() { Heading("Welcome") }
+fn answer() -> Nat { 42 }
+let number = async answer()
+var window = try ui.test(view { Welcome() })
+log(ui.find(window, "heading", "Welcome") != 0)
+ui.close(mut window)
+log(await number)
+EOF
+printf 'true\n42\n' > "$work/ui-async-expected.txt"
+"$pear" run ui-async.pr > "$work/ui-async-jit.txt"
+"$pear" compile ui-async.pr --target native -o ./ui-async
+./ui-async > "$work/ui-async-native.txt"
+cmp "$work/ui-async-expected.txt" "$work/ui-async-jit.txt"
+cmp "$work/ui-async-expected.txt" "$work/ui-async-native.txt"
 if "$work/pear" run headless.pr > "$work/legacy-ui.txt" 2>&1; then
   echo "The older toolkit must report a missing UI host" >&2
   exit 1
@@ -210,6 +283,8 @@ for command in ("check", "run", "compile"):
     assert result["ok"] and result["exit_code"] == 0, (command, result)
     if command == "run":
         assert result["stdout"] == expected, result
+    if command == "compile":
+        assert result["artifact"]["format_version"] == 2, result
 assert (work / "native.txt").read_text() == expected
-print("PASS: unpacked version/help/check/JIT/native build, headless UI and embedded stdlib")
+print("PASS: unpacked version/help/check/JIT/native build, async tasks, headless UI and embedded stdlib")
 PY

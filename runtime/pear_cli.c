@@ -49,13 +49,13 @@ static PearValue *cli_read_line(PearContext *c) {
 static PearValue *cli_write(PearContext *c, const char *op, size_t count, PearValue *const *args) {
     if (!arity(c, count, 1) || !require(c, args[0], PEAR_BYTES)) return NULL;
     Shared *s = c->shared;
-    mutex_lock(&s->mutex);
+    mutex_lock(&s->output_mutex);
     FILE *stream = !strcmp(op, "write_stdout") ? s->output : s->errors;
     size_t size = args[0]->as.text.size;
     int failed = fwrite(args[0]->as.text.bytes, 1, size, stream) != size || fflush(stream);
     int code = errno;
     if (failed) clearerr(stream);
-    mutex_unlock(&s->mutex);
+    mutex_unlock(&s->output_mutex);
     return failed ? error_result(c, "std.cli.CliError", strerror(code)) : primitive_result(c, 1, pear_unit());
 }
 static PearValue *cli_call(PearContext *c, const char *op, size_t count, PearValue *const *args) {

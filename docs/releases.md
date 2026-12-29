@@ -25,8 +25,8 @@ brew test --HEAD darylcecile/pear/pear
 ```
 
 The [formula](https://github.com/darylcecile/pear/blob/main/Formula/pear.rb)
-installs LLVM 20 and OpenSSL 3. It also builds the `std.ui` host library,
-so `pear run` and `pear compile` work with UI programs.
+installs LLVM 20 and OpenSSL 3. It also builds the task scheduler and the `std.ui`
+host library, so `pear run` and `pear compile` work with `async` calls and UI programs.
 It needs Rust only for the build. To update, run
 `brew upgrade --fetch-HEAD darylcecile/pear/pear`.
 
@@ -114,6 +114,9 @@ The bundle contains:
 - `share/pear/runtime/ui/`: the UI host as a static and a shared library.
   Pear links the static library into a compiled program that imports
   [`std.ui`](ui.md). `pear run` loads the shared library.
+- `share/pear/runtime/scheduler/`: the task scheduler as a static and a shared
+  library. Pear uses it only for a program that contains an `async` call.
+  A compiled program includes the static library and does not need the toolkit.
 - `share/pear/stdlib/`: readable copies of the embedded standard modules.
 - `share/pear/examples/` and `share/pear/docs/`: examples and reference docs.
 - `BUILD-INFO.txt`: compiler version, source commit and snapshot tag.
@@ -151,6 +154,7 @@ The archive also includes the exact release smoke test.
 It checks version, help, source checks, embedded imports and the packaged language
 server. It also runs an existing non-desktop program with an older runtime layout.
 It checks that JIT and native output match, including a SHA-256 digest.
+It runs `async` calls and checks that other programs do not include the scheduler.
 Give it a new working directory:
 
 ```sh

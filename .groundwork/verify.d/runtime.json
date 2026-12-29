@@ -10,7 +10,7 @@
     "runtime-native": {
       "command": "bash .groundwork/scripts/check-runtime.sh",
       "expect": "On Linux or macOS, exercise runtime ownership, concurrent tasks, record and replay, native libraries, and headless UI bindings under ASan, UBSan, LSan, and TSan. Reach at least 95 percent line coverage overall and in each top-level runtime C file and runtime/ui/bindings.c.",
-      "paths": ["runtime/**", "crates/pear-ui-host/**", "Cargo.toml", "Cargo.lock", ".groundwork/scripts/check-runtime.sh", ".groundwork/scripts/runtime-coverage.mjs"],
+      "paths": ["runtime/**", "crates/pear-scheduler/**", "crates/pear-ui-host/**", "Cargo.toml", "Cargo.lock", ".groundwork/scripts/check-runtime.sh", ".groundwork/scripts/runtime-coverage.mjs"],
       "covers": ["runtime-ownership", "runtime-libraries", "runtime-recording"],
       "artifacts": ["build.log", "sanitizer.log", "tsan.log", "tests.log", "abi.log", "gcov.log", "coverage.json", "report.txt"],
       "kind": "constraint"

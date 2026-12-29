@@ -172,12 +172,12 @@ impl BuildOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BuildArtifact {
+    pub format_version: u32,
     pub path: PathBuf,
     pub target: Target,
-    pub llvm_ir: Option<PathBuf>,
-    pub generated_c: Option<PathBuf>,
+    pub llvm_ir: PathBuf,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

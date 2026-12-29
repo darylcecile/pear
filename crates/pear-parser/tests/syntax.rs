@@ -44,6 +44,38 @@ fn round_trip(text: &str) -> String {
 }
 
 #[test]
+fn async_wraps_the_outer_call_and_stays_an_identifier_elsewhere() {
+    let ExprKind::Binary { left, .. } = expression("try await async files.read(make()) + 1").kind
+    else {
+        panic!()
+    };
+    let ExprKind::Try(value) = left.kind else {
+        panic!()
+    };
+    let ExprKind::Await(value) = value.kind else {
+        panic!()
+    };
+    let ExprKind::Async(value) = value.kind else {
+        panic!()
+    };
+    let ExprKind::Call {
+        callee, arguments, ..
+    } = value.kind
+    else {
+        panic!()
+    };
+    assert!(matches!(callee.kind, ExprKind::Member { name, .. } if name == "read"));
+    assert!(matches!(arguments[0].value.kind, ExprKind::Call { .. }));
+    let text = "import async as jobs\nfn async[T](task:T)->T {task}\nlet task=async [Nat](1)\nlet async=async (task)\nif async in [1] {log(async)}\nasync (callbacks[0])()\nasync \"text\".trim()\nlet ref_to_fn=async\nlog(ref_to_fn)";
+    let formatted = round_trip(text);
+    assert!(formatted.contains("async[Nat](1)"));
+    assert!(formatted.contains("async(task)"));
+    assert!(formatted.contains("async (callbacks[0])()"));
+    let errors = parse(&SourceFile::new("test.pr", "async fn work() {}")).unwrap_err();
+    assert!(errors[0].message.contains("async work()"));
+}
+
+#[test]
 fn struct_fields_keep_types_defaults_and_source_ranges() {
     let text = "export struct Size(columns:Nat,\n rows:Nat=24,); struct Label(text:String)\n\
                 let struct = Size(80)\nSize(rows: 32, columns: struct.columns)\n\

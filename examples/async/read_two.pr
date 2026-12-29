@@ -1,0 +1,13 @@
+import std.files.{read}
+
+let title = async read("examples/async/title.txt")
+let author = async read("examples/async/author.txt")
+
+match await title {
+  Ok(text) => log(text)
+  Err(error) => log("Untitled")
+}
+match await author {
+  Ok(text) => log(text)
+  Err(error) => log("Unknown author")
+}

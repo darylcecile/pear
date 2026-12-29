@@ -10,6 +10,10 @@ The CLI embeds public Pear modules and resolves native runtime sources from
 for Cargo development. Only programs that use `std.desktop` require the desktop
 runtime sources.
 
+The toolkit keeps the native scheduler in `share/pear/runtime/scheduler/`.
+`pear run` loads the shared library. `pear compile` links the static library.
+Both do this only for a program that uses `async`.
+
 Main snapshots use unique run/attempt/commit tags because the Cargo version
 does not change with every main commit. They are prereleases, not stable
 versioned releases. The workflow separates read-only building and smoke testing
@@ -22,15 +26,33 @@ Run `bash .groundwork/scripts/check-release.sh` from the repository root with
 the documented build dependencies. It builds the release-profile CLI, compiles
 the native runtime archive, packages the runtime sources, stdlib, examples and
 docs, verifies the checksum and extracts the result into a new directory.
+It then moves the toolkit to a path that contains a space.
 The packaged smoke driver checks version/help, embedded standard imports,
 JIT output, a compiled native executable, and the packaged language server's
 stdio protocol. It also runs an existing non-desktop program against the older
-runtime layout without desktop sources. On macOS check both executables'
+runtime layout without desktop sources.
+
+The driver checks the task scheduler in the same toolkit:
+
+- An `async` program awaits a plain result and a result that follows a short
+  sleep. ORC and the native executable must both print `42` and `done`. This
+  shows that the installed scheduler works. It does not show that tasks overlap.
+  The one-worker progress check in the async measurements covers overlap.
+- A program that uses `std.ui` and `async` links two Rust static libraries. ORC
+  and the native executable must both print `true` and `42`.
+- The older layout has no `scheduler` directory. A program without `async` must
+  run and compile there. An `async` program must fail and name `libpear_scheduler`.
+- The native `async` executable must contain `pear_scheduler_` symbols and no
+  dynamic dependency on `libpear_scheduler`. The Fibonacci executable must
+  contain no such symbols. `linkage.txt` records both sizes and dependencies.
+
+On macOS check both executables'
 ARM64 slices and code signatures before and after packaging.
 Rebuild the native program at the same path and check its new output.
 
 Saved evidence includes build/package logs, checksums, archive contents, the version and help text,
-check/run/compile JSON reports, and exact native output. The first seven lines
+check/run/compile JSON reports, async output, linkage, and exact native output.
+The first seven lines
 are `55`, `ripe pear`, `pear`, `true`, `42`, `pear $HOME` and `0`.
 Check the Unicode capture and that direct arguments are not expanded.
 The final line must match the SHA-256 digest of `abc` from Python's `hashlib`.

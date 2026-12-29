@@ -1,0 +1,9 @@
+fn seven() -> Int { 7 }
+
+let label = "  Moon  "
+let callback = seven
+let name = async label.trim()
+let answer = async callback()
+
+log(await name)
+log(await answer)

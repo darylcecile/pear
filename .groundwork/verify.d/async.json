@@ -1,0 +1,124 @@
+{
+  "checks": {
+    "async-progress": {
+      "command": "bash .groundwork/scripts/check-async.sh progress",
+      "expect": "With one worker, client B gets correct replies before client A sends data. Sequential and OS-thread controls do not satisfy this check. Task B also continues during each supported wait of task A, in native and ORC runs.",
+      "kind": "workflow",
+      "paths": [
+        "crates/**",
+        "runtime/**",
+        "stdlib/**",
+        "benchmarks/async/**",
+        ".groundwork/scripts/check-async.sh"
+      ],
+      "covers": ["async-progress"],
+      "result": "result.json"
+    },
+    "async-memory": {
+      "command": "bash .groundwork/scripts/check-async.sh memory",
+      "expect": "At 64 and 256 live jobs, the 95% interval shows less physical memory for each async task than for each OS-thread task with the same work. The shared workers are included. 10,000 waiting async tasks complete.",
+      "kind": "performance",
+      "paths": [
+        "crates/**",
+        "runtime/**",
+        "stdlib/**",
+        "benchmarks/async/**",
+        ".groundwork/scripts/check-async.sh"
+      ],
+      "covers": ["async-memory"],
+      "result": "result.json",
+      "metrics": {
+        "memory-callbacks-async-64": { "unit": "bytes/job" },
+        "memory-callbacks-threads-64": { "unit": "bytes/job" },
+        "memory-callbacks-peak-64": { "unit": "bytes" },
+        "memory-callbacks-async-256": { "unit": "bytes/job" },
+        "memory-callbacks-threads-256": { "unit": "bytes/job" },
+        "memory-callbacks-peak-256": { "unit": "bytes" },
+        "memory-sockets-async-64": { "unit": "bytes/job" },
+        "memory-sockets-threads-64": { "unit": "bytes/job" },
+        "memory-sockets-peak-64": { "unit": "bytes" },
+        "memory-sockets-async-256": { "unit": "bytes/job" },
+        "memory-sockets-threads-256": { "unit": "bytes/job" },
+        "memory-sockets-peak-256": { "unit": "bytes" },
+        "memory-many-async": { "unit": "bytes/job" }
+      }
+    },
+    "async-server": {
+      "command": "bash .groundwork/scripts/check-async.sh server",
+      "expect": "The same handler sustains more requests each second with async than with spawn. The 95% interval of 30 paired rounds is above zero, all async replies are correct and p99 stays within a separate OS-thread limit. A long-running group does not keep finished tasks.",
+      "kind": "performance",
+      "paths": [
+        "crates/**",
+        "runtime/**",
+        "stdlib/**",
+        "examples/web/**",
+        "benchmarks/async/**",
+        ".groundwork/scripts/check-async.sh"
+      ],
+      "covers": ["async-server"],
+      "artifacts": ["server-limit.json", "server-samples.json", "server-rates.json"],
+      "result": "result.json",
+      "metrics": {
+        "server-limit": { "unit": "ms" },
+        "server-async": { "unit": "requests/s" },
+        "server-spawn": { "unit": "requests/s" },
+        "server-original": { "unit": "requests/s" },
+        "server-difference": { "unit": "requests/s" },
+        "server-growth": { "unit": "bytes/request" }
+      }
+    },
+    "async-existing": {
+      "command": "bash .groundwork/scripts/check-async.sh existing",
+      "expect": "Existing programs give the same output with the original and new compilers at each optimization level. No startup, first-call, execution, build, memory or size measurement has a repeatable loss. Programs without async do not link or load the scheduler.",
+      "kind": "performance",
+      "paths": [
+        "crates/**",
+        "runtime/**",
+        "stdlib/**",
+        "examples/**",
+        "benchmarks/*.pr",
+        "benchmarks/async/**",
+        ".groundwork/scripts/check-async.sh"
+      ],
+      "covers": ["async-existing"],
+      "result": "result.json",
+      "metrics": {
+        "existing-native-elapsed": { "unit": "percent" },
+        "existing-native-cpu": { "unit": "percent" },
+        "existing-native-peak": { "unit": "percent" },
+        "existing-orc-startup": { "unit": "percent" },
+        "existing-orc-first-call": { "unit": "percent" },
+        "existing-build-cold": { "unit": "percent" },
+        "existing-build-unchanged": { "unit": "percent" },
+        "existing-build-edit": { "unit": "percent" },
+        "existing-size": { "unit": "percent" }
+      }
+    }
+  },
+  "behaviours": {
+    "async-progress": {
+      "description": "Let other async tasks run while one task waits.",
+      "paths": ["crates/pear-scheduler/**", "runtime/pear_task.c", "runtime/pear_wait.c", "benchmarks/async/**"],
+      "entry": "bash .groundwork/scripts/check-async.sh progress",
+      "guide": ".groundwork/guides/async.md#progress"
+    },
+    "async-memory": {
+      "description": "Keep waiting tasks in less memory than OS threads.",
+      "paths": ["crates/pear-scheduler/**", "runtime/pear_task.c", "runtime/pear_wait.c", "benchmarks/async/**"],
+      "entry": "bash .groundwork/scripts/check-async.sh memory",
+      "guide": ".groundwork/guides/async.md#memory"
+    },
+    "async-server": {
+      "description": "Serve many clients at a higher rate than one OS thread for each request.",
+      "paths": ["crates/pear-scheduler/**", "runtime/pear_task.c", "runtime/pear_wait.c", "benchmarks/async/**"],
+      "entry": "bash .groundwork/scripts/check-async.sh server",
+      "guide": ".groundwork/guides/async.md#server"
+    },
+    "async-existing": {
+      "description": "Keep the output and performance of programs that do not use async.",
+      "paths": ["crates/**", "runtime/**", "benchmarks/async/**"],
+      "entry": "bash .groundwork/scripts/check-async.sh existing",
+      "guide": ".groundwork/guides/async.md#existing-programs"
+    }
+  }
+}

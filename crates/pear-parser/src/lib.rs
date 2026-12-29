@@ -18,10 +18,31 @@ pub fn parse(source: &SourceFile) -> Result<Program, Vec<Diagnostic>> {
 pub fn parse_with_view_keywords(
     source: &SourceFile,
 ) -> Result<(Program, std::collections::BTreeSet<usize>), Vec<Diagnostic>> {
+    parse_with_keywords(source).map(|(program, keywords)| (program, keywords.view))
+}
+
+/// Byte offsets where an identifier acts as a contextual keyword.
+#[derive(Default)]
+pub struct ContextualKeywords {
+    pub view: std::collections::BTreeSet<usize>,
+    pub async_calls: std::collections::BTreeSet<usize>,
+}
+
+pub fn parse_with_keywords(
+    source: &SourceFile,
+) -> Result<(Program, ContextualKeywords), Vec<Diagnostic>> {
     let tokens = lexer::lex(source)?;
     parser::Parser::new(&tokens, &source.text)
         .program()
-        .map(|(program, layout)| (program, layout.view_keywords))
+        .map(|(program, layout)| {
+            (
+                program,
+                ContextualKeywords {
+                    view: layout.view_keywords,
+                    async_calls: layout.async_keywords,
+                },
+            )
+        })
 }
 
 /// Generated code has fresh node IDs. Its diagnostics point at the annotation,

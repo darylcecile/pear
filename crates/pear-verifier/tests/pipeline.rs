@@ -52,6 +52,25 @@ fn real_checker_skips_unchanged_caller_but_proof_rechecks_changed_callee() {
 }
 
 #[test]
+fn async_call_keeps_import_live_and_invalidates_spawn_body() {
+    let text = "import std.files.{read}\nfn run() {scope {let job=spawn read(\"book\")\nlog(try await job)}}";
+    let original = pear_checker::check(parse(text), BTreeMap::new());
+    let changed = parse(&text.replace("spawn", "async"));
+    assert!(pear_verifier::lint(&changed.program).is_empty());
+    let directory = PathBuf::from(format!("target/verifier-async-{}", std::process::id()));
+    let mut cache = IncrementalCache::new(directory.clone());
+    cache.update(&original).unwrap();
+    let (previous, reusable) = cache.prepare(&changed, &original.modules).unwrap().unwrap();
+    assert!(!reusable.contains("body:__main__.run"));
+    let updated =
+        pear_checker::check_reusing(changed, original.modules.clone(), &previous, &reusable);
+    assert!(updated.is_ok(), "{:?}", updated.diagnostics);
+    let code = |p| IncrementalCache::fingerprints(p)["code:__main__.run:native"].clone();
+    assert_ne!(code(&original), code(&updated));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn parsed_import_warning_does_not_count_a_shadowed_parameter_use() {
     let source = SourceFile::new(
         "imports.pr",

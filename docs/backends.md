@@ -4,9 +4,9 @@ Pear uses one checked syntax tree for all targets. The backend rejects semantic
 errors and required proofs that are not proved. It does not parse the source
 again. It does not interpret user functions.
 
-The Rust backend lowers each function to C with the Pear runtime ABI. Clang 20
-converts that C to LLVM IR. WebAssembly output contains wasm32 objects linked by
-`wasm-ld`.
+The Rust backend builds LLVM IR for each function directly. It does not generate
+C for Pear code. Clang 20 compiles the C runtime and links native executables.
+WebAssembly output contains wasm32 objects linked by `wasm-ld`.
 
 ## Run
 
@@ -17,8 +17,8 @@ pear run fibonacci.pr
 `run` creates an LLVM ORC LLJIT engine. It compiles the runtime and script entry
 first. The runtime resolver compiles each user function on its first call.
 Unused functions do not enter LLVM. Each direct call site then keeps the
-address in an atomic pointer. Calls through values, effects and `spawn` stay
-dynamic. A mutex protects materialization. The engine retains code until all task groups join and the runtime context closes.
+address in an atomic pointer. Calls through values, effects, `async` and `spawn`
+stay dynamic. A mutex protects materialization. The engine retains code until all task groups join and the runtime context closes.
 Output streams belong to that context. The JIT does not redirect the host
 process's stdout or stderr.
 When a program imports `std.terminal` and standard output is a terminal,
@@ -73,6 +73,18 @@ pear compile fibonacci.pr --target wasm -o fibonacci.wasm
 wasmtime fibonacci.wasm
 ```
 
+With `--json`, the `artifact` object has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `format_version` | `2` |
+| `path` | The executable or WebAssembly module |
+| `target` | The target of the build |
+| `llvm_ir` | The LLVM IR for the program, in a file named `program.ll` |
+
+Version 1 also had `generated_c`. Version 2 does not have it because Pear no
+longer generates C. A tool that reads `generated_c` must use `llvm_ir` instead.
+
 Wasm output is a WASI Preview 1 command. WASI provides console output. The
 backend invokes `wasm-ld` directly. A successful link is not an execution test.
 Use a real WASI host to test the command.
@@ -87,6 +99,18 @@ compiles functions on their first call.
 
 Native runtime linking needs pthreads, libm, libcurl and OpenSSL libcrypto.
 All of them must be installed to compile, even if the program uses none of them.
+A program that contains an `async` call also needs the task scheduler library.
+The release bundle includes it. In a source checkout, build it with the compiler:
+
+```sh
+cargo build --locked -p pear-cli -p pear-scheduler
+```
+
+Add `--release` for a release build. Use the same profile for both packages.
+A debug compiler does not use a release scheduler.
+
+A native executable includes the scheduler. Other programs do not link it.
+
 Wasm runtime capability errors report services that its host cannot provide.
 They must not return simulated success.
 
@@ -127,7 +151,7 @@ takes priority. Install `lld@20` for WebAssembly.
 
 | Variable | Meaning |
 | --- | --- |
-| `PEAR_CLANG` | Clang 20 executable. Pear checks Homebrew `llvm@20` on macOS, then `clang-20` or `clang` on `PATH`. |
+| `PEAR_CLANG` | Clang 20 executable for the C runtime and native links. Pear checks Homebrew `llvm@20` on macOS, then `clang-20` or `clang` on `PATH`. |
 | `PEAR_LLVM_LIBRARY` | LLVM 20 shared library. The default comes from `llvm-config --link-shared --libfiles`. |
 | `PEAR_LLVM_CONFIG` | Optional `llvm-config` executable override. |
 | `PEAR_WASM_LD` | Wasm linker. Pear checks Homebrew `lld@20` on macOS, then `wasm-ld-20` or `wasm-ld` on `PATH`. |
@@ -138,6 +162,22 @@ takes priority. Install `lld@20` for WebAssembly.
 Use a complete WASI SDK or install its sysroot and compiler-rt release
 archives together. Check each archive against its release SHA-256 digest.
 Do not use host C libraries for wasm32 output.
+
+## Tasks
+
+A call after `async` can pause and let another task use its worker thread.
+The compiler makes a second, resumable version of a function only when the
+function can pause and an `async` call can reach it. A normal call uses the
+ordinary version. The two versions have the same ownership and error rules.
+
+A paused task keeps its values in heap storage, not on a thread stack.
+Native programs share a set of worker threads. A `spawn` or `thread` task that
+starts outside an `async` call has its own operating system thread.
+A WASI program has one worker. It can switch between tasks that wait, but it
+does not run two calculations at the same time.
+
+See [concurrent tasks](language.md#06-concurrent-tasks) for the language rules
+and [the library limits](standard-library.md#concurrency) for each operation.
 
 ## Ownership and cleanup
 
@@ -200,11 +240,11 @@ See the [value type decision](../.groundwork/decisions/value-types.md).
 ## Persistent artifacts
 
 Pear stores per-function artifacts under `CACHE/llvm-artifacts`. ORC reuses
-Clang-generated LLVM IR. It still materializes machine code on demand in each
-engine. Native and Wasm builds reuse object files. A cache hit skips Clang.
-It does not skip the shared semantic or required-proof gate.
+the checked LLVM bitcode (`.bc`). It still materializes machine code on demand in each
+engine. Native and Wasm builds reuse object files (`.o`). A cache hit skips LLVM
+code generation for that function. It does not skip the shared semantic or required-proof gate.
 
-Cache keys include generated checked code, transitive code-query fingerprints,
+Cache keys include the lowered code, transitive code-query fingerprints,
 target, optimization, debug settings, compiler and LLVM-library bytes, and
 runtime source and ABI bytes. Changing a body or an ABI invalidates the affected
 artifact. Compiler-byte changes invalidate even when its path and version stay
@@ -231,7 +271,6 @@ reliable change timestamps. It is not a toolchain authenticity check.
 This fast path is automatic for `compile` and `run`; no daemon or new flag is
 needed. Keep the same `--cache-dir` between invocations (default `.pear-cache`).
 `--no-cache` disables proof-result caching, not backend artifacts.
-Existing compiled artifacts remain reusable.
 Unchanged native/Wasm builds still lower the checked program and link the
 executable; ORC still materializes machine code for each new engine. Cold builds
 still compile the runtime and functions. Optimization levels, emitted code and

@@ -153,8 +153,12 @@ var items = [Label("list")]
 consume(take items[0])
 let shelf = Shelf(take Label("field"))
 consume(take shelf.item)
+var labels = {"key": Label("old")}
+consume(take labels["key"])
+labels["key"] = Label("new")
+log("replaced")
 "#,
-        "first\nsecond\nlist\nfield\n",
+        "first\nsecond\nlist\nfield\nold\nreplaced\nnew\n",
     );
 }
 
@@ -171,10 +175,13 @@ fn work() {
   let owner=Label("moved")
   consume(take owner)
   match Label("pattern") {bound=>consume(take bound)}
+  let text = "morning"
+  match text { name => log(name) }
+  log(text)
 }
 match (1,(2,3)) {(one,(two,three))=>log(one+two+three);_=>log("wrong")}
 work()
 "#,
-        "6\nmoved\npattern\n",
+        "6\nmoved\npattern\nmorning\nmorning\n",
     );
 }

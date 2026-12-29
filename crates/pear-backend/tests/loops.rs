@@ -239,6 +239,9 @@ for i in data.range(0, 2) { log(i - 1) }
 fn string_and_bytes_loops_visit_each_element_once() {
     prints(
         r#"
+import std.builder as builder
+var output = builder.create()
+fn line(n: Nat) -> String { log(n); n.to_string() }
 fn total(text: String) -> Nat {
   var sum: Nat = 0
   for byte in text.bytes() { sum += byte }
@@ -254,10 +257,15 @@ fn main() {
   for byte in bytes { log(byte) }
   log(total("AB"))
   log(total(""))
+  for n in [2, 5] {
+    builder.append(mut output, line(n))
+    builder.append_bytes(mut output, "!".bytes())
+  }
+  log(try builder.to_text(output))
 }
 main()
 "#,
-        "a|1\né|1\n🍐|1\na\nb\né\né\n195\n169\n33\n131\n0\n",
+        "a|1\né|1\n🍐|1\na\nb\né\né\n195\n169\n33\n131\n0\n2\n5\n2!5!\n",
     );
 }
 
@@ -311,6 +319,21 @@ fn main() {
 main()
 "#,
         "1\n8\n9\n10\n1\n1\n9\nfig\none1\ntwo2\n6\n",
+    );
+}
+
+#[test]
+fn direct_calls_recheck_a_global_moved_by_a_later_argument() {
+    faults(
+        r#"
+var saved: List[Int] = [4]
+fn store(mut receiver: List[Int], n: Int) { receiver[0] = n }
+fn drain(take rows: List[Int]) -> Int { 6 }
+fn move_out() -> Int { drain(take saved) }
+store(mut saved, if true { log(42); move_out() } else { -7 })
+"#,
+        "42\n",
+        "global does not exist or was moved",
     );
 }
 
@@ -412,11 +435,13 @@ effect Vault { fn touch(n: Int) }
 class Memory {
   var items: List[List[Int]] = [[1], [2]]
   fn touch(n: Int) { items = [[n], [n, 1]] }
+  fn reset() -> List[Int] { items = [[4], [4, 1]]; [4, 1] }
   fn each() { items = [[1], [2]]
     for x in items { self.touch(7)
       log(x) } }
 }
 fn bump(mut row: List[Int]) { row[0] = 99 }
+fn pick() -> Nat { log("pick"); 1 }
 fn names(tree: Tree) -> String {
   var all = "" + tree.name + ":"
   for child in tree.children { all += names(child) }
@@ -448,11 +473,15 @@ fn main() {
     log(x) }
   provide Vault = memory { for x in memory.items { Vault.touch(3)
     log(x) } }
+  memory.items = [[0], [8, 9]]
+  for n in memory.items[pick()] { memory.touch(6)
+    log(n) }
+  log(memory.items[1] == memory.reset())
 }
 main()
 "#,
         "([1], [99])\n([2], [99])\n(4, 4)\n(8, 8)\na:b:c:d:\n[1]\n[4]\n[1]\n[2]\n\
-         [1]\n[7, 1]\n[7]\n[5, 1]\n[5]\n[5, 1]\n",
+         [1]\n[7, 1]\n[7]\n[5, 1]\n[5]\n[5, 1]\npick\n8\n1\ntrue\n",
     );
 }
 

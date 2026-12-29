@@ -14,6 +14,90 @@ static void capability(PearContext *context, const char *name, size_t count, Pea
 static PearValue *provided_number(PearContext *context, size_t count, PearValue *const *args) {
     (void)context; (void)args; assert(count == 1); return pear_nat(42);
 }
+static unsigned progress;
+static int timed_owner(PearContext *c, void *storage, size_t count, PearValue *const *args, PearValue **out) {
+    assert(count == 2);
+    uint64_t *saved = storage;
+    PearValue *status = NULL;
+    if (!saved[0]) {
+        if (!pear_poll_builtin(c, "std.concurrency.acquire", 1, args, &status)) return 0;
+        assert(pear_result_is_ok(c, status)); pear_drop(c, status);
+        saved[0] = UINT64_C(4294967296);
+        saved[1] = ++progress;
+    }
+    if (!pear_poll_builtin(c, "std.temporal.sleep", 1, args + 1, &status)) return 0;
+    assert(pear_result_is_ok(c, status)); pear_drop(c, status);
+    assert(pear_poll_builtin(c, "std.concurrency.release", 1, args, &status));
+    assert(pear_result_is_ok(c, status)); pear_drop(c, status);
+    *out = pear_nat(saved[0] + saved[1] + progress);
+    return 1;
+}
+static int read_peer(PearContext *c, void *storage, size_t count, PearValue *const *args, PearValue **out) {
+    (void)storage;
+    assert(progress == 1);
+    ++progress;
+    return pear_poll_effect_call(c, "std.files.Files", "read", count, args, out);
+}
+static int sleep_task(PearContext *c, void *storage, size_t count, PearValue *const *args, PearValue **out) {
+    (void)storage;
+    return pear_poll_builtin(c, "std.temporal.sleep", count, args, out);
+}
+static void tasks(PearContext *c) {
+    PearFrame *frame = pear_frame_new(c);
+    #define OWN(value) pear_frame_track(frame, (value))
+    pear_register(c, "timed", NULL, "rr");
+    pear_register_async(c, "timed", 2 * sizeof(uint64_t), timed_owner, NULL);
+    pear_register(c, "reader", NULL, "r");
+    pear_register_async(c, "reader", 0, read_peer, NULL);
+    PearValue *path = OWN(pear_string("record.json", 11));
+    PearValue *replay = OWN(pear_builtin(c, "Replay", 1, &path));
+    assert(replay);
+    PearProviderScope *provider = pear_provide(c, "std.files.Files", replay);
+    PearValue *lock = OWN(pear_result_take(c, OWN(pear_builtin(c, "std.concurrency.lock", 0, NULL))));
+    PearValue *args[] = {lock, OWN(pear_nat(10))};
+    PearValue *key = OWN(pear_string("key", 3));
+    PearTaskGroup *group = pear_scope_enter(c);
+    PearValue *first = OWN(pear_async(c, group, "timed", 2, args));
+    PearValue *second = OWN(pear_async(c, group, "timed", 2, args));
+    PearValue *read = OWN(pear_async(c, group, "reader", 1, &key));
+    /* A sleep in the script must drive ready jobs even before the first await. */
+    PearValue *tick = OWN(pear_nat(1));
+    for (unsigned attempts = 0; progress < 2 && attempts < 100; ++attempts) {
+        PearValue *status = pear_builtin(c, "std.temporal.sleep", 1, &tick);
+        assert(pear_result_is_ok(c, status));
+        pear_drop(c, status);
+    }
+    assert(progress >= 2);
+    /* The reader runs while the first timer holds the lock. The second
+     * timer cannot start until that owner wakes and releases the lock. */
+    assert(pear_as_nat(c, OWN(pear_await_take(c, first))) == UINT64_C(4294967299));
+    assert(pear_as_nat(c, OWN(pear_await_take(c, second))) == UINT64_C(4294967302));
+    PearValue *result = OWN(pear_await(c, read));
+    assert(pear_result_is_ok(c, result));
+    assert(!strcmp(pear_as_string(c, pear_result_value(c, result), NULL), "saved"));
+    assert(pear_result_is_ok(c, OWN(pear_scope_leave(c, group))));
+    pear_end_provide(c, provider);
+
+    /* A short timer must overtake older waits. Cancellation must remove
+     * every other deadline before releasing the discarded jobs. */
+    pear_register(c, "sleep", NULL, "r");
+    pear_register_async(c, "sleep", 0, sleep_task, NULL);
+    group = pear_scope_enter(c);
+    for (unsigned i = 0; i < 32; ++i) {
+        PearValue *duration = OWN(pear_nat(60000 + (i * 17) % 32));
+        PearValue *job = pear_async(c, group, "sleep", 1, &duration);
+        assert(job);
+        pear_drop(c, job);
+    }
+    PearValue *short_timer = OWN(pear_async(c, group, "sleep", 1, &tick));
+    assert(pear_result_is_ok(c, OWN(pear_await_take(c, short_timer))));
+    pear_scope_fail(c, group, pear_result(0, pear_nat(88)));
+    result = OWN(pear_scope_leave(c, group));
+    assert(!pear_result_is_ok(c, result) && pear_as_nat(c, pear_result_value(c, result)) == 88);
+    assert(!pear_context_failed(c));
+    pear_frame_free(frame);
+    #undef OWN
+}
 static void prelude(PearContext *context) {
     PearFrame *frame = pear_frame_new(context);
     #define OWN(value) pear_frame_track(frame, (value))
@@ -102,6 +186,7 @@ int main(void) {
     PearContext *context = pear_context_new();
     prelude(context);
     calendar_values(context);
+    tasks(context);
     PearValue *text = pear_string("pear", 4), *number = pear_nat(4);
     PearValue *args[] = {text, number};
     PearValue *empty = pear_sequence(context, PEAR_LIST, 0, NULL);
@@ -116,7 +201,13 @@ int main(void) {
     capability(context, "std.net.tcp_listen", 2, args);
     capability(context, "std.net.tcp_accept", 1, args);
     capability(context, "std.net.tcp_local_port", 1, args);
-    capability(context, "std.concurrency.lock", 0, NULL);
+    PearValue *callback = pear_function(context, "reader", 1, (PearValue *[]){pear_clone(context, text)});
+    PearValue *thread = pear_builtin(context, "std.concurrency.thread", 1, &callback);
+    assert(thread && !pear_result_is_ok(context, thread));
+    const PearValue *message = pear_field(context, pear_result_value(context, thread), "message");
+    assert(!strcmp(pear_as_string(context, message, NULL), "capability unavailable: WebAssembly concurrency"));
+    pear_drop(context, thread);
+    pear_drop(context, callback);
     capability(context, "std.crypto.random_bytes", 1, &number);
     PearValue *bytes = pear_bytes((const unsigned char *)"abc", 3);
     capability(context, "std.native.call", 3, (PearValue *[]){text, text, bytes});
@@ -146,6 +237,6 @@ int main(void) {
     assert(pear_context_failed(context));
     assert(strstr(pear_context_error(context), "declared type"));
     pear_end_provide(context, scope); pear_drop(context, provider); pear_context_free(context);
-    puts("runtime wasm: arithmetic, prelude values, UTC calendar, typed effects, and OS capability failures passed");
+    puts("runtime wasm: arithmetic, prelude, calendar, typed effects, timer overlap, Replay, locks, joins and OS capability failures passed");
     return 0;
 }

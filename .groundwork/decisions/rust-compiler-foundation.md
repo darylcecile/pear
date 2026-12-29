@@ -1,6 +1,8 @@
 # Rust compiler foundation
 
 - Status: accepted for implementation; backend execution not yet verified.
+- Partly superseded: [direct LLVM lowering and async tasks](direct-llvm-async.md)
+  replaces the C11 lowering. The remaining sections stay in effect.
 - Supersedes: [initial compiler foundation](compiler-foundation.md).
 - Source: user request for a fast Rust compiler, README sections 01–12, and
   the frozen original request.

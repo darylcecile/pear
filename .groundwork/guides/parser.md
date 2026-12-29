@@ -26,6 +26,10 @@ A syntax tree is not returned after an error.
 The parser limits recursive syntax nesting to 32 levels.
 One expression level can contain at most 128 consecutive operations.
 
+`async` is a contextual keyword. It is a prefix before a name, a literal, or a
+spaced `(` or `[`. `async(x)` and `async[T](x)` call a function named `async`.
+`async fn` produces P002.
+
 The parser implements the declarations and expressions in the
 [shared contract](architecture.md#syntax-contract).
 An omitted result type remains `None` in `FunctionDecl`.
@@ -74,6 +78,7 @@ It does not exclude expressions, declarations, patterns, or literal values.
 - All Pear blocks in the proposal and all source fixtures under `examples/`.
 - Typed declarations, generics, imports, exports, classes, and prototypes.
 - Effects, providers, ownership modes, task syntax, and result matches.
+- `async` as a prefix and as an ordinary name.
 - State transitions, guards, and required model properties.
 - Collections, calls, lambdas, control flow, operators, and assignments.
 - Literal bounds, escapes, and Unicode source ranges.

@@ -13,7 +13,7 @@ Add a stronger rule when you need to prevent a specific error.
 | Describe a declaration or generate related functions | [Annotations and macros](macros.md) |
 | Control who can change or release a value | [04. Ownership](#04-ownership-and-borrows) |
 | Handle failure or replace live I/O | [05. Effects and errors](#05-effects-and-typed-errors), [Replay](#replay) |
-| Run independent operations together | [06. Tasks](#06-concurrent-tasks) |
+| Run independent operations together | [06. Tasks](#06-concurrent-tasks), [first async program](async.md) |
 | Limit a value or the order of operations | [07. Refinements](#07-refinement-types-and-results), [08. State transitions](#08-state-transitions) |
 | Show a window with buttons, text and lists | [Views](#views), [Build a user interface](ui.md) |
 | Check a rule for every reachable state | [09. Finite models](#09-finite-models) |
@@ -525,9 +525,153 @@ and [a missing entry](../examples/replay_missing.pr).
 
 ## 06. Concurrent tasks
 
-Use tasks for independent operations. Use a normal call if the next step
-needs the previous result. Start both tasks before you wait for either one.
+Put `async` before a call to start it without waiting for it.
+Use a normal call if the next step needs the result immediately.
+For a first program and exercises, see [Do two things at the same time](async.md).
+
 Run this example from the repository root on a native host:
+
+```pear
+import std.files.{read}
+
+let title = async read("examples/async/title.txt")
+let author = async read("examples/async/author.txt")
+
+match await title {
+  Ok(text) => log(text)
+  Err(error) => log("Untitled")
+}
+match await author {
+  Ok(text) => log(text)
+  Err(error) => log("Unknown author")
+}
+```
+
+`async read(path)` returns a `Task`. `await` waits for the task and returns
+the result of the call. `read` can fail, so its task holds a `Result`.
+You do not need `try` to start it. Use `try await title` to pass an error on,
+or `match await title` to handle it. The output order does not tell you which
+task finished first.
+
+### Choose what to start
+
+`async` accepts a call to a function, module function, method, constructor,
+effect operation or function value. The function needs no special declaration.
+
+```pear
+fn seven() -> Int { 7 }
+
+let label = "  Moon  "
+let callback = seven
+let name = async label.trim()
+let answer = async callback()
+log(await name)    // Moon
+log(await answer)  // 7
+```
+
+`async` starts only the outer call. Your code evaluates the receiver and the
+arguments first, once and in order. If one of them fails, the task does not start.
+
+`async callback` is not a call. Pear reports `P205`. Write `async callback()`.
+Pear reports `P002` for `async fn`. Put `async` at the call instead.
+A `view` cannot start or await a task while it builds. Pear reports `P610`.
+Put the task in an action, such as `on_click`.
+
+### Know which group waits
+
+Each function, method, callback and script has a group for the calls it starts.
+Pear waits for the group on every exit, including an early `return`.
+It also waits for a task whose handle you do not keep. A task handle cannot
+leave its group. Pear reports `P206` if you return one. This includes an `async`
+call on the last line of a function. Put that call in a `scope`.
+
+Use `scope` to finish some tasks before the next line:
+
+```pear
+fn greet(name: String) {
+  log("Hello, " + name)
+}
+
+scope {
+  async greet("Mia")
+}
+log("Everyone is here")
+```
+
+The nearest `scope` in the same function owns the task.
+A `scope` in the caller does not own tasks that the called function starts.
+
+### Choose how to pass data
+
+| Task argument | Rule until `await` or the end of the group |
+| --- | --- |
+| `ref` to a copyable value | The task reads an independent snapshot. |
+| `ref` to a noncopyable value | Keep the original owner alive. Do not change or move the value. |
+| `mut` | Only the task can access that value. |
+| `take` | The task owns the original. The caller loses it at the call. |
+
+These rules also apply to captured data and stored callbacks.
+A top-level value that the called function uses directly is not a snapshot.
+The task uses the original, so do not change it until the task ends.
+If the value is copyable, pass it as an argument to give the task a snapshot.
+
+Awaiting a task does not start it again. You can read a copyable outcome
+again. The first `await` moves a noncopyable outcome. A second one is an error.
+
+Two tasks cannot change one value at the same time. This program reports `P204`
+at the second `photo`. A note gives the location of the first task:
+
+```pear
+class Photo {
+  construct(width: Nat) { }
+}
+
+fn crop(mut photo: Photo, width: Nat) {
+  photo.width = width
+}
+
+var photo = Photo(100)
+let a = async crop(mut photo, 80)
+let b = async crop(mut photo, 60)
+await a
+await b
+```
+
+Put `await a` before the second call. Pear reports `P203` if a block that owns
+a borrowed value can end before the task. Await the task in that block, or put
+the call in a shorter `scope`.
+
+### Handle an async error
+
+An `Err` result stays in its task. It does not cancel other tasks, and you can
+start more calls after it. `await` only reads the result.
+
+If an error leaves the function, script or `scope`, Pear requests cancellation
+of the unfinished tasks in that group. It waits for their cleanup and keeps
+the original error.
+
+On a normal exit or an early `return`, Pear waits for every task. It then
+reports an error from a task that you did not await. If more than one failed,
+Pear reports the first one to finish. The start order does not decide this.
+
+These rules apply to errors in `fails`. A function without `fails` can return a
+`Result` as normal data. Pear does not report an `Err` in that data for you.
+
+An exported function must list each error that can leave it in `fails`. This
+includes an error from a task that you did not await. If a private function has
+no `fails` list, Pear infers the errors. If it has a list, the list must be
+complete. Pear reports `P302` for a missing error: at `try await`, or at the
+`async` call if you do not await the task.
+If every path handles the result, you do not need `fails`.
+
+The same rules apply to `uses`. Pear reports `P301` for a missing effect.
+An `await` that discards a `Result` is also `P302`.
+
+### Stop the group at the first failure
+
+`spawn` also starts a call, but it always needs a written `scope`.
+Without one, Pear reports `P205`. Use it when one failure makes the other
+work useless.
 
 ```pear
 import std.files.{Files, read}
@@ -543,32 +687,18 @@ provide Files = Replay("examples/expected.json") {
 log("Both files loaded")
 ```
 
-`scope` creates a group. `spawn` starts a call in that group.
-`await` waits for its task and returns the outcome. `try` then handles
-the result of `read`. The log order does not tell you which task finished first.
+| | `async` | `spawn` |
+| --- | --- | --- |
+| Group | The function or script, or the nearest `scope` | The nearest `scope`, which you must write |
+| A task returns `Err` | Other tasks continue | Pear requests cancellation of the group |
+| Use it for | Results that you handle separately | Work that must all succeed |
 
-Every `spawn` needs an active `scope`. A task handle cannot leave its group.
-Pear waits for every child on every exit, even without an explicit `await`.
-The final log runs only after the group succeeds.
+The first `spawn` or `thread` failure cancels the group, even if the group also
+has `async` calls. Pear waits for all children and keeps the first error it
+recorded. A later error or a canceled task does not replace it.
 
-### Choose how to pass data
-
-| Task argument | Rule until `await` or the end of the group |
-| --- | --- |
-| `ref` to a copyable value | The task reads an independent snapshot. |
-| `ref` to a noncopyable value | Keep the original owner alive. Do not change or move the value. |
-| `mut` | Only the task can access that value. |
-| `take` | The task owns the original. The caller loses it at the call. |
-
-These rules also apply to captured data and stored callbacks.
-Awaiting a task does not start it again. You can read a copyable outcome
-again. The first `await` moves a noncopyable outcome. A second one is an error.
-
-### Run a callback
-
-Use `thread` for a pure, nonfailing callback with no arguments.
-Its result type determines the task result type. `thread` and `join`
-can themselves fail. They use the same group, borrow and transfer rules.
+Use `thread` for a pure, nonfailing callback with no arguments that needs its
+own operating system thread. `thread` and `join` can themselves fail.
 
 ```pear
 import std.concurrency.{thread, join}
@@ -580,24 +710,18 @@ scope {
 }
 ```
 
-### Handle group failure
+### Know the limits
 
-The first task failure requests cancellation of the other tasks.
-A failing `try` in the group body also requests cancellation.
-Pear waits for all children and keeps the first domain error it recorded.
-A later domain error or canceled sibling does not replace it.
 Cancellation is cooperative. Runtime calls and loop checks observe the request.
 A blocked host operation can delay shutdown.
 
-A runtime fault remains fatal even if a domain error started cancellation.
-An explicit `await` or implicit join reports the fault before a user `try`
-or `match` can handle it. Pear does not turn it into `ConcurrencyError`.
+A runtime fault, such as an integer overflow, is always fatal. You cannot
+handle it with `try` or `match`. Pear does not turn it into `ConcurrencyError`.
 
-See [inherited Replay](../examples/tasks.pr), [implicit join](../examples/task_join.pr),
-[group failure](../examples/error_task_failure.pr) and
-[conflicting writes](../examples/error_task_overlap.pr).
-The [runtime tests](../runtime/tests/runtime_test.c) check overlap,
-cancellation and fault handling. See [services](services.md) for network I/O.
+See the [async examples](../examples/async/), [inherited Replay](../examples/tasks.pr),
+[implicit join](../examples/task_join.pr), [group failure](../examples/error_task_failure.pr)
+and [conflicting writes](../examples/error_task_overlap.pr).
+See [services](services.md) for network I/O.
 
 ## 07. Refinement types and results
 
@@ -798,8 +922,10 @@ on demand. It does not interpret source. Native compilation makes an executable.
 WebAssembly uses `wasm-ld` and needs a WASI host with console output.
 Test each artifact on its target. A successful link is not an execution test.
 
-WebAssembly lacks live filesystem, network, task, lock, recording capture
-and cryptographic operations. It reports capability errors.
+WebAssembly lacks live filesystem, network, process, `spawn`, `thread`, recording
+capture and cryptographic operations. It reports capability errors.
+An `async` call works, but all tasks share one worker. They take turns when they
+wait. They do not calculate at the same time.
 Replay can load saved data from a directory that the WASI host explicitly
 opens for the program. This does not enable live Files calls.
 See [LLVM backends](backends.md) and [command-line programs](cli-programs.md).
@@ -835,11 +961,11 @@ Pear can reuse a caller's type check. It must repeat the dependent
 A matching source hash alone does not show that Pear skipped work.
 
 Pear caches compiled functions in `llvm-artifacts` under the cache directory.
-Keys include generated source, target options, compiler and runtime identity
+Keys include the checked code, target options, compiler and runtime identity
 and transitive code dependencies. Fresh syntax node IDs alone do not force
-a rebuild. A hit skips that artifact's Clang compilation step.
+a rebuild. A hit reuses the saved LLVM bitcode or object for that function.
 
-ORC reuses LLVM IR, not machine code across runs.
+ORC reuses LLVM bitcode, not machine code across runs.
 Native and WebAssembly builds reuse objects but still link each output.
 Keep the toolchain installed. See [cache tests](../crates/pear-backend/tests/support/cache.rs).
 Measure startup and execution separately. Compare clean checks with one-line

@@ -10,8 +10,16 @@
 #include <spawn.h>
 #include <sys/wait.h>
 
+#define PEAR_PROCESS_AVAILABLE 1
 enum { PROCESS_OUTPUT_LIMIT = 8 * 1024 * 1024 };
 typedef struct { char *data; size_t size, capacity; } ProcessBuffer;
+typedef struct {
+    pid_t pid;
+    int fd[2], status;
+    ProcessBuffer buffers[2];
+    struct timespec start;
+    uint64_t timeout;
+} Process;
 
 static int process_pipe(int ends[2]) {
 #if defined(__APPLE__)
@@ -69,80 +77,30 @@ static int process_spawn(pid_t *pid, char **argv, int out, int err) {
     return code;
 }
 
-/* Drain both pipes together. Waiting for one to close first can deadlock. */
-static const char *process_wait(PearContext *c, pid_t *pid, int out, int err, uint64_t timeout,
-                                ProcessBuffer *buffers, int *status) {
-    struct pollfd pipes[] = {{out, POLLIN, 0}, {err, POLLIN, 0}};
-    struct timespec start, now;
-    if (clock_gettime(CLOCK_MONOTONIC, &start)) return strerror(errno);
-    size_t remaining = PROCESS_OUTPUT_LIMIT;
-    for (;;) {
-        if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return "task cancelled"; }
-        int drained = pipes[0].fd < 0 && pipes[1].fd < 0;
-        if (drained) {
-            pid_t result = waitpid(*pid, status, WNOHANG);
-            if (result == *pid) return NULL;
-            if (result < 0 && errno != EINTR) { *pid = 0; return strerror(errno); }
-        }
-        if (clock_gettime(CLOCK_MONOTONIC, &now)) return strerror(errno);
-        int64_t elapsed = (now.tv_sec - start.tv_sec) * INT64_C(1000) +
-                          (now.tv_nsec - start.tv_nsec) / 1000000;
-        if ((uint64_t)elapsed >= timeout) return "process timed out";
-        int delay = drained ? 1 : 10;
-        if (timeout - elapsed < (uint64_t)delay) delay = (int)(timeout - elapsed);
-        if (poll(pipes, 2, delay) < 0) {
-            if (errno == EINTR) continue;
-            return strerror(errno);
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (!pipes[i].revents) continue;
-            char chunk[8192];
-            ssize_t bytes = read(pipes[i].fd, chunk, sizeof(chunk));
-            if (bytes < 0 && errno == EINTR) continue;
-            if (bytes < 0) return strerror(errno);
-            if (!bytes) { pipes[i].fd = -1; continue; }
-            if ((size_t)bytes > remaining) return "process output exceeds 8 MiB";
-            remaining -= (size_t)bytes;
-            ProcessBuffer *buffer = &buffers[i];
-            if (buffer->size + bytes > buffer->capacity) {
-                size_t capacity = buffer->capacity ? 2 * buffer->capacity : sizeof(chunk);
-                char *data = realloc(buffer->data, capacity);
-                if (!data) { pear_fail(c, "out of memory"); return "out of memory"; }
-                buffer->data = data;
-                buffer->capacity = capacity;
-            }
-            memcpy(buffer->data + buffer->size, chunk, (size_t)bytes);
-            buffer->size += (size_t)bytes;
-        }
-    }
-}
-
-static const char *process_execute(PearContext *c, char **argv, uint64_t timeout,
-                                   ProcessBuffer *buffers, int *status) {
+static int process_launch(Process *p, char **argv) {
     int out[2], err[2];
     int code = process_pipe(out);
-    if (code) return strerror(code);
+    if (code) return code;
     code = process_pipe(err);
-    if (code) { close(out[0]); close(out[1]); return strerror(code); }
+    if (code) { close(out[0]); close(out[1]); return code; }
+    p->fd[0] = out[0]; p->fd[1] = err[0];
     pid_t pid;
-    code = process_spawn(&pid, argv, out[1], err[1]);
+    if (fcntl(out[0], F_SETFL, O_NONBLOCK) || fcntl(err[0], F_SETFL, O_NONBLOCK)) code = errno;
+    if (!code) code = process_spawn(&pid, argv, out[1], err[1]);
     close(out[1]); close(err[1]);
-    const char *error = code ? strerror(code) : process_wait(c, &pid, out[0], err[0], timeout, buffers, status);
-    close(out[0]); close(err[0]);
-    if (!code && pid > 0 && error) {
-        /* The child leads its own group. Stop pipeline members on failure too. */
-        kill(-pid, SIGKILL);
-        while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
+    if (!code) {
+        p->pid = pid;
+        if (clock_gettime(CLOCK_MONOTONIC, &p->start)) code = errno;
     }
-    return error;
+    return code;
 }
 
-static PearValue *process_run(PearContext *c, size_t count, PearValue *const *args) {
-    const char *type = "std.process.ProcessError";
+static const char *process_start(PearContext *c, Process *p, size_t count, PearValue *const *args) {
+    p->fd[0] = p->fd[1] = -1;
     if (!arity(c, count, 3) || !require(c, args[0], PEAR_STRING) ||
         !require(c, args[1], PEAR_LIST) || !require(c, args[2], PEAR_NAT)) return NULL;
-    uint64_t timeout = args[2]->as.natural;
-    if (!timeout) return primitive_result(c, 0, error_value(c, type, "process timeout must be positive"));
+    p->timeout = args[2]->as.natural;
+    if (!p->timeout) return "process timeout must be positive";
     size_t n = args[1]->as.sequence.count;
     char **argv = allocate(c, n + 2, sizeof(char *));
     if (!argv) return NULL;
@@ -151,16 +109,68 @@ static PearValue *process_run(PearContext *c, size_t count, PearValue *const *ar
         if (!require(c, value, PEAR_STRING)) { free(argv); return NULL; }
         if ((!i && !value->as.text.size) || memchr(value->as.text.bytes, 0, value->as.text.size)) {
             free(argv);
-            return primitive_result(c, 0, error_value(c, type, "empty program or NUL in process arguments"));
+            return "empty program or NUL in process arguments";
         }
         argv[i] = value->as.text.bytes;
     }
-    int status;
-    ProcessBuffer buffers[2] = {0};
-    const char *error = process_execute(c, argv, timeout, buffers, &status);
+    int code = process_launch(p, argv);
     free(argv);
+    return code ? strerror(code) : NULL;
+}
+
+static const char *process_read(PearContext *c, Process *p, int i) {
+    char chunk[8192];
+    ssize_t bytes = read(p->fd[i], chunk, sizeof(chunk));
+    if (bytes < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return NULL;
+    if (bytes < 0) return strerror(errno);
+    if (!bytes) { close(p->fd[i]); p->fd[i] = -1; return NULL; }
+    size_t used = p->buffers[0].size + p->buffers[1].size;
+    if ((size_t)bytes > PROCESS_OUTPUT_LIMIT - used) return "process output exceeds 8 MiB";
+    ProcessBuffer *buffer = &p->buffers[i];
+    if (buffer->size + bytes > buffer->capacity) {
+        size_t capacity = buffer->capacity ? 2 * buffer->capacity : sizeof(chunk);
+        char *data = realloc(buffer->data, capacity);
+        if (!data) { pear_fail(c, "out of memory"); return "out of memory"; }
+        buffer->data = data;
+        buffer->capacity = capacity;
+    }
+    memcpy(buffer->data + buffer->size, chunk, (size_t)bytes);
+    buffer->size += (size_t)bytes;
+    return NULL;
+}
+
+/* Drain each pipe once per turn. Waiting for one to close first can deadlock. */
+static const char *process_step(PearContext *c, Process *p, uint64_t *remaining) {
+    if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return "task cancelled"; }
+    for (int i = 0; i < 2; ++i) {
+        if (p->fd[i] < 0) continue;
+        const char *error = process_read(c, p, i);
+        if (error) return error;
+    }
+    if (p->fd[0] < 0 && p->fd[1] < 0) {
+        pid_t result = waitpid(p->pid, &p->status, WNOHANG);
+        if (result == p->pid) { p->pid = 0; return NULL; }
+        if (result < 0 && errno != EINTR) { p->pid = 0; return strerror(errno); }
+    }
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return strerror(errno);
+    uint64_t elapsed = (now.tv_sec - p->start.tv_sec) * INT64_C(1000) +
+                       (now.tv_nsec - p->start.tv_nsec) / 1000000;
+    if (elapsed >= p->timeout) return "process timed out";
+    *remaining = p->timeout - elapsed;
+    return NULL;
+}
+
+static void process_reap(Process *p) {
+    while (waitpid(p->pid, &p->status, 0) < 0 && errno == EINTR) {}
+    p->pid = 0;
+}
+
+static PearValue *process_finish(PearContext *c, Process *p, const char *error) {
+    ProcessBuffer *buffers = p->buffers;
+    for (int i = 0; i < 2; ++i) if (p->fd[i] >= 0) close(p->fd[i]);
     PearValue *fields[3] = {0};
-    for (int i = 0; !error && i < 2; ++i) {
+    for (int i = 0; !error && !pear_context_failed(c) && i < 2; ++i) {
         fields[i + 1] = pear_string(buffers[i].data, buffers[i].size);
         if (!fields[i + 1]) {
             size_t scalars;
@@ -169,13 +179,35 @@ static PearValue *process_run(PearContext *c, size_t count, PearValue *const *ar
         }
     }
     free(buffers[0].data); free(buffers[1].data);
-    if (!error) fields[0] = primitive_value(c, pear_int(WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status)));
+    if (!error && !pear_context_failed(c)) {
+        int code = WIFEXITED(p->status) ? WEXITSTATUS(p->status) : -WTERMSIG(p->status);
+        fields[0] = primitive_value(c, pear_int(code));
+    }
     if (error || pear_context_failed(c)) {
         for (int i = 0; i < 3; ++i) pear_drop(c, fields[i]);
-        return pear_context_failed(c) ? NULL : primitive_result(c, 0, error_value(c, type, error));
+        return pear_context_failed(c) ? NULL : error_result(c, "std.process.ProcessError", error);
     }
     const char *names[] = {"exit_code", "stdout", "stderr"};
     return primitive_result(c, 1, pear_object_owned(c, "std.process.Output", 3, names, fields, NULL));
+}
+static PearValue *process_run(PearContext *c, size_t count, PearValue *const *args) {
+    Process p = {0};
+    const char *error = process_start(c, &p, count, args);
+    while (!error && p.pid) {
+        uint64_t remaining;
+        error = process_step(c, &p, &remaining);
+        if (error || !p.pid) break;
+        struct pollfd pipes[] = {{p.fd[0], POLLIN, 0}, {p.fd[1], POLLIN, 0}};
+        int delay = p.fd[0] < 0 && p.fd[1] < 0 ? 1 : 10;
+        if (remaining < (uint64_t)delay) delay = (int)remaining;
+        if (poll(pipes, 2, delay) < 0 && errno != EINTR) error = strerror(errno);
+    }
+    if (p.pid) {
+        /* The child leads its own group. Stop pipeline members on failure too. */
+        kill(-p.pid, SIGKILL);
+        process_reap(&p);
+    }
+    return process_finish(c, &p, error);
 }
 #else
 static PearValue *process_run(PearContext *c, size_t count, PearValue *const *args) {

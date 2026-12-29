@@ -77,12 +77,19 @@ fn discovery_checks_environment_and_wasi_link_inputs() {
                         .message
                         .contains("wasm-ld")
                 );
-                tools.wasm_ld = Some("/nonexistent/wasm-ld".into());
-                assert!(
-                    compile_wasm(&tools, &[], &output).unwrap_err()[0]
-                        .message
-                        .contains("cannot execute")
-                );
+                let missing = work.path.join("wasm-ld");
+                tools.wasm_ld = Some(missing.clone());
+                let errors = compile_wasm(&tools, &[], &output).unwrap_err();
+                assert_eq!(errors[0].code, "P500");
+                // Under Linux emulation posix_spawn can succeed and the child exits 127.
+                let expected = match Command::new(&missing).output() {
+                    Err(_) => format!("cannot execute {}:", missing.display()),
+                    Ok(child) => {
+                        assert_eq!(child.status.code(), Some(127));
+                        format!("{} failed ({}):", missing.display(), child.status)
+                    }
+                };
+                assert!(errors[0].message.starts_with(&expected), "{errors:?}");
                 assert!(!output.exists());
             }
             _ => panic!("unknown test case"),

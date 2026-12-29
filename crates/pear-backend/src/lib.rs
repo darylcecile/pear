@@ -1,7 +1,10 @@
 //! LLVM code generation for the checked Pear syntax tree.
 
 mod cache;
+mod debug;
+mod entry;
 mod jit;
+mod llvm;
 mod lower;
 mod toolchain;
 
@@ -72,6 +75,10 @@ const RUNTIME_FILES: &[&str] = &[
     "pear_runtime.h",
     "pear_scalar.h",
     "pear_runtime.c",
+    "pear_task.h",
+    "pear_task.c",
+    "pear_scheduler.h",
+    "pear_wait.c",
     "pear_cli.c",
     "pear_std.c",
     "pear_packed.c",
@@ -181,15 +188,15 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
     let mut program = lower::lower(&result.program, false)?;
     let families = program.prune();
     let mut work = WorkDir::new(options)?;
-    let c_path = work.path.join("program.c");
     let ir_path = work.path.join("program.ll");
     let desktop =
         options.target == Target::Native && result.program.modules.contains_key("std.desktop");
-    let cache = cache::Cache::new(&tools, options, desktop)?.with_ui_host(ui_host.as_deref())?;
-    let source = program.native_source();
-    io(fs::write(&c_path, &source))?;
-    let (ir, _) = cache.artifact(&source, "ll", &work.path)?;
-    io(fs::copy(ir, &ir_path))?;
+    let scheduler = (program.uses_scheduler() && options.target == Target::Native)
+        .then(|| toolchain::scheduler(false))
+        .transpose()?;
+    let cache = cache::Cache::new(&tools, options, desktop)?
+        .with_ui_host(ui_host.as_deref())?
+        .with_scheduler(scheduler.as_deref())?;
     let output = options.output.clone().unwrap_or_else(|| {
         let stem = Path::new(&result.program.entry.source.path)
             .file_stem()
@@ -206,39 +213,24 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     io(fs::create_dir_all(parent))?;
-    // macOS caches signatures by inode. Link on the destination volume so
-    // replacing a signed executable never rewrites its contents in place.
-    let staging = if cfg!(target_os = "macos") && options.target == Target::Native {
-        Some(WorkDir::in_dir(parent)?)
-    } else {
-        None
-    };
-    let executable = staging.as_ref().unwrap_or(&work).path.join("program.out");
-    let mut objects = vec![];
-    let target = if options.target == Target::Wasm {
-        "wasm"
-    } else {
-        "native"
-    };
-    for function in program.functions.values() {
-        let dependency = program
-            .dependencies
-            .get(&format!("code:{}:{target}", function.name))
-            .map_or("", String::as_str);
-        objects.push(
-            cache
-                .dependent_artifact(&function.source, "o", dependency, &work.path)?
-                .0,
-        );
-    }
-    objects.push(cache.artifact(&program.entry_source(), "o", &work.path)?.0);
-    let runtime = runtime_source(desktop, ui, &families);
-    objects.push(cache.artifact(&runtime, "o", &work.path)?.0);
+    // Link on the destination volume. Atomic replacement also preserves macOS signatures.
+    let staging = WorkDir::in_dir(parent)?;
+    let executable = staging.path.join("program.out");
+    let mut objects = cache.objects(&program, &work.path, &ir_path)?;
+    let flags = runtime_flags(desktop, ui, program.uses_scheduler(), &families);
+    objects.push(cache.runtime(&flags, &work.path)?.0);
     if options.target == Target::Wasm {
         toolchain::compile_wasm(&tools, &objects, &executable)?;
     } else {
         let mut command = toolchain::clang(&tools, options);
         command.args(&objects);
+        // Both toolkit staticlibs contain the same Rust standard library.
+        if cfg!(target_os = "linux") && scheduler.is_some() && ui_host.is_some() {
+            command.arg("-Wl,--allow-multiple-definition");
+        }
+        if let Some(scheduler) = scheduler {
+            toolchain::link_scheduler(&mut command, &scheduler);
+        }
         if let Some(host) = ui_host {
             toolchain::link_ui(&mut command, &host);
         }
@@ -249,32 +241,28 @@ pub fn compile(result: &CheckResult, options: &BuildOptions) -> Result<BuildArti
         command.arg("-o").arg(&executable);
         execute(&mut command)?;
     }
-    if staging.is_some() {
-        io(fs::rename(&executable, &output))?;
-    } else {
-        io(fs::copy(&executable, &output))?;
-        io(fs::remove_file(&executable))?;
-    }
+    io(fs::rename(&executable, &output))?;
     work.retain = true;
     Ok(BuildArtifact {
+        format_version: 2,
         path: output,
         target: options.target,
-        llvm_ir: Some(ir_path),
-        generated_c: Some(c_path),
+        llvm_ir: ir_path,
     })
 }
 
-fn runtime_source(desktop: bool, ui: bool, families: &str) -> String {
-    let flags = if desktop {
-        "#define PEAR_DESKTOP 1\n"
-    } else {
-        ""
-    };
-    let ui = if ui { "#define PEAR_UI 1\n" } else { "" };
-    format!(
-        "{flags}{ui}#define PEAR_FAMILIES ({families})\n#include {}\n",
-        lower::quoted(&runtime_dir().join("pear_runtime.c").to_string_lossy())
-    )
+fn runtime_flags(desktop: bool, ui: bool, tasks: bool, families: &str) -> Vec<String> {
+    let mut flags = vec![format!("-DPEAR_FAMILIES=({families})")];
+    for (enabled, name) in [
+        (desktop, "PEAR_DESKTOP"),
+        (ui, "PEAR_UI"),
+        (tasks, "PEAR_ASYNC"),
+    ] {
+        if enabled {
+            flags.push(format!("-D{name}=1"));
+        }
+    }
+    flags
 }
 
 /// Execute native code with LLVM ORC. Arguments exclude the program name.

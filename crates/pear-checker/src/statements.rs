@@ -5,6 +5,7 @@ use ownership::Loan;
 pub(crate) struct BlockResult {
     pub ty: Type,
     pub falls_through: bool,
+    pub task: Option<u64>,
 }
 
 impl Checker {
@@ -87,7 +88,7 @@ impl Checker {
                 self.expect(&expected, &actual, default);
             }
         }
-        let outcome = self.check_block(body, false, true);
+        let outcome = self.check_statements(&body.statements, &body.span, false, true, Some(0));
         if outcome.falls_through {
             if let Some(Stmt {
                 kind: StmtKind::Expression(expression),
@@ -178,7 +179,7 @@ impl Checker {
         scoped: bool,
         use_tail: bool,
     ) -> BlockResult {
-        self.check_statements(&block.statements, &block.span, scoped, use_tail)
+        self.check_statements(&block.statements, &block.span, scoped, use_tail, None)
     }
 
     pub(crate) fn check_statements(
@@ -187,6 +188,7 @@ impl Checker {
         span: &Span,
         scoped: bool,
         use_tail: bool,
+        group: Option<usize>,
     ) -> BlockResult {
         if scoped {
             self.environment.scopes.push(BTreeMap::new());
@@ -194,6 +196,7 @@ impl Checker {
         let mut outcome = BlockResult {
             ty: Type::Unit,
             falls_through: true,
+            task: None,
         };
         for (index, statement) in statements.iter().enumerate() {
             if !outcome.falls_through {
@@ -217,16 +220,19 @@ impl Checker {
                 self.environment.loans.retain(|loan| loan.task.is_some());
             }
         }
-        if outcome.falls_through && !self.environment.pending_assertions.is_empty() {
+        if outcome.falls_through
+            && let Some(depth) = group
+        {
+            if use_tail && self.returns_error(&outcome.ty) {
+                self.environment.unobserved.clear();
+            }
+            self.join_groups(depth);
+        }
+        if outcome.falls_through && !self.environment.pending_results.is_empty() {
             for binding in self.environment.scopes.last().unwrap().values() {
-                if let Some(span) = self
-                    .environment
-                    .pending_assertions
-                    .remove(&binding.identity)
+                if let Some(diagnostic) = self.environment.pending_results.remove(&binding.identity)
                 {
-                    self.result
-                        .diagnostics
-                        .push(Self::assertion_diagnostic(&span));
+                    self.result.diagnostics.push(diagnostic);
                 }
             }
         }
@@ -254,8 +260,8 @@ impl Checker {
         let mut drops = self.local_destructors(depth, returned);
         drops.extend(self.unfinished_owners[owner_depth..].iter().cloned());
         if depth == 0 {
-            // An unfinished call cannot use its arguments after the function exits.
-            self.environment.loans.retain(|loan| loan.task.is_some());
+            // Group cleanup precedes owner cleanup, also on a `try` error edge.
+            self.environment.loans.clear();
         }
         self.check_drop(drops, span);
     }
@@ -278,48 +284,64 @@ impl Checker {
             .collect()
     }
 
-    fn end_scope(&mut self, span: &Span) {
+    pub(crate) fn end_scope(&mut self, span: &Span) {
         let owners = self
             .environment
             .scopes
             .last()
             .into_iter()
-            .flat_map(|scope| scope.values())
-            .filter(|binding| !binding.borrowed && binding.place.root == binding.identity)
-            .map(|binding| (binding.place.root, &binding.ty))
+            .flat_map(|scope| scope.iter())
+            .filter(|(_, binding)| !binding.borrowed && binding.place.root == binding.identity)
+            .map(|(name, binding)| (binding.place.root, (name, binding)))
             .collect::<BTreeMap<_, _>>();
-        if self.environment.loans.iter().any(|loan| {
-            loan.task.is_some()
-                && loan.mode != Ownership::Take
-                && owners
-                    .get(&loan.place.root)
-                    .is_some_and(|ty| loan.mode == Ownership::Mut || self.linear_type(ty))
-        }) {
-            self.error("P203", "A task borrow outlives the owner's lexical scope. Await the task before this block ends.", span);
+        for loan in &self.environment.loans {
+            let (Some(task), Some((name, owner))) = (loan.task, owners.get(&loan.place.root))
+            else {
+                continue;
+            };
+            if loan.mode == Ownership::Take
+                || (loan.mode == Ownership::Ref && !self.linear_type(&owner.ty))
+            {
+                continue;
+            }
+            if let Some(site) = self.async_sites.get(&task) {
+                let position = owner.declaration.unwrap_or(span.start);
+                let message = format!(
+                    "This task can outlive `{name}` declared at {}:{}. Await it before this block ends or use a shorter `scope`.",
+                    position.line, position.column,
+                );
+                self.error("P203", message, &site.clone());
+            } else {
+                self.error("P203", "A task borrow outlives the owner's lexical scope. Await the task before this block ends.", span);
+            }
+            break;
         }
         self.environment.pop();
     }
 
-    fn assertion_diagnostic(span: &Span) -> Diagnostic {
-        Diagnostic::error(
-            "P302",
-            "Do not discard an assertion result. Use `try`, return it, or handle it with `match`.",
-            span.clone(),
-        )
-    }
-
-    pub(crate) fn discarded_assertion(&mut self, span: &Span) {
-        if self.emit {
-            self.result
-                .diagnostics
-                .push(Self::assertion_diagnostic(span));
+    pub(crate) fn result_obligation(&self, value: &Expr, ty: &Type) -> Option<Diagnostic> {
+        if !self.emit {
+            return None;
         }
+        let subject = if assertion_result(ty) {
+            "an assertion result"
+        } else if self.awaited_results.contains(&value.id) {
+            "an awaited result"
+        } else {
+            return None;
+        };
+        Some(Diagnostic::error(
+            "P302",
+            format!("Do not discard {subject}. Use `try`, return it, or handle it with `match`."),
+            value.span.clone(),
+        ))
     }
 
     fn statement(&mut self, statement: &Stmt, use_value: bool) -> BlockResult {
         let mut result = BlockResult {
             ty: Type::Unit,
             falls_through: true,
+            task: None,
         };
         if (self.context.is_some() || self.environment.scopes.len() > 1)
             && matches!(
@@ -348,6 +370,9 @@ impl Checker {
                 } else {
                     self.expression(expression)
                 };
+                if use_value && matches!(result.ty, Type::Task(_)) {
+                    result.task = self.task_identity(expression);
+                }
             }
             StmtKind::Binding {
                 pattern,
@@ -356,21 +381,19 @@ impl Checker {
                 mutable,
             } => {
                 let mut ty = self.result_expression(value);
-                let assertion = self.emit && assertion_result(&ty);
+                let obligation = self.result_obligation(value, &ty);
                 if let Some(annotation) = annotation {
                     let expected = self.resolve_type(annotation);
                     self.expect(&expected, &ty, value);
                     ty = expected;
                 }
                 self.bind_pattern(pattern, &ty, *mutable, Some(value));
-                if assertion {
+                if let Some(diagnostic) = obligation {
                     if let PatternKind::Name(name) = &pattern.kind {
                         let id = self.environment.get(name).unwrap().identity;
-                        self.environment
-                            .pending_assertions
-                            .insert(id, value.span.clone());
+                        self.environment.pending_results.insert(id, diagnostic);
                     } else {
-                        self.discarded_assertion(&value.span);
+                        self.result.diagnostics.push(diagnostic);
                     }
                 }
             }
@@ -390,6 +413,10 @@ impl Checker {
                 if let Some(expression) = expression {
                     let ty = self.result_expression(expression);
                     self.check_return(expression, &ty);
+                    // A definite body error wins over every child error.
+                    if self.returns_error(&ty) {
+                        self.environment.unobserved.clear();
+                    }
                 } else if self
                     .context
                     .as_ref()
@@ -397,9 +424,10 @@ impl Checker {
                 {
                     self.error("P101", "Return needs a value.", &statement.span);
                 }
-                for span in std::mem::take(&mut self.environment.pending_assertions).values() {
-                    self.discarded_assertion(span);
-                }
+                self.result
+                    .diagnostics
+                    .extend(std::mem::take(&mut self.environment.pending_results).into_values());
+                self.join_groups(0);
                 if self.has_capturing_destructors {
                     self.drop_on_exit(0, 0, expression.as_ref(), &statement.span);
                 }
@@ -411,7 +439,7 @@ impl Checker {
                 then_block,
                 else_block,
             } => {
-                result = self.branch(condition, then_block, else_block.as_ref(), false);
+                result = self.branch(condition, then_block, else_block.as_ref(), None);
                 if result.falls_through {
                     result.ty = Type::Unit;
                 }
@@ -473,6 +501,9 @@ impl Checker {
                         &statement.span,
                     );
                 }
+                if let Some(frame) = self.loop_frames.last() {
+                    self.join_groups(frame.scope_depth + 1);
+                }
                 if self.has_capturing_destructors
                     && let Some(frame) = self.loop_frames.last()
                 {
@@ -506,20 +537,11 @@ impl Checker {
                 self.provided_effects = previous;
             }
             StmtKind::Scope(body) => {
-                let group = self.identity();
+                let group = self.environment.scopes.len() + 1;
                 self.task_scopes.push(group);
-                self.environment.scopes.push(BTreeMap::new());
-                result = self.check_block(body, false, false);
+                result =
+                    self.check_statements(&body.statements, &body.span, true, false, Some(group));
                 self.task_scopes.pop();
-                self.environment.loans.retain(|loan| {
-                    loan.task
-                        .and_then(|task| self.task_groups.get(&task).copied())
-                        != Some(group)
-                });
-                self.end_scope(&body.span);
-                if contains_task(&result.ty) {
-                    self.error("P206", "A task handle cannot escape its scope.", &body.span);
-                }
                 result.ty = Type::Unit;
             }
             StmtKind::ValuePrototype { name, value, .. } => {
@@ -586,6 +608,7 @@ impl Checker {
                     );
                 }
                 let mut binding = self.make_binding(ty.clone(), mutable);
+                binding.declaration = Some(pattern.span.start);
                 if self.context.is_none() && self.environment.scopes.len() <= 1 {
                     binding.global = Some(format!("{}.{}", self.module, name));
                 }
@@ -676,8 +699,9 @@ impl Checker {
         condition: &Expr,
         then_block: &Block,
         else_block: Option<&Block>,
-        use_tail: bool,
+        expression: Option<NodeId>,
     ) -> BlockResult {
+        let use_tail = expression.is_some();
         let ty = self.expression(condition);
         self.expect(&Type::Bool, &ty, condition);
         let before = self.environment.clone();
@@ -700,21 +724,31 @@ impl Checker {
             .unwrap_or(BlockResult {
                 ty: Type::Unit,
                 falls_through: true,
+                task: None,
             });
         let after_b = self.environment.clone();
         self.environment = before;
         let mut branches = vec![];
+        let mut handles = vec![];
         if a.falls_through {
             branches.push(after_a);
+            handles.push(a.task);
         }
         if b.falls_through {
             branches.push(after_b);
+            handles.push(b.task);
+        }
+        let ty = self.join_types(&a.ty, &b.ty, &condition.span);
+        if let Some(id) = expression
+            && matches!(ty, Type::Task(_))
+        {
+            self.record_task_choice(id.0, &branches, &handles);
         }
         self.environment.join(&branches);
-        let ty = self.join_types(&a.ty, &b.ty, &condition.span);
         BlockResult {
             ty,
             falls_through: a.falls_through || b.falls_through,
+            task: None,
         }
     }
 
@@ -726,6 +760,12 @@ impl Checker {
         condition: Option<&Expr>,
     ) {
         let first_row_use = self.view_calls.row_uses.len();
+        // The next iteration evaluates the condition before it enters the body.
+        self.loop_frames.push(LoopFrame {
+            scope_depth: self.environment.scopes.len() + 1,
+            owner_depth: self.unfinished_owners.len(),
+            ..LoopFrame::default()
+        });
         if let Some(condition) = condition {
             let ty = self.expression(condition);
             self.expect(&Type::Bool, &ty, condition);
@@ -733,11 +773,6 @@ impl Checker {
         let before = self.environment.clone();
         self.loop_depth += 1;
         self.environment.scopes.push(BTreeMap::new());
-        self.loop_frames.push(LoopFrame {
-            scope_depth: self.environment.scopes.len(),
-            owner_depth: self.unfinished_owners.len(),
-            ..LoopFrame::default()
-        });
         if let Some((pattern, ty)) = binding {
             self.bind_pattern(pattern, ty, false, None);
         }
@@ -755,16 +790,33 @@ impl Checker {
             if before.row_changes.is_some() {
                 views::check_row_back_edge(self, first_row_use, &continuing);
             }
+            if let Some(site) = continuing
+                .iter()
+                .flat_map(|edge| &edge.loans)
+                .find_map(|loan| {
+                    let site = self.async_sites.get(&loan.task?)?;
+                    if loan.mode == Ownership::Take || before.loans.contains(loan) {
+                        return None;
+                    }
+                    frame
+                        .writes
+                        .iter()
+                        .any(|write| write.overlaps(&loan.place))
+                        .then_some(site)
+                })
+            {
+                self.error("P204", "The next iteration can change this value while the task still borrows it. Await the task or use a `scope` inside the loop.", &site.clone());
+            }
             for edge in &continuing {
-                for (id, span) in &edge.pending_assertions {
-                    if !before.pending_assertions.contains_key(id)
+                for (id, diagnostic) in &edge.pending_results {
+                    if !before.pending_results.contains_key(id)
                         && before
                             .scopes
                             .iter()
                             .flat_map(|s| s.values())
                             .any(|b| b.identity == *id)
                     {
-                        self.discarded_assertion(span);
+                        self.result.diagnostics.push(diagnostic.clone());
                     }
                 }
             }
@@ -801,7 +853,9 @@ impl Checker {
         let mut exits = vec![before.clone()];
         if count.is_some_and(|n| n > 0) {
             // Keep the existing conservative ownership edge, but the body runs at least once.
-            exits[0].pending_assertions.clear();
+            exits[0].pending_results.clear();
+            exits[0].unobserved.clear();
+            exits[0].loans.retain(|loan| loan.task.is_none());
         }
         exits.extend(frame.breaks);
         exits.extend(continuing);
@@ -812,11 +866,11 @@ impl Checker {
             .map(|binding| binding.identity)
             .collect::<BTreeSet<_>>();
         for edge in &mut exits {
-            edge.pending_assertions.retain(|id, span| {
+            edge.pending_results.retain(|id, diagnostic| {
                 if visible.contains(id) {
                     return true;
                 }
-                self.discarded_assertion(span);
+                self.result.diagnostics.push(diagnostic.clone());
                 false
             });
             edge.scopes.truncate(before.scopes.len());
@@ -871,23 +925,20 @@ impl Checker {
             return;
         };
         if self.emit
-            && let Some(previous) = self
-                .environment
-                .pending_assertions
-                .remove(&binding.identity)
+            && let Some(previous) = self.environment.pending_results.remove(&binding.identity)
         {
-            self.discarded_assertion(&previous);
+            self.result.diagnostics.push(previous);
         }
-        if self.emit && assertion_result(actual) {
+        if let Some(diagnostic) = self.result_obligation(value, actual) {
             if matches!(target.kind, ExprKind::Name(_))
                 && place.projections.is_empty()
                 && (binding.global.is_none() || self.context.is_none())
             {
                 self.environment
-                    .pending_assertions
-                    .insert(binding.identity, value.span.clone());
+                    .pending_results
+                    .insert(binding.identity, diagnostic);
             } else {
-                self.discarded_assertion(&value.span);
+                self.result.diagnostics.push(diagnostic);
             }
         }
         if let ExprKind::Name(_) = target.kind
@@ -938,7 +989,7 @@ impl Checker {
                 &value.span,
             );
         }
-        if contains_task(actual) {
+        if self.carries_task(actual) {
             self.error(
                 "P206",
                 "A task handle cannot be assigned outside its declaring scope.",
@@ -996,6 +1047,13 @@ impl Checker {
         }
     }
 
+    fn returns_error(&self, actual: &Type) -> bool {
+        matches!(actual, Type::Result(ok, _) if **ok == Type::Never)
+            && self.context.as_ref().is_some_and(|context| {
+                !matches!(context.signature.returns, Type::Result(..) | Type::Unknown)
+            })
+    }
+
     pub(crate) fn check_return(&mut self, expression: &Expr, actual: &Type) {
         if self.has_local_captures(actual) {
             self.error(
@@ -1004,7 +1062,7 @@ impl Checker {
                 &expression.span,
             );
         }
-        if contains_task(actual)
+        if self.carries_task(actual)
             && !self
                 .context
                 .as_ref()
@@ -1012,9 +1070,10 @@ impl Checker {
         {
             self.error(
                 "P206",
-                "A task handle cannot escape its task group.",
+                "A task handle cannot escape its task group. Use `scope` to wait for the task before returning.",
                 &expression.span,
             );
+            return;
         }
         if let Some((_, binding)) = self.place(expression) {
             if binding.borrowed && !self.is_copy(actual) || !binding.captures.is_empty() {
@@ -1081,7 +1140,8 @@ impl Checker {
             return;
         }
         let before = self.environment.clone();
-        self.environment.pending_assertions.clear();
+        self.environment.pending_results.clear();
+        self.environment.unobserved.clear();
         self.environment.moved.clear();
         self.environment.definitely_moved.clear();
         self.environment.loans.clear();
@@ -1155,9 +1215,10 @@ impl Checker {
             receiver.permission = Ownership::Mut;
             self.environment.insert("self".into(), receiver);
             if let Some(body) = &constructor.body {
-                self.check_block(body, true, false);
+                self.check_statements(&body.statements, &body.span, true, false, Some(0));
             }
         }
+        self.join_groups(0);
         if let Some(destructor) = &class.destructor
             && (!destructor.parameters.is_empty()
                 || destructor

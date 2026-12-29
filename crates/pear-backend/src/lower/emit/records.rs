@@ -1,69 +1,5 @@
-//! Small records use the same checked, tagged fields as scalar locals.
-//! The public entry still takes and returns ordinary PearValue owners.
 use super::*;
 use crate::lower::analysis::{Node, walk_block};
-use crate::lower::facts::RecordLayout;
-
-// Each function compiles separately, but the saved C also combines all functions.
-pub(super) const DECLARATIONS: &str = "\
-#ifndef PEAR_RECORDS
-#define PEAR_RECORDS
-typedef struct PearRecord1 { PearScalar fields[1]; int frozen; } PearRecord1;
-typedef struct PearRecord2 { PearScalar fields[2]; int frozen; } PearRecord2;
-typedef struct PearRecord3 { PearScalar fields[3]; int frozen; } PearRecord3;
-typedef struct PearRecord4 { PearScalar fields[4]; int frozen; } PearRecord4;
-#endif
-";
-
-impl Storage {
-    pub(super) fn c_type(&self) -> String {
-        match self {
-            Self::Boxed => "PearValue *".into(),
-            Self::Scalar => "PearScalar ".into(),
-            Self::Record(layout) => layout.c_type(),
-        }
-    }
-}
-
-impl RecordLayout {
-    fn c_type(&self) -> String {
-        format!("PearRecord{} ", self.fields.len())
-    }
-
-    fn metadata(&self) -> String {
-        let fields = self.fields.iter().map(|f| quoted(f)).collect::<Vec<_>>();
-        format!(
-            "{},{},(const char *[]){{{}}}",
-            quoted(&self.name),
-            fields.len(),
-            fields.join(",")
-        )
-    }
-
-    pub(super) fn boxed(&self, value: &str) -> String {
-        format!(
-            "pear_box_fields(ctx,{},{value}.fields,{value}.frozen)",
-            self.metadata()
-        )
-    }
-
-    pub(super) fn unbox(&self, target: &str, value: &str) -> String {
-        format!(
-            "{target}.frozen=pear_unbox_fields(ctx,{value},{},{target}.fields);",
-            self.metadata()
-        )
-    }
-
-    fn position(&self, name: &str) -> Result<usize> {
-        self.fields
-            .iter()
-            .position(|f| f == name)
-            .ok_or_else(|| error(format!("missing checked field {}.{name}", self.name)))
-    }
-}
-
-/// Keep a local list on the stack only when all reads use its length or
-/// elements directly. A capture, alias, or unknown call needs the normal owner.
 pub(super) fn list_escapes(catalog: &Catalog<'_>, body: &Block) -> BTreeSet<String> {
     let mut direct = BTreeSet::new();
     let mut escaped = BTreeSet::new();
@@ -96,7 +32,7 @@ pub(super) fn list_escapes(catalog: &Catalog<'_>, body: &Block) -> BTreeSet<Stri
             {
                 escaped.insert(name.clone());
             }
-            ExprKind::Lambda { .. } | ExprKind::Spawn(_) => {
+            ExprKind::Lambda { .. } | ExprKind::Async(_) | ExprKind::Spawn(_) => {
                 free_expr(expression, &BTreeSet::new(), &mut escaped)
             }
             _ => {}
@@ -106,55 +42,81 @@ pub(super) fn list_escapes(catalog: &Catalog<'_>, body: &Block) -> BTreeSet<Stri
     escaped
 }
 
-impl Emitter<'_, '_> {
-    // A boxed struct is still a value. It must outlive replacement of its
-    // source (including a class field or list item) without borrowing it.
-    pub(super) fn struct_copy(&mut self, expression: &Expr) -> Result<Value> {
-        let value = self.expr(expression)?;
-        if self
-            .catalog
-            .checked
-            .types
-            .get(&expression.id)
-            .is_some_and(|t| self.catalog.is_struct(t))
-            && (is_place(expression)
-                || matches!(&expression.kind, ExprKind::Unary { operator, .. } if operator == "ref" || operator == "mut"))
-        {
-            return Ok(self.owned(format!("pear_clone(ctx,{})", value.code)));
+impl Graph {
+    pub(super) fn omitted(&mut self, storage: &Storage) -> Arg {
+        match storage {
+            Storage::Scalar => Arg::Scalar(-2, 0),
+            Storage::Record(_) => {
+                let slot = self.saved(Zero(storage.ty()));
+                self.insert(slot, Arg::Scalar(-2, 0), &[0, 0]);
+                S(slot)
+            }
+            Storage::Boxed => Null,
         }
-        Ok(value)
     }
-
-    pub(super) fn record_variable(&mut self, layout: &Layout) -> String {
-        let name = self.fresh("record");
-        writeln!(self.declarations, "{}{name};", layout.c_type()).unwrap();
-        name
+    pub(super) fn box_scalar(&mut self, value: Arg) -> Arg {
+        let address = self.address(value);
+        self.ptr("pear_ir_box", vec![address])
     }
+    pub(super) fn box_record(&mut self, record: Arg, layout: &Layout) -> Arg {
+        let frozen = self.extract(Ty::Int, record.clone(), &[1]);
+        let ptr = self.address(record);
+        let names = self.names(&layout.fields);
+        self.ptr(
+            "pear_box_fields",
+            vec![
+                CTX,
+                Str(layout.name.clone()),
+                Size(layout.fields.len()),
+                names,
+                ptr,
+                frozen,
+            ],
+        )
+    }
+    pub(super) fn unbox_record(&mut self, value: Arg, layout: &Layout) -> Arg {
+        let n = layout.fields.len();
+        let record = self.saved(Zero(Ty::Record(n)));
+        let names = self.names(&layout.fields);
+        let frozen = self.int(
+            "pear_unbox_fields",
+            vec![
+                CTX,
+                value,
+                Str(layout.name.clone()),
+                Size(n),
+                names,
+                Addr(record),
+            ],
+        );
+        self.insert(record, frozen, &[1]);
+        S(record)
+    }
+}
 
-    fn local_value(&self, expression: &Expr) -> Option<&Value> {
-        if !matches!(expression.kind, ExprKind::Name(_)) {
+impl Emitter<'_, '_> {
+    pub(super) fn local(&self, expr: &Expr) -> Option<&Value> {
+        if !matches!(expr.kind, ExprKind::Name(_)) {
             return None;
         }
-        let symbol = self.catalog.checked.symbols.get(&expression.id)?;
+        let symbol = self.catalog.checked.symbols.get(&expr.id)?;
         Some(&self.locals.get(symbol)?.value)
     }
-
-    pub(super) fn raw_record(&self, expression: &Expr) -> Option<(String, Layout)> {
-        let value = self.local_value(expression)?;
+    pub(super) fn raw_record(&self, expr: &Expr) -> Option<(Arg, Layout)> {
+        let value = self.local(expr)?;
         let Owner::Record(layout) = &value.owner else {
             return None;
         };
         Some((value.code.clone(), layout.clone()))
     }
-
-    pub(super) fn record_field(&mut self, expression: &Expr) -> Result<Option<Scalar>> {
-        let (source, position) = match &expression.kind {
+    pub(super) fn record_field(&mut self, expr: &Expr) -> Result<Option<Arg>> {
+        let (source, layout, field) = match &expr.kind {
             ExprKind::Name(_) => {
-                let Some(name) = self
+                let Some(field) = self
                     .catalog
                     .checked
                     .symbols
-                    .get(&expression.id)
+                    .get(&expr.id)
                     .and_then(|s| s.strip_prefix("self."))
                 else {
                     return Ok(None);
@@ -162,172 +124,130 @@ impl Emitter<'_, '_> {
                 let Some(Local {
                     value:
                         Value {
-                            owner: Owner::Record(layout),
                             code,
+                            owner: Owner::Record(layout),
                         },
                     ..
                 }) = self.locals.get("self")
                 else {
                     return Ok(None);
                 };
-                (code.clone(), layout.position(name)?)
+                (code.clone(), layout.clone(), field)
             }
             ExprKind::Member { value, name } => {
                 let Some(layout) = self.catalog.record_expression(value) else {
                     return Ok(None);
                 };
-                let Some(position) = layout.fields.iter().position(|f| f == name) else {
-                    return Ok(None);
-                };
-                if is_place(value) && self.raw_record(value).is_none() && !self.record_index(value)
+                if !layout.fields.contains(name)
+                    || (is_place(value)
+                        && self.raw_record(value).is_none()
+                        && !self.record_index(value))
                 {
                     return Ok(None);
                 }
-                (self.record(value, &layout)?, position)
+                (self.record(value, &layout)?, layout, name.as_str())
             }
             _ => return Ok(None),
         };
-        Ok(Some(Scalar {
-            code: format!("{source}.fields[{position}]"),
-            ready: true,
-        }))
+        let pos = layout
+            .fields
+            .iter()
+            .position(|f| f == field)
+            .ok_or_else(|| error(format!("missing record field {field}")))?;
+        Ok(Some(self.extract(Ty::Scalar, source, &[0, pos as u32])))
     }
-
-    /// Evaluate a record once. An indirect call or an ordinary boxed place
-    /// crosses back into direct storage here, without moving its owner.
-    pub(super) fn record(&mut self, expression: &Expr, layout: &Layout) -> Result<String> {
-        if let Some((code, _)) = self.raw_record(expression) {
-            return Ok(code);
+    pub(super) fn record(&mut self, expr: &Expr, layout: &Layout) -> Result<Arg> {
+        if let Some((v, _)) = self.raw_record(expr) {
+            return Ok(v);
         }
-        let value = match &expression.kind {
+        let ty = Ty::Record(layout.fields.len());
+        let value = match &expr.kind {
+            ExprKind::With { value, fields } => {
+                let source = self.record(value, layout)?;
+                let slot = self.saved(source);
+                self.insert(slot, Int(0), &[1]);
+                for i in 0..layout.fields.len() {
+                    self.insert(slot, Int(0), &[0, i as u32, 1]);
+                }
+                for (name, value) in fields {
+                    let pos = layout
+                        .fields
+                        .iter()
+                        .position(|f| f == name)
+                        .ok_or_else(|| error("invalid record field"))?;
+                    let value = self.scalar(value)?;
+                    self.insert(slot, value, &[0, pos as u32]);
+                }
+                return Ok(S(slot));
+            }
+            ExprKind::Index { value, index } if self.record_index(expr) => {
+                let (items, _, n) = self.records(value)?.unwrap();
+                let index = self.scalar_number(index, false)?;
+                let valid = self.binary(Bin::Lt, index.clone(), Wide(n as u64));
+                let ok = self.unless(valid);
+                self.fail("index out of bounds");
+                self.start(ok);
+                return Ok(self.load(ty, items, index));
+            }
             ExprKind::Call {
                 callee, arguments, ..
             } => {
-                let ty = self.catalog.checked.types.get(&expression.id).cloned();
-                match self.call(callee, arguments, false, ty)? {
-                    Called::Record(code, _) => return Ok(code),
+                let result = self.catalog.checked.types.get(&expr.id).cloned();
+                match self.call(callee, arguments, Start::Sync, result)? {
+                    Called::Record(v, _) => return Ok(v),
                     other => self.called(other),
                 }
             }
-            ExprKind::With { value, fields } => {
-                let source = self.record(value, layout)?;
-                let result = self.record_variable(layout);
-                self.line(format!("{result}={source};{result}.frozen=0;"));
-                for index in 0..layout.fields.len() {
-                    self.line(format!("{result}.fields[{index}].frozen=0;"));
-                }
-                for (name, replacement) in fields {
-                    let position = layout.position(name)?;
-                    let value = self.scalar(replacement)?;
-                    self.store_scalar(&format!("{result}.fields[{position}]"), &value);
-                }
-                return Ok(result);
+            ExprKind::If { .. } | ExprKind::Match { .. } => {
+                let result = self.saved(Zero(ty));
+                self.branches(expr, &Tail::Record(result, layout.clone()))?;
+                return Ok(S(result));
             }
-            ExprKind::Index { value, index } if self.record_index(expression) => {
-                let (items, _, count) = self.records(value)?.unwrap();
-                let position = self.fresh("position");
-                let index = self.scalar(index)?;
-                writeln!(self.declarations, "uint64_t {position};").unwrap();
-                self.line(format!(
-                    "{position}=pear_scalar_to_nat(ctx,{});",
-                    index.code
-                ));
-                self.guard();
-                self.line(format!("if({position}>={count}){{pear_fail(ctx,\"index out of bounds\");goto pear_exit;}}"));
-                return Ok(format!("{items}[{position}]"));
-            }
-            ExprKind::If {
-                condition,
-                then_block,
-                else_block: Some(other),
-            } => {
-                let result = self.record_variable(layout);
-                let tail = Tail::Record(result.clone(), layout.clone());
-                let condition = self.condition(condition)?;
-                self.line(format!("if({condition}){{"));
-                self.run_block(then_block, None, None, &tail)?;
-                self.line("}else{");
-                self.run_block(other, None, None, &tail)?;
-                self.line("}");
-                return Ok(result);
-            }
-            ExprKind::Match { value, arms } => {
-                let result = self.record_variable(layout);
-                self.match_arms(value, arms, &Tail::Record(result.clone(), layout.clone()))?;
-                return Ok(result);
-            }
-            _ => self.expr(expression)?,
+            _ => self.expr(expr)?,
         };
-        let result = self.record_variable(layout);
-        self.line(layout.unbox(&result, &value.code));
+        let result = self.unbox_record(value.code, layout);
         self.guard();
         Ok(result)
     }
-
-    pub(super) fn bind_record(&mut self, name: &str, code: &str, layout: Layout) {
-        if self.boxed.contains(name) {
-            let value = self.owned(layout.boxed(code));
-            self.bind_name(name, value);
-        } else {
-            let local = self.record_variable(&layout);
-            self.line(format!("{local}={code};"));
-            self.bind_name(
-                name,
-                Value {
-                    code: local,
-                    owner: Owner::Record(layout),
-                },
-            );
-        }
-    }
-
-    fn literal_layout(&self, expression: &Expr) -> Option<Layout> {
-        let ExprKind::List(items) = &expression.kind else {
+    fn literal_layout(&self, expr: &Expr) -> Option<Layout> {
+        let ExprKind::List(items) = &expr.kind else {
             return None;
         };
-        let Type::Named(name, args) = self.catalog.checked.types.get(&expression.id)? else {
+        let Type::Named(name, args) = self.catalog.checked.types.get(&expr.id)? else {
             return None;
         };
-        let [item] = args.as_slice() else {
-            return None;
-        };
-        let layout = self.catalog.layout(item)?;
-        // Bound stack use; larger or escaping lists use the normal runtime.
+        let layout = self.catalog.layout(args.first()?)?;
         (name == "List" && layout.is_struct && items.len() <= 64).then_some(layout)
     }
-
-    pub(super) fn record_index(&self, expression: &Expr) -> bool {
-        matches!(&expression.kind, ExprKind::Index { value, .. }
-            if matches!(self.local_value(value).map(|v| &v.owner), Some(Owner::Records(..)))
-                || self.literal_layout(value).is_some())
+    pub(super) fn record_index(&self, expr: &Expr) -> bool {
+        matches!(&expr.kind,ExprKind::Index{value,..} if matches!(self.local(value).map(|v|&v.owner),Some(Owner::Records(..)))||self.literal_layout(value).is_some())
     }
-
-    pub(super) fn records(&mut self, expression: &Expr) -> Result<Option<(String, Layout, usize)>> {
+    pub(super) fn records(&mut self, expr: &Expr) -> Result<Option<(Arg, Layout, usize)>> {
         if let Some(Value {
             code,
-            owner: Owner::Records(layout, count),
-        }) = self.local_value(expression)
+            owner: Owner::Records(layout, n),
+        }) = self.local(expr)
         {
-            return Ok(Some((code.clone(), layout.clone(), *count)));
+            return Ok(Some((code.clone(), layout.clone(), *n)));
         }
-        let Some(layout) = self.literal_layout(expression) else {
+        let Some(layout) = self.literal_layout(expr) else {
             return Ok(None);
         };
-        let ExprKind::List(items) = &expression.kind else {
+        let ExprKind::List(items) = &expr.kind else {
             unreachable!()
         };
-        let array = self.fresh("records");
-        writeln!(
-            self.declarations,
-            "{}{array}[{}];",
-            layout.c_type(),
-            items.len().max(1)
-        )
-        .unwrap();
-        for (index, item) in items.iter().enumerate() {
+        let array = self.saved(Zero(Ty::Array(
+            Tuple::Record(layout.fields.len()),
+            items.len().max(1),
+        )));
+        for (i, item) in items.iter().enumerate() {
             let value = self.record(item, &layout)?;
-            self.line(format!("{array}[{index}]={value};"));
+            self.op(Op::Store {
+                ptr: Addr(array),
+                index: Size(i),
+                value,
+            });
         }
-        Ok(Some((array, layout, items.len())))
+        Ok(Some((Addr(array), layout, items.len())))
     }
 }

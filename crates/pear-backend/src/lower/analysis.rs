@@ -8,9 +8,50 @@ pub(super) enum Node<'a> {
 
 type Visitor<'v> = dyn FnMut(Node<'_>, bool) + 'v;
 
+impl Definition {
+    pub(super) fn block(&self) -> Option<&Block> {
+        match &self.body {
+            Body::Function(f) | Body::Lambda(f, _) => f.body.as_ref(),
+            Body::Constructor(c) => c.constructor.as_ref().and_then(|f| f.body.as_ref()),
+            Body::Script(b, _) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// A lambda is a separate definition with its own return ABI and groups.
+    pub(super) fn walk(&self, visit: &mut Visitor<'_>) {
+        for default in self.parameters.iter().filter_map(|p| p.default.as_ref()) {
+            walk_expression(default, visit);
+        }
+        if let Body::Constructor(class) = &self.body {
+            for default in class.fields.iter().filter_map(|f| f.default.as_ref()) {
+                walk_expression(default, visit);
+            }
+        }
+        if let Some(block) = self.block() {
+            walk_local_block(block, false, visit);
+        }
+    }
+}
+
 /// Visits a block in source order. `nested` is true inside a block that belongs
 /// to a larger expression, where an operand may already have been evaluated.
 pub(super) fn walk_block(block: &Block, nested: bool, visit: &mut Visitor<'_>) {
+    walk_local_block(block, nested, &mut |node, nested| {
+        if let Node::Expression(Expr {
+            kind: ExprKind::Lambda { body, .. },
+            ..
+        }) = node
+        {
+            visit(node, nested);
+            walk_block(body, true, visit);
+        } else {
+            visit(node, nested);
+        }
+    });
+}
+
+fn walk_local_block(block: &Block, nested: bool, visit: &mut Visitor<'_>) {
     for statement in &block.statements {
         visit(Node::Statement(statement), nested);
         match &statement.kind {
@@ -31,9 +72,9 @@ pub(super) fn walk_block(block: &Block, nested: bool, visit: &mut Visitor<'_>) {
                 else_block,
             } => {
                 walk_expression(condition, visit);
-                walk_block(then_block, nested, visit);
+                walk_local_block(then_block, nested, visit);
                 if let Some(block) = else_block {
-                    walk_block(block, nested, visit);
+                    walk_local_block(block, nested, visit);
                 }
             }
             StmtKind::Repeat { count, body }
@@ -42,17 +83,17 @@ pub(super) fn walk_block(block: &Block, nested: bool, visit: &mut Visitor<'_>) {
                 body,
             } => {
                 walk_expression(count, visit);
-                walk_block(body, nested, visit);
+                walk_local_block(body, nested, visit);
             }
             StmtKind::For { iterable, body, .. } => {
                 walk_expression(iterable, visit);
-                walk_block(body, nested, visit);
+                walk_local_block(body, nested, visit);
             }
             StmtKind::Provide { provider, body, .. } => {
                 walk_expression(provider, visit);
-                walk_block(body, nested, visit);
+                walk_local_block(body, nested, visit);
             }
-            StmtKind::Scope(body) => walk_block(body, nested, visit),
+            StmtKind::Scope(body) => walk_local_block(body, nested, visit),
             _ => {}
         }
     }
@@ -67,9 +108,9 @@ fn walk_branches(expression: &Expr, nested: bool, visit: &mut Visitor<'_>) {
             else_block,
         } => {
             walk_expression(condition, visit);
-            walk_block(then_block, nested, visit);
+            walk_local_block(then_block, nested, visit);
             if let Some(block) = else_block {
-                walk_block(block, nested, visit);
+                walk_local_block(block, nested, visit);
             }
         }
         ExprKind::Match { value, arms } => {
@@ -78,7 +119,7 @@ fn walk_branches(expression: &Expr, nested: bool, visit: &mut Visitor<'_>) {
                 if let Some(guard) = &arm.guard {
                     walk_expression(guard, visit);
                 }
-                walk_block(&arm.body, nested, visit);
+                walk_local_block(&arm.body, nested, visit);
             }
         }
         _ => {}
@@ -111,6 +152,7 @@ fn walk_expression(expression: &Expr, visit: &mut Visitor<'_>) {
         }
         ExprKind::Unary { operand, .. }
         | ExprKind::Try(operand)
+        | ExprKind::Async(operand)
         | ExprKind::Spawn(operand)
         | ExprKind::Await(operand)
         | ExprKind::Member { value: operand, .. } => walk_expression(operand, visit),
@@ -136,8 +178,8 @@ fn walk_expression(expression: &Expr, visit: &mut Visitor<'_>) {
                 walk_expression(value, visit);
             }
         }
-        ExprKind::Lambda { body, .. } => walk_block(body, true, visit),
-        ExprKind::Name(_)
+        ExprKind::Lambda { .. }
+        | ExprKind::Name(_)
         | ExprKind::Literal(_)
         | ExprKind::If { .. }
         | ExprKind::Match { .. }

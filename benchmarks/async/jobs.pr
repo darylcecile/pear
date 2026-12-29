@@ -1,0 +1,24 @@
+module jobs
+import std.cli.{read_line, CliError}
+import std.net as net
+
+export fn callback() -> Int {
+  7
+}
+
+// Tell the driver that this job runs. Then wait for one byte.
+export fn wait_on_socket(port: Nat) fails net.NetError {
+  var peer = try net.tcp_connect("127.0.0.1", port)
+  try net.tcp_send(mut peer, "r".bytes())
+  let signal = try net.tcp_receive(mut peer, 1)
+  if len(signal) != 1 {
+    return Err(net.NetError("The driver closed the connection early."))
+  }
+  try net.close(mut peer)
+}
+
+// Let the driver measure the process before the first job starts.
+export fn ready() fails CliError {
+  log("ready")
+  let signal = try read_line()
+}

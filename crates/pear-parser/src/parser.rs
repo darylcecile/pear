@@ -13,6 +13,7 @@ pub(crate) struct Layout {
     pub tight_after: BTreeSet<usize>,
     pub space_after: BTreeSet<usize>,
     pub view_keywords: BTreeSet<usize>,
+    pub async_keywords: BTreeSet<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1500,9 +1501,65 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    fn async_prefix(&self) -> bool {
+        let Some(next) = self.tokens.get(self.at + 1) else {
+            return false;
+        };
+        match next.kind {
+            Kind::Word => {
+                precedence(&next.text).is_none() && !matches!(next.text.as_str(), "as" | "with")
+            }
+            Kind::Number | Kind::String(_) | Kind::Slot => true,
+            Kind::Symbol if matches!(next.text.as_str(), "(" | "[") => {
+                next.span.start.offset > self.token().span.end.offset
+                    && self.async_receiver_call(next)
+            }
+            _ => false,
+        }
+    }
+
+    // `async (x)` and `async [T](x)` still call a function named async.
+    // A separate call after a grouped callee or receiver starts a task.
+    fn async_receiver_call(&self, open: &Token) -> bool {
+        let mut tokens = self.tokens[self.at + 2..].iter();
+        let mut depth = 1;
+        let mut receiver = open.text == "(";
+        while let Some(token) = tokens.next() {
+            match token.text.as_str() {
+                "(" if depth == 0 => return receiver,
+                "." if depth == 0 => {
+                    tokens.next();
+                    receiver = true;
+                }
+                "[" if depth == 0 => {
+                    depth = 1;
+                    receiver = true;
+                }
+                _ if depth == 0 => break,
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn prefix(&mut self, before_block: bool) -> Result<Expr> {
         let start = self.token().span.clone();
         let kind = match self.token().text.as_str() {
+            "async" if self.async_prefix() => {
+                self.bump();
+                if self.is("fn") {
+                    return Err(Diagnostic::error(
+                        "P002",
+                        "Put `async` before a call, not a function declaration. Use `async work()`.",
+                        start,
+                    ));
+                }
+                self.layout.async_keywords.insert(start.start.offset);
+                self.layout.space_after.insert(start.end.offset);
+                ExprKind::Async(Box::new(self.nested(|p| p.expression(9, before_block))?))
+            }
             "try" | "spawn" | "await" => {
                 let keyword = self.bump().text;
                 self.lines();

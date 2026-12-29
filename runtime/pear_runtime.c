@@ -10,6 +10,12 @@
 #endif
 #include "pear_runtime.h"
 #include "pear_scalar.h"
+#if defined(PEAR_ASYNC)
+#include "pear_scheduler.h"
+#if defined(__wasm__)
+#include <wasi/api.h>
+#endif
+#endif
 #include <errno.h>
 #include <float.h>
 #include <inttypes.h>
@@ -65,6 +71,8 @@ static void mutex_free(Mutex *m) { (void)m; }
 
 typedef struct Resource Resource;
 typedef struct Task Task;
+typedef struct Call Call;
+typedef struct Waiter Waiter;
 /* A compiled program links only the builtin families it can name. See lower/reach.rs. */
 enum {
     FAMILY_CLI = 1 << 0, FAMILY_NATIVE = 1 << 1, FAMILY_PROCESS = 1 << 2, FAMILY_TERMINAL = 1 << 3, FAMILY_FILES = 1 << 4,
@@ -135,14 +143,26 @@ typedef struct {
 struct Entry {
     char *name, *modes;
     PearFunction function;
-    int resolving;
+    int resolving, infallible;
+#if defined(PEAR_ASYNC)
+    size_t frame_size;
+    PearResume resume;
+    PearRelease release;
+    int lazy_resume;
+#endif
     Entry *next, *chain;
 };
 enum { ENTRY_BUCKETS = 512 };
 struct Global { char *name; PearValue *value; int borrowed; Global *next; };
 struct Shared {
     atomic_size_t references;
+#if defined(PEAR_ASYNC) && !defined(__wasm__)
+    uint64_t scheduler;
+#endif
     Mutex mutex;
+    /* Stream writes may block. They must not stall the globals or resolver. */
+    Mutex output_mutex, recording_mutex;
+    atomic_int recording_active;
     Cond resolved;
     Entry *entries, *entry_buckets[ENTRY_BUCKETS];
     Global *globals;
@@ -185,6 +205,12 @@ struct PearContext {
     PearProviderScope *providers;
     PearTaskGroup *groups;
     PearTaskGroup *parent_group;
+    Resource *locks;
+#if defined(PEAR_ASYNC)
+    Task *task;
+    Call *call;
+    void *wait_data;
+#endif
     PearContext *batch_parent;
     atomic_int *batch_cancel;
     unsigned batch_isolated;
@@ -198,6 +224,9 @@ struct PearContext {
     PearFrame *spare_frame;
 #if !defined(__wasm__)
     NativeLibrary *libraries;
+#if defined(PEAR_ASYNC)
+    PearContext *wait_next;
+#endif
 #endif
 };
 struct PearFrame {
@@ -227,33 +256,61 @@ struct Resource {
     Shared *window_owner;
 #endif
     int descriptor, listening;
-#if !defined(__wasm__)
-    pthread_t lock_owner;
-#endif
-    int locked;
+    PearContext *lock_owner;
+    Waiter *waiters, *last_waiter;
+    Resource *next_lock;
+};
+struct Waiter {
+    PearContext *context;
+    Waiter *next;
 };
 struct Task {
     atomic_size_t references;
-    Mutex mutex;
     PearTaskGroup *group;
     PearContext *context;
-    char *function;
+    const char *function;
     PearValue **arguments;
     char *modes;
     size_t count;
     PearValue *outcome;
-    int started, joined;
+    int lightweight, done, infallible, widen;
+    Task *next, **link;
+    uint64_t sequence;
+#if defined(PEAR_ASYNC)
+    Waiter waiter, *waiters;
+    uint64_t deadline;
+    int budget, yielding;
+#if defined(PEAR_TEST_HOOKS) && !defined(__wasm__)
+    Task *gate_next;
+    int gate;
+#endif
+#if defined(__wasm__)
+    Task *ready_next;
+    size_t timer_slot;
+    int queued;
+#else
+    uint64_t id;
+    Task *chain;
+    atomic_int running;
+    void (*work)(PearContext *);
+#endif
+#endif
 #if !defined(__wasm__)
     pthread_t thread;
+    int started;
 #endif
-    Task *next;
 };
 struct PearTaskGroup {
     PearContext *owner;
     PearTaskGroup *previous;
-    Mutex mutex;
     atomic_int cancelled;
-    Task *tasks;
+    Task *tasks, *unobserved;
+    Task *finished;
+    PearValue *discarded;
+    uint64_t discarded_sequence;
+    size_t active;
+    uint64_t sequence;
+    int waiting, cleanup;
     PearValue *failure;
     char fatal[512];
 };
@@ -335,6 +392,17 @@ static int release(atomic_size_t *references) {
 }
 static void resource_drop(PearContext *c, Resource *resource);
 static void task_drop(PearContext *c, Task *task);
+static void release_locks(PearContext *c);
+static void scheduler_shutdown(PearContext *c) {
+#if defined(PEAR_ASYNC) && !defined(__wasm__)
+    if (c->primary && c->shared->scheduler) {
+        pear_scheduler_shutdown(c->shared->scheduler);
+        c->shared->scheduler = 0;
+    }
+#else
+    (void)c;
+#endif
+}
 static PearValue *error_value(PearContext *c, const char *type, const char *message);
 static void record_close(PearContext *c);
 static void globals_drop(PearContext *c) {
@@ -486,6 +554,9 @@ PearContext *pear_context_new(void) {
 #endif
     c->shared->output = stdout; c->shared->errors = stderr;
     mutex_init(&c->shared->mutex);
+    mutex_init(&c->shared->output_mutex);
+    mutex_init(&c->shared->recording_mutex);
+    atomic_init(&c->shared->recording_active, 0);
 #if !defined(__wasm__)
     pthread_cond_init(&c->shared->resolved, NULL);
 #endif
@@ -530,6 +601,8 @@ static void ui_release(PearContext *c, Resource *r);
 void pear_context_free(PearContext *c) {
     if (!c) return;
     while (c->groups) pear_drop(c, pear_scope_leave(c, c->groups));
+    release_locks(c);
+    scheduler_shutdown(c);
     while (c->providers) pear_end_provide(c, c->providers);
     Shared *s = c->shared;
     if (c->primary) { globals_drop(c); record_close(c); }
@@ -553,6 +626,8 @@ void pear_context_free(PearContext *c) {
 #if !defined(__wasm__)
         pthread_cond_destroy(&s->resolved);
 #endif
+        mutex_free(&s->output_mutex);
+        mutex_free(&s->recording_mutex);
         mutex_free(&s->mutex); free(s);
     }
     free(c->input);
@@ -1678,12 +1753,12 @@ void pear_set_output(PearContext *c, const char *output_path, const char *error_
         pear_fail(c, "cannot open error file"); return;
     }
     Shared *s = c->shared;
-    mutex_lock(&s->mutex);
+    mutex_lock(&s->output_mutex);
     FILE *old_output = s->output, *old_errors = s->errors;
     s->output = output; s->errors = errors;
     if (old_output != stdout) fclose(old_output);
     if (old_errors != stderr) fclose(old_errors);
-    mutex_unlock(&s->mutex);
+    mutex_unlock(&s->output_mutex);
 }
 void pear_record_begin(PearContext *c, const char *path) {
     if (!path) { pear_fail(c, "recording path is required"); return; }
@@ -1697,33 +1772,60 @@ void pear_record_begin(PearContext *c, const char *path) {
     memcpy(full, path, n);
     if (n < 5 || strcmp(path + n - 5, ".json")) memcpy(full + n, ".json", 6);
     Shared *s = c->shared;
-    mutex_lock(&s->mutex);
-    if (s->recording) { mutex_unlock(&s->mutex); free(full); pear_fail(c, "recording is already active"); return; }
+    mutex_lock(&s->recording_mutex);
+    if (s->recording) { mutex_unlock(&s->recording_mutex); free(full); pear_fail(c, "recording is already active"); return; }
     FILE *file = fopen(full, "wb"); free(full);
-    if (!file) { mutex_unlock(&s->mutex); pear_fail(c, "cannot open recording file"); return; }
+    if (!file) { mutex_unlock(&s->recording_mutex); pear_fail(c, "cannot open recording file"); return; }
     if (fputs("{\"version\":1,\"calls\":[", file) == EOF) {
-        fclose(file); mutex_unlock(&s->mutex); pear_fail(c, "cannot write recording header"); return;
+        fclose(file); mutex_unlock(&s->recording_mutex); pear_fail(c, "cannot write recording header"); return;
     }
     s->recording = file; s->recorded_calls = 0; s->recording_error[0] = 0;
-    mutex_unlock(&s->mutex);
+    atomic_store(&s->recording_active, 1);
+    mutex_unlock(&s->recording_mutex);
 #endif
 }
 static void record_close(PearContext *c) {
     Shared *s = c->shared;
-    mutex_lock(&s->mutex);
+    mutex_lock(&s->recording_mutex);
     if (s->recording) {
+        atomic_store(&s->recording_active, 0);
         int failed = fputs("]}\n", s->recording) == EOF;
         if (fclose(s->recording)) failed = 1;
         s->recording = NULL;
         if (failed && !s->recording_error[0]) snprintf(s->recording_error, sizeof(s->recording_error), "cannot save recording");
     }
     if (s->recording_error[0]) pear_fail(c, s->recording_error);
-    mutex_unlock(&s->mutex);
+    mutex_unlock(&s->recording_mutex);
 }
 void pear_record_end(PearContext *c) {
     if (c->groups) { pear_fail(c, "join task scopes before ending recording"); return; }
+    scheduler_shutdown(c);
     globals_drop(c);
     record_close(c);
+}
+int pear_start_failure(void) {
+    fputs("cannot allocate runtime context\n", stderr);
+    return 1;
+}
+int pear_finish(PearContext *c, PearValue *out, int *failed) {
+    int reported = pear_tag(out) == PEAR_RESULT && !pear_result_is_ok(c, out);
+    int status = reported;
+    if (reported) pear_report_error(c, pear_result_value(c, out));
+    pear_drop(c, out);
+    pear_record_end(c);
+    if (pear_context_failed(c)) {
+        const char *message = pear_context_error(c);
+        if (!reported || strcmp(message, "task cancelled")) {
+            PearValue *error = pear_string(message, strlen(message));
+            pear_report_error(c, error);
+            pear_drop(c, error);
+        }
+        status = 1;
+    }
+    if (failed) *failed = status;
+    if (!status) status = pear_exit_code(c);
+    pear_context_free(c);
+    return status;
 }
 void pear_register(PearContext *c, const char *name, PearFunction function, const char *modes) {
     if (!name || !modes) { pear_fail(c, "invalid function registration"); return; }
@@ -1746,6 +1848,22 @@ void pear_register(PearContext *c, const char *name, PearFunction function, cons
     if (e) { free(e->modes); e->modes = copy; if (function) e->function = function; }
     else { free(copy); pear_fail(c, "out of memory"); }
     mutex_unlock(&s->mutex);
+}
+void pear_register_infallible(PearContext *c, const char *name) {
+    if (!name) { pear_fail(c, "invalid function registration"); return; }
+    mutex_lock(&c->shared->mutex);
+    Entry *entry = entry_find(c->shared, name);
+    if (entry) entry->infallible = 1;
+    else pear_fail(c, "register parameter modes before marking a function infallible");
+    mutex_unlock(&c->shared->mutex);
+}
+int pear_function_infallible(PearContext *c, const PearValue *function) {
+    if (!require(c, function, PEAR_FUNCTION)) return 0;
+    mutex_lock(&c->shared->mutex);
+    Entry *entry = entry_find(c->shared, function->as.function.name);
+    int infallible = entry && entry->infallible;
+    mutex_unlock(&c->shared->mutex);
+    return infallible;
 }
 /* modes receives a copy because another task may register the name again. */
 static PearFunction resolve_counted(PearContext *c, const char *name, char **modes, size_t *count) {
@@ -1779,7 +1897,9 @@ static PearFunction resolve_counted(PearContext *c, const char *name, char **mod
     mutex_unlock(&s->mutex);
     return function;
 }
+#if !defined(__wasm__)
 static PearFunction resolve(PearContext *c, const char *name, char **modes) { return resolve_counted(c, name, modes, NULL); }
+#endif
 void *pear_resolve_direct(PearContext *c, const char *name) {
     static const char prefix[] = "$direct:";
     Shared *s = c->shared;
@@ -1904,29 +2024,37 @@ static const char *c_string(PearContext *c, const PearValue *v) {
     if (memchr(s, 0, n)) { pear_fail(c, "OS strings must not contain NUL"); return NULL; }
     return pear_context_failed(c) ? NULL : s;
 }
-static PearValue *read_file(PearContext *c, const char *path, const char *error_type) {
+/* The caller frees the bytes. NULL with no error text means pear_fail has the reason. */
+static char *read_bytes(PearContext *c, const char *path, size_t *size, const char **error) {
+    *size = 0; *error = NULL;
     FILE *file = fopen(path, "rb");
-    if (!file) return error_result(c, error_type, strerror(errno));
-    size_t size = 0, capacity = 4096;
+    if (!file) { *error = strerror(errno); return NULL; }
+    size_t capacity = 4096;
     char *data = allocate(c, capacity, 1);
     if (!data) { fclose(file); return NULL; }
     for (;;) {
-        size_t got = fread(data + size, 1, capacity - size, file);
-        size += got;
-        if (ferror(file)) {
-            int code = errno; fclose(file); free(data); return error_result(c, error_type, strerror(code));
-        }
+        *size += fread(data + *size, 1, capacity - *size, file);
+        if (ferror(file)) { int code = errno; fclose(file); free(data); *error = strerror(code); return NULL; }
         if (feof(file)) break;
-        if (capacity > SIZE_MAX / 2) { fclose(file); free(data); return error_result(c, error_type, "file is too large"); }
+        if (capacity > SIZE_MAX / 2) { fclose(file); free(data); *error = "file is too large"; return NULL; }
         capacity *= 2;
         char *next = realloc(data, capacity);
         if (!next) { fclose(file); free(data); pear_fail(c, "out of memory"); return NULL; }
         data = next;
     }
     fclose(file);
+    return data;
+}
+#if !defined(__wasm__)
+static PearValue *read_file(PearContext *c, const char *path, const char *error_type) {
+    size_t size;
+    const char *error;
+    char *data = read_bytes(c, path, &size, &error);
+    if (!data) return error ? error_result(c, error_type, error) : NULL;
     PearValue *text = pear_string(data, size); free(data);
     return text ? pear_result(1, text) : error_result(c, error_type, "file is not valid UTF-8");
 }
+#endif
 
 /* Replay has a bounded JSON reader. It accepts JSON data, never source code. */
 typedef struct Json { PearContext *context; const char *p, *end; unsigned depth; int invalid; } Json;
@@ -2017,6 +2145,23 @@ static int append_owned(PearContext *c, PearValue *list, PearValue *item) {
     if (!reserve_one(c, list)) { pear_drop(c, item); return 0; }
     list->as.sequence.items[list->as.sequence.count++] = item; return 1;
 }
+/* The JSON scanner has already checked the sign and decimal digits. */
+static PearValue *json_integer(Json *j, const char *digits) {
+    int negative = *digits == '-';
+    if (negative) ++digits;
+    uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : UINT64_MAX;
+    uint64_t value = 0;
+    while (digits < j->p) {
+        unsigned digit = *digits++ - '0';
+        if (value > (limit - digit) / 10) return NULL;
+        value = value * 10 + digit;
+    }
+    if (negative) {
+        int64_t integer = value == limit ? INT64_MIN : -(int64_t)value;
+        return json_made(j, pear_int(integer));
+    }
+    return json_made(j, value <= INT64_MAX ? pear_int((int64_t)value) : pear_nat(value));
+}
 static PearValue *json_value(Json *j) {
     json_space(j);
     if (j->p == j->end || ++j->depth > 128) { j->invalid = 1; return NULL; }
@@ -2067,14 +2212,14 @@ static PearValue *json_value(Json *j) {
             if (j->p == j->end || *j->p < '0' || *j->p > '9') j->invalid = 1;
             while (j->p < j->end && *j->p >= '0' && *j->p <= '9') ++j->p;
         }
-        if (!j->invalid) {
+        if (!j->invalid && !floating) v = json_integer(j, start);
+        else if (!j->invalid) {
             char *number = copy_string(start, (size_t)(j->p - start));
             if (!number) { pear_fail(j->context, "out of memory"); j->invalid = 1; }
             else {
                 errno = 0;
-                if (floating) { double n = strtod(number, NULL); if (isfinite(n)) v = json_made(j, pear_float(n)); }
-                else if (*number == '-') { int64_t n = strtoll(number, NULL, 10); if (errno != ERANGE) v = json_made(j, pear_int(n)); }
-                else { uint64_t n = strtoull(number, NULL, 10); if (errno != ERANGE) v = json_made(j, n <= INT64_MAX ? pear_int((int64_t)n) : pear_nat(n)); }
+                double n = strtod(number, NULL);
+                if (isfinite(n)) v = json_made(j, pear_float(n));
                 free(number);
             }
         }
@@ -2320,16 +2465,17 @@ static PearValue *replay_open(PearContext *c, const PearValue *path_value) {
     if (!full) return NULL;
     memcpy(full, path, n);
     if (n < 5 || strcmp(path + n - 5, ".json")) memcpy(full + n, ".json", 6);
-    PearValue *read = read_file(c, full, "std.files.FileError"); free(full);
-    if (!read) return NULL;
-    if (!read->as.result.ok) { pear_drop(c, read); pear_fail(c, "cannot read Replay recording"); return NULL; }
-    const PearValue *text = read->as.result.value;
-    Json json = {c, text->as.text.bytes, text->as.text.bytes + text->as.text.size, 0, 0};
+    size_t size, scalars;
+    const char *error;
+    char *data = read_bytes(c, full, &size, &error); free(full);
+    if (!data && !error) return NULL;
+    if (!data || !utf8_count(data, size, &scalars)) { free(data); pear_fail(c, "cannot read Replay recording"); return NULL; }
+    Json json = {c, data, data + size, 0, 0};
     PearValue *document = json_value(&json); json_space(&json);
     const PearValue *version = member(document, "version"), *calls = member(document, "calls");
     if (json.invalid || json.p != json.end || !version || version->tag != PEAR_INT || version->as.integer != 1 ||
         !calls || calls->tag != PEAR_LIST) {
-        pear_drop(c, document); pear_drop(c, read); pear_fail(c, "invalid Replay version 1 recording"); return NULL;
+        pear_drop(c, document); free(data); pear_fail(c, "invalid Replay version 1 recording"); return NULL;
     }
     for (size_t i = 0; i < calls->as.sequence.count; ++i) {
         const PearValue *call = calls->as.sequence.items[i], *args = member(call, "arguments");
@@ -2337,16 +2483,16 @@ static PearValue *replay_open(PearContext *c, const PearValue *path_value) {
         const PearValue *ok = member(result, "Ok"), *err = member(result, "Err");
         if (!effect || effect->tag != PEAR_STRING || !operation || operation->tag != PEAR_STRING ||
             !args || args->tag != PEAR_LIST || !result || result->tag != PEAR_MAP || result->as.sequence.count != 1 || (!ok && !err)) {
-            pear_drop(c, document); pear_drop(c, read); pear_fail(c, "invalid Replay call"); return NULL;
+            pear_drop(c, document); free(data); pear_fail(c, "invalid Replay call"); return NULL;
         }
     }
     PearValue *v = resource_value(c, RESOURCE_REPLAY);
     if (v) {
-        v->as.resource->value = pear_clone(c, calls);
+        v->as.resource->value = retain_value((PearValue *)calls);
         v->as.resource->used = allocate(c, calls->as.sequence.count, 1);
-        if (!v->as.resource->value || !v->as.resource->used) { pear_drop(c, v); v = NULL; }
+        if (!v->as.resource->used) { pear_drop(c, v); v = NULL; }
     }
-    pear_drop(c, document); pear_drop(c, read); return v;
+    pear_drop(c, document); free(data); return v;
 }
 PearProviderScope *pear_provide(PearContext *c, const char *effect, const PearValue *provider) {
     PearProviderScope *scope = allocate(c, 1, sizeof(*scope));
@@ -2418,10 +2564,44 @@ static int replay_argument_equal(const PearValue *raw, const PearValue *v, unsig
     }
     return 1;
 }
-static PearValue *effect_dispatch(PearContext *c, const char *effect, const char *operation, size_t count, PearValue *const *args, int *replay) {
+static PearValue *effect_provider(PearContext *c, const char *effect) {
+    for (PearProviderScope *scope = c->providers; scope; scope = scope->previous)
+        if (!strcmp(effect, scope->effect)) return scope->provider;
+    return NULL;
+}
+static size_t effect_arg_count(PearContext *c, size_t count, const char *modes, const PearType *type) {
+    if (!type) pear_fail(c, "effect requires a concrete result type");
+    if (!modes) return count;
+    size_t length = strlen(modes);
+    if (length != count) pear_fail(c, "effect argument count mismatch");
+    return length < count ? length : count;
+}
+static char *provider_method_args(PearContext *c, PearValue *provider, const char *operation, size_t count,
+                                  PearValue *const *args, const char *modes, PearValue ***arguments) {
+    size_t n = strlen(provider->as.object.name) + strlen(operation) + 2;
+    char *name = allocate(c, n, 1);
+    *arguments = allocate(c, count + 1, sizeof(PearValue *));
+    if (!name || !*arguments) { free(name); free(*arguments); *arguments = NULL; return NULL; }
+    snprintf(name, n, "%s.%s", provider->as.object.name, operation);
+    if (modes) {
+        mutex_lock(&c->shared->mutex);
+        Entry *entry = entry_find(c->shared, name);
+        int valid = entry && entry->modes[0] && entry->modes[0] != 't' && !strcmp(entry->modes + 1, modes);
+        mutex_unlock(&c->shared->mutex);
+        if (!valid) {
+            pear_fail(c, "effect provider argument modes do not match");
+            free(name); free(*arguments); *arguments = NULL; return NULL;
+        }
+    }
+    (*arguments)[0] = provider;
+    if (count) memcpy(*arguments + 1, args, count * sizeof(PearValue *));
+    return name;
+}
+static PearValue *effect_dispatch(PearContext *c, const char *effect, const char *operation, size_t count,
+                                  PearValue *const *args, const char **transfers, int *replay) {
     if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return NULL; }
-    for (PearProviderScope *scope = c->providers; scope; scope = scope->previous) if (!strcmp(effect, scope->effect)) {
-        PearValue *provider = scope->provider;
+    PearValue *provider = effect_provider(c, effect);
+    if (provider) {
         if (provider->tag == PEAR_RESOURCE && provider->as.resource->kind == RESOURCE_REPLAY) {
             Resource *r = provider->as.resource;
             PearValue *outcome = NULL;
@@ -2444,13 +2624,20 @@ static PearValue *effect_dispatch(PearContext *c, const char *effect, const char
             return outcome;
         }
         if (provider->tag == PEAR_OBJECT) {
-            size_t n = strlen(provider->as.object.name) + strlen(operation) + 2;
-            char *name = allocate(c, n, 1);
-            PearValue **arguments = allocate(c, count + 1, sizeof(PearValue *));
-            if (!name || !arguments) { free(name); free(arguments); return NULL; }
-            snprintf(name, n, "%s.%s", provider->as.object.name, operation); arguments[0] = provider;
-            if (count) memcpy(arguments + 1, args, count * sizeof(PearValue *));
-            PearValue *outcome = pear_call(c, name, count + 1, arguments);
+            PearValue **arguments;
+            char *name = provider_method_args(c, provider, operation, count, args, *transfers, &arguments);
+            if (!name) return NULL;
+            PearValue *outcome = NULL;
+            if (!*transfers) outcome = pear_call(c, name, count + 1, arguments);
+            else {
+                size_t expected;
+                PearFunction method = resolve_counted(c, name, NULL, &expected);
+                if (!method || expected != count + 1) pear_fail(c, "compiled effect method is not available");
+                else if (pear_ready(c)) {
+                    *transfers = NULL;
+                    outcome = method(c, count + 1, arguments);
+                }
+            }
             free(name); free(arguments); return outcome;
         }
         pear_fail(c, "provider does not implement this effect"); return NULL;
@@ -2497,21 +2684,20 @@ static void json_write(FILE *file, const PearValue *v) {
 static void record_effect(PearContext *c, const char *effect, const char *operation, size_t count,
                           PearValue *const *args, const PearValue *result) {
     Shared *s = c->shared;
-    mutex_lock(&s->mutex);
-    if (!s->recording || s->recording_error[0]) { mutex_unlock(&s->mutex); return; }
-    mutex_unlock(&s->mutex);
+    if (!atomic_load(&s->recording_active)) return;
     PearValue *projected = json_projection(c, result, 0);
     if (projected && result->tag != PEAR_RESULT) {
         PearValue *key = pear_string("Ok", 2);
         if (key) projected = pear_map_owned(c, 1, &key, &projected);
         else { pear_drop(c, projected); projected = NULL; }
     }
-    mutex_lock(&s->mutex);
+    mutex_lock(&s->recording_mutex);
     if (!projected || pear_context_failed(c)) {
         snprintf(s->recording_error, sizeof(s->recording_error), "recording cannot serialize this effect argument or result");
-        mutex_unlock(&s->mutex); pear_drop(c, projected); pear_fail(c, s->recording_error); return;
+        pear_fail(c, s->recording_error);
+        mutex_unlock(&s->recording_mutex); pear_drop(c, projected); return;
     }
-    if (!s->recording || s->recording_error[0]) { mutex_unlock(&s->mutex); pear_drop(c, projected); return; }
+    if (!s->recording || s->recording_error[0]) { mutex_unlock(&s->recording_mutex); pear_drop(c, projected); return; }
     FILE *file = s->recording;
     if (s->recorded_calls++) fputc(',', file);
     fputs("{\"effect\":", file); json_write_text(file, effect, strlen(effect));
@@ -2523,26 +2709,46 @@ static void record_effect(PearContext *c, const char *effect, const char *operat
         snprintf(s->recording_error, sizeof(s->recording_error), "cannot write recording");
         pear_fail(c, s->recording_error);
     }
-    mutex_unlock(&s->mutex); pear_drop(c, projected);
+    mutex_unlock(&s->recording_mutex); pear_drop(c, projected);
 }
-PearValue *pear_effect_call_typed(PearContext *c, const char *effect, const char *operation, size_t count,
-                                 PearValue *const *args, const PearType *result_type) {
-    if (!result_type) { pear_fail(c, "effect requires a concrete result type"); return NULL; }
-    if (pear_context_failed(c)) return NULL;
-    mutex_lock(&c->shared->mutex);
-    int recording = c->shared->recording != NULL && !c->shared->recording_error[0];
-    mutex_unlock(&c->shared->mutex);
-    PearValue **snapshot = recording ? allocate(c, count, sizeof(PearValue *)) : NULL;
-    if (recording && !snapshot) return NULL;
-    for (size_t i = 0; recording && i < count; ++i) {
+static PearValue **record_snapshot(PearContext *c, size_t count, PearValue *const *args) {
+    if (!atomic_load(&c->shared->recording_active)) return NULL;
+    PearValue **snapshot = allocate(c, count, sizeof(PearValue *));
+    if (!snapshot) return NULL;
+    for (size_t i = 0; i < count; ++i) {
         snapshot[i] = json_projection(c, args[i], 0);
         if (!snapshot[i] || pear_context_failed(c)) {
+            pear_fail(c, "cannot project recording value");
             for (size_t j = 0; j <= i; ++j) pear_drop(c, snapshot[j]);
             free(snapshot); return NULL;
         }
     }
+    return snapshot;
+}
+static void record_snapshot_drop(PearContext *c, size_t count, PearValue **snapshot) {
+    if (!snapshot) return;
+    for (size_t i = 0; i < count; ++i) pear_drop(c, snapshot[i]);
+    free(snapshot);
+}
+PearValue *pear_effect_call_typed(PearContext *c, const char *effect, const char *operation, size_t count,
+                                 PearValue *const *args, const PearType *result_type) {
+    return pear_effect_call_owned(c, effect, operation, count, args, NULL, result_type);
+}
+PearValue *pear_effect_call_owned(PearContext *c, const char *effect, const char *operation, size_t count,
+                                 PearValue *const *args, const char *modes, const PearType *result_type) {
+    count = effect_arg_count(c, count, modes, result_type);
+    PearValue **snapshot = pear_ready(c) ? record_snapshot(c, count, args) : NULL;
     int replay = 0;
-    PearValue *result = effect_dispatch(c, effect, operation, count, args, &replay);
+    PearValue *result = NULL;
+    if (!pear_context_failed(c)) result = effect_dispatch(c, effect, operation, count, args, &modes, &replay);
+    /* Only entry into a live method consumes transfers. Replay and failures
+       before entry still own them, even when recording is disabled. */
+    if (modes) for (size_t i = count; i; --i) if (modes[i - 1] == 't') pear_drop(c, args[i - 1]);
+    if (pear_context_failed(c)) {
+        record_snapshot_drop(c, count, snapshot);
+        pear_drop(c, result);
+        return NULL;
+    }
     const PearValue *payload = replay && result_type->kind != PEAR_TYPE_RESULT ? member(result, "Ok") : result;
     if (!typed_accepts(c, payload, result_type, replay, 0) || pear_context_failed(c)) {
         pear_fail(c, "effect result does not match its declared type");
@@ -2552,13 +2758,12 @@ PearValue *pear_effect_call_typed(PearContext *c, const char *effect, const char
         pear_drop(c, result); result = decoded;
         if (!result) pear_fail(c, "cannot decode typed Replay result");
     }
-    if (result && !pear_context_failed(c)) record_effect(c, effect, operation, count, recording ? snapshot : args, result);
-    for (size_t i = 0; recording && i < count; ++i) pear_drop(c, snapshot[i]);
-    free(snapshot);
+    if (result && !pear_context_failed(c) && snapshot) record_effect(c, effect, operation, count, snapshot, result);
+    record_snapshot_drop(c, count, snapshot);
     if (pear_context_failed(c)) { pear_drop(c, result); return NULL; }
     return result;
 }
-PearValue *pear_effect_call(PearContext *c, const char *effect, const char *operation, size_t count, PearValue *const *args) {
+static const PearType *files_result_type(PearContext *c, const char *operation) {
     static const PearType unit = {.kind = PEAR_TYPE_UNIT}, boolean = {.kind = PEAR_TYPE_BOOL}, string = {.kind = PEAR_TYPE_STRING};
     static const PearType *const string_child[] = {&string};
     static const char *const message[] = {"message"};
@@ -2570,14 +2775,17 @@ PearValue *pear_effect_call(PearContext *c, const char *effect, const char *oper
     static const PearType bool_type = {.kind = PEAR_TYPE_RESULT, .count = 2, .children = bool_children};
     static const PearType list_type = {.kind = PEAR_TYPE_RESULT, .count = 2, .children = list_children};
     static const PearType unit_type = {.kind = PEAR_TYPE_RESULT, .count = 2, .children = unit_children};
-    if (strcmp(effect, "std.files.Files")) { pear_fail(c, "custom effect requires a typed boundary"); return NULL; }
     const PearType *type = !strcmp(operation, "read") ? &read_type : !strcmp(operation, "exists") ? &bool_type :
         !strcmp(operation, "list") ? &list_type : !strcmp(operation, "write") || !strcmp(operation, "remove") || !strcmp(operation, "mkdir") ? &unit_type : NULL;
-    if (!type) { pear_fail(c, "unknown Files operation"); return NULL; }
-    return pear_effect_call_typed(c, effect, operation, count, args, type);
+    if (!type) pear_fail(c, "unknown Files operation");
+    return type;
+}
+PearValue *pear_effect_call(PearContext *c, const char *effect, const char *operation, size_t count, PearValue *const *args) {
+    if (strcmp(effect, "std.files.Files")) { pear_fail(c, "custom effect requires a typed boundary"); return NULL; }
+    const PearType *type = files_result_type(c, operation);
+    return type ? pear_effect_call_typed(c, effect, operation, count, args, type) : NULL;
 }
 
-#if !defined(__wasm__)
 static PearContext *child_context(PearContext *parent, PearTaskGroup *group) {
     PearContext *c = allocate(parent, 1, sizeof(*c));
     if (!c) return NULL;
@@ -2596,12 +2804,17 @@ static PearContext *child_context(PearContext *parent, PearTaskGroup *group) {
     if (pear_context_failed(c)) { pear_fail(parent, pear_context_error(c)); pear_context_free(c); return NULL; }
     return c;
 }
-#endif
+#include "pear_task.c"
 PearTaskGroup *pear_scope_enter(PearContext *c) {
+    if (c->cleanup_depth && !task_stack_available(c)) return NULL;
     PearTaskGroup *g = allocate(c, 1, sizeof(*g));
     if (!g) return NULL;
-    mutex_init(&g->mutex); atomic_init(&g->cancelled, 0); g->owner = c;
-    g->previous = c->groups; c->groups = g; return g;
+    atomic_init(&g->cancelled, 0); g->owner = c;
+    g->cleanup = c->cleanup_depth != 0;
+    mutex_lock(&task_mutex);
+    g->previous = c->groups; c->groups = g;
+    mutex_unlock(&task_mutex);
+    return g;
 }
 int pear_cancelled(PearContext *c) {
     if (!c || c->cleanup_depth) return 0;
@@ -2613,24 +2826,24 @@ int pear_cancelled(PearContext *c) {
 }
 static void group_fail(PearContext *c, PearTaskGroup *group, const PearValue *outcome) {
     int failed = 0;
-    mutex_lock(&group->mutex);
+    mutex_lock(&task_mutex);
     if (!group->failure && !group->fatal[0]) {
         group->failure = pear_result(0, retain_value(outcome->as.result.value));
         if (!group->failure) {
             snprintf(group->fatal, sizeof(group->fatal), "cannot retain first task failure"); failed = 1;
         }
-        atomic_store(&group->cancelled, 1);
+        cancel_group(group);
     }
-    mutex_unlock(&group->mutex);
+    mutex_unlock(&task_mutex);
     if (failed) pear_fail(c, "cannot retain first task failure");
 }
 static void group_fatal(PearTaskGroup *group, const char *message) {
-    mutex_lock(&group->mutex);
-    if (!group->failure && !group->fatal[0]) {
+    mutex_lock(&task_mutex);
+    if (!group->fatal[0]) {
         snprintf(group->fatal, sizeof(group->fatal), "%s", message);
-        atomic_store(&group->cancelled, 1);
+        cancel_group(group);
     }
-    mutex_unlock(&group->mutex);
+    mutex_unlock(&task_mutex);
 }
 void pear_scope_fail(PearContext *c, PearTaskGroup *group, PearValue *owned_error) {
     if (group && group->owner == c && owned_error && owned_error->tag == PEAR_RESULT && !owned_error->as.result.ok)
@@ -2638,115 +2851,131 @@ void pear_scope_fail(PearContext *c, PearTaskGroup *group, PearValue *owned_erro
     else pear_fail(c, "scope failure requires an active group and Err result");
     pear_drop(c, owned_error);
 }
-#if !defined(__wasm__)
-static void *task_run(void *pointer) {
-    Task *task = pointer;
+#if !defined(__wasm__) || defined(PEAR_ASYNC)
+static void task_complete(Task *task, PearValue *result) {
     PearContext *c = task->context;
+    release_locks(c);
+    for (size_t i = task->count; i; --i)
+        if (task->modes[i - 1] == 'r') pear_drop(c, task->arguments[i - 1]);
+    free(task->arguments); task->arguments = NULL; task->count = 0;
+    if (!result && !pear_context_failed(c)) pear_fail(c, "task returned no value");
+    if (pear_context_failed(c)) {
+        if (!c->cancellation_fault) group_fatal(task->group, pear_context_error(c));
+    } else if (!task->lightweight && returned_error(task->infallible, result))
+        group_fail(c, task->group, result);
+    task->outcome = result;
+}
+#endif
+#if !defined(__wasm__)
+static void thread_body(Task *task) {
+    PearContext *c = task->context;
+#if defined(PEAR_TEST_HOOKS)
+    task_gate(task);
+#endif
     PearValue *result = pear_call(c, task->function, task->count, task->arguments);
     while (c->groups) {
-        if (result && result->tag == PEAR_RESULT && !result->as.result.ok) group_fail(c, c->groups, result);
+        if (returned_error(task->infallible, result)) group_fail(c, c->groups, result);
         PearValue *joined = pear_scope_leave(c, c->groups);
         if (joined && joined->tag == PEAR_RESULT && !joined->as.result.ok) { pear_drop(c, result); result = joined; }
         else pear_drop(c, joined);
     }
-    for (size_t i = 0; i < task->count; ++i) if (task->modes[i] == 'r') pear_drop(c, task->arguments[i]);
-    free(task->arguments); task->arguments = NULL; task->count = 0;
-    if (!result && !pear_context_failed(c)) pear_fail(c, "task returned no value");
-    if (!pear_context_failed(c) && result->tag == PEAR_RESULT && !result->as.result.ok) group_fail(c, task->group, result);
-    if (pear_context_failed(c)) {
-        group_fatal(task->group, pear_context_error(c));
-        pear_drop(c, result); result = NULL;
-    }
-    task->outcome = result;
+    task_complete(task, result);
+}
+static void *task_run(void *pointer) {
+    thread_body(pointer);
+    task_publish(pointer);
     return NULL;
 }
 #endif
-static void task_join(Task *task) {
-    mutex_lock(&task->mutex);
-#if !defined(__wasm__)
-    if (task->started && !task->joined) { pthread_join(task->thread, NULL); task->joined = 1; }
-#else
-    task->joined = 1;
+static int task_join(PearContext *c, Task *task) {
+    mutex_lock(&task_mutex);
+#if defined(PEAR_ASYNC) && !defined(__wasm__)
+    Waiter waiter;
+    if (!task->done) {
+        /* A destructor can await a handle started elsewhere. Unlike a group
+         * drain, this is a new dependency and can fail before registration. */
+        if (!task_stack_available(c)) { mutex_unlock(&task_mutex); return 0; }
+        waiter.context = c;
+        waiter.next = task->waiters;
+        task->waiters = &waiter;
+        wait_dependency_changed();
+    }
 #endif
-    mutex_unlock(&task->mutex);
+    while (!task->done) task_wait(c);
+    mutex_unlock(&task_mutex);
+    return 1;
 }
 static void task_drop(PearContext *c, Task *task) {
-    if (!task || atomic_fetch_sub(&task->references, 1) != 1) return;
-    task_join(task);
+    if (!task || !task_release(task)) return;
     for (size_t i = 0; i < task->count; ++i) if (task->modes && (task->modes[i] == 'r' || task->modes[i] == 't')) pear_drop(c, task->arguments[i]);
-    free(task->arguments); free(task->function); free(task->modes);
+    free(task->arguments); free(task->modes);
     pear_drop(c, task->outcome);
-    pear_context_free(task->context); mutex_free(&task->mutex); free(task);
+    pear_context_free(task->context); free(task);
 }
-PearValue *pear_spawn(PearContext *c, PearTaskGroup *g, const char *name, size_t argc, PearValue *const *args) {
-    char *modes = NULL;
-    resolve(c, name, &modes);
-    size_t mode_count = modes ? strlen(modes) : 0;
-    if (c->batch_isolated) {
-        for (size_t i = 0; modes && i < argc && i < mode_count; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
-        free(modes); pear_fail(c, "batch callbacks cannot spawn tasks"); return NULL;
+static PearValue *task_start(PearContext *c, PearTaskGroup *g, const char *name, const PearValue *closure,
+                             size_t count, PearValue *const *args, int lightweight) {
+    size_t captures = closure ? closure->as.function.count : 0;
+    mutex_lock(&c->shared->mutex);
+    Entry *entry = entry_find(c->shared, name);
+    size_t argc = entry ? strlen(entry->modes) : 0;
+    int infallible = entry && entry->infallible;
+    char *modes = entry ? copy_string(entry->modes, argc) : NULL;
+    mutex_unlock(&c->shared->mutex);
+    if (c->batch_isolated) pear_fail(c, "batch callbacks cannot spawn tasks");
+    else if (!entry || !g || g->owner != c || g != c->groups || captures > argc || count != argc - captures)
+        pear_fail(c, "spawn requires an active scope and registered parameter modes");
+    else if (!modes) pear_fail(c, "out of memory");
+    else if (captures && strspn(modes, "r") < captures) pear_fail(c, "spawned closure captures must be read-only");
+    if (!pear_ready(c) || !task_stack_available(c)) {
+        drop_transfers(c, entry, captures, count, args);
+        free(modes); return NULL;
     }
-    if (!g || g->owner != c || g != c->groups || mode_count != argc) {
-        for (size_t i = 0; modes && i < argc && i < mode_count; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
-        free(modes); pear_fail(c, "spawn requires an active scope and registered parameter modes"); return NULL;
-    }
-    if (atomic_load(&g->cancelled)) {
-        for (size_t i = 0; i < argc; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
-        free(modes);
-        /* An earlier task already failed. Leaving the scope reports that failure. */
-        if (!pear_context_failed(c)) { pear_fail(c, "task cancelled"); c->cancellation_fault = 1; }
-        return NULL;
-    }
-#if defined(__wasm__)
-    for (size_t i = 0; i < argc; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
-    free(modes); pear_fail(c, "capability unavailable: WebAssembly threads"); return NULL;
-#else
     Task *task = allocate(c, 1, sizeof(*task));
     PearValue *handle = value_new(PEAR_TASK);
     if (!task || !handle) {
         free(task); free(handle);
-        for (size_t i = 0; i < argc; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
+        drop_transfers(c, entry, captures, count, args);
         free(modes); pear_fail(c, "out of memory"); return NULL;
     }
-    atomic_init(&task->references, 1); mutex_init(&task->mutex);
-    task->modes = modes; task->group = g; task->function = copy_string(name, strlen(name));
+    atomic_init(&task->references, 1);
+    task->lightweight = lightweight;
+    task->infallible = infallible;
+    task->modes = modes; task->group = g; task->function = entry->name;
     task->arguments = allocate(c, argc, sizeof(PearValue *));
     task->context = child_context(c, g);
-    if (!task->function || !task->arguments || !task->context) {
-        for (size_t i = 0; i < argc; ++i) if (modes[i] == 't') pear_drop(c, args[i]);
+    if (!task->arguments || !task->context) {
+        drop_transfers(c, entry, captures, count, args);
         free(handle); task_drop(c, task); return NULL;
     }
     task->count = argc;
     for (size_t i = 0; i < argc; ++i) {
         /* Omitted arguments are evaluated by the callee, also in a task. */
-        if (!args[i]) continue;
-        if (modes[i] == 'r' && noncopyable(args[i])) modes[i] = 'b';
-        task->arguments[i] = modes[i] == 'r' ? pear_clone(c, args[i]) : args[i];
+        PearValue *arg = i < captures ? closure->as.function.captures[i] : args[i - captures];
+        if (!arg) continue;
+        if (modes[i] == 'r' && noncopyable(arg)) modes[i] = 'b';
+        task->arguments[i] = modes[i] == 'r' ? pear_clone(c, arg) : arg;
     }
     if (pear_context_failed(c)) { free(handle); task_drop(c, task); return NULL; }
-    int code = pthread_create(&task->thread, NULL, task_run, task);
-    if (code) { free(handle); task_drop(c, task); pear_fail(c, strerror(code)); return NULL; }
-    task->started = 1; atomic_fetch_add(&task->references, 1);
+    if (!task_launch(c, g, task)) { free(handle); task_drop(c, task); return NULL; }
     handle->as.task = task;
-    mutex_lock(&g->mutex); task->next = g->tasks; g->tasks = task; mutex_unlock(&g->mutex);
     return handle;
-#endif
+}
+PearValue *pear_spawn(PearContext *c, PearTaskGroup *g, const char *name, size_t count, PearValue *const *args) {
+    return task_start(c, g, name, NULL, count, args, 0);
+}
+PearValue *pear_async(PearContext *c, PearTaskGroup *g, const char *name, size_t count, PearValue *const *args) {
+    return task_start(c, g, name, NULL, count, args, 1);
 }
 PearValue *pear_spawn_invoke(PearContext *c, PearTaskGroup *g, const PearValue *function, size_t count, PearValue *const *args) {
     if (!require(c, function, PEAR_FUNCTION)) return NULL;
-    size_t captures = function->as.function.count;
-    if (count > SIZE_MAX - captures) { pear_fail(c, "argument size overflow"); return NULL; }
-    PearValue **arguments = allocate(c, count + captures, sizeof(PearValue *));
-    if (!arguments) return NULL;
-    if (captures) memcpy(arguments, function->as.function.captures, captures * sizeof(PearValue *));
-    if (count) memcpy(arguments + captures, args, count * sizeof(PearValue *));
-    char *modes = NULL; resolve(c, function->as.function.name, &modes);
-    for (size_t i = 0; modes && i < captures; ++i) if (modes[i] != 'r') {
-        free(modes); free(arguments); pear_fail(c, "spawned closure captures must be read-only"); return NULL;
-    }
-    free(modes);
-    PearValue *task = pear_spawn(c, g, function->as.function.name, count + captures, arguments);
-    free(arguments); return task;
+    return task_start(c, g, function->as.function.name, function, count, args, 0);
+}
+PearValue *pear_async_invoke(PearContext *c, PearTaskGroup *g, const PearValue *function, size_t count, PearValue *const *args) {
+    if (!require(c, function, PEAR_FUNCTION)) return NULL;
+    return task_start(c, g, function->as.function.name, function, count, args, 1);
+}
+void pear_task_widen(PearContext *c, PearValue *handle) {
+    if (require(c, handle, PEAR_TASK)) handle->as.task->widen = handle->as.task->infallible;
 }
 static int task_fault(PearContext *c, const Task *task) {
     if (!pear_context_failed(task->context)) return 0;
@@ -2756,34 +2985,59 @@ static int task_fault(PearContext *c, const Task *task) {
     }
     return 1;
 }
-PearValue *pear_await(PearContext *c, PearValue *handle) {
+static PearValue *task_outcome(PearContext *c, PearValue *handle, int take) {
     if (!require(c, handle, PEAR_TASK)) return NULL;
     Task *task = handle->as.task;
-    task_join(task);
-    if (task_fault(c, task)) return NULL;
-    mutex_lock(&task->mutex);
+    if (!task_join(c, task) || task_fault(c, task)) return NULL;
+    mutex_lock(&task_mutex);
+    if (task->group && task->lightweight) {
+        task_unlink(task);
+        task->group = NULL;
+        atomic_fetch_sub(&task->references, 1);
+    }
     PearValue *outcome = task->outcome;
     if (!outcome) pear_fail(c, "task outcome has already moved");
-    else if (noncopyable(outcome)) task->outcome = NULL;
-    else outcome = pear_clone(c, outcome);
-    mutex_unlock(&task->mutex);
+    else if (take || noncopyable(outcome)) task->outcome = NULL;
+    else retain_value(outcome);
+    int clone = outcome && task->outcome;
+    mutex_unlock(&task_mutex);
+    if (clone) {
+        PearValue *copy = pear_clone(c, outcome);
+        pear_drop(c, outcome);
+        outcome = copy;
+    }
+    if (outcome && task->widen) {
+        outcome = pear_result(1, outcome);
+        if (!outcome) pear_fail(c, "out of memory");
+    }
     return outcome;
 }
+PearValue *pear_await(PearContext *c, PearValue *handle) {
+    return task_outcome(c, handle, 0);
+}
 PearValue *pear_await_take(PearContext *c, PearValue *handle) {
-    if (!require(c, handle, PEAR_TASK)) return NULL;
-    Task *task = handle->as.task;
-    task_join(task);
-    if (task_fault(c, task)) return NULL;
-    mutex_lock(&task->mutex);
-    PearValue *outcome = task->outcome; task->outcome = NULL;
-    mutex_unlock(&task->mutex);
-    if (!outcome) pear_fail(c, "task outcome has already moved");
-    return outcome;
+    return task_outcome(c, handle, 1);
 }
 PearValue *pear_scope_leave(PearContext *c, PearTaskGroup *g) {
     if (!g || c->groups != g) { pear_fail(c, "task scopes must end in reverse order"); return NULL; }
-    if (pear_context_failed(c)) group_fatal(g, pear_context_error(c));
-    for (Task *task = g->tasks; task; task = task->next) task_join(task);
+    group_closing(c, g);
+    mutex_lock(&task_mutex);
+    if (g->active && !g->waiting) {
+        g->waiting = 1;
+        wait_dependency_changed();
+    }
+    while (g->active) task_wait(c);
+    c->groups = g->previous;
+    Task *remaining = group_detach(g);
+    mutex_unlock(&task_mutex);
+    while (remaining) {
+        Task *task = remaining;
+        remaining = task->next;
+#if !defined(__wasm__)
+        if (task->started) pthread_join(task->thread, NULL);
+#endif
+        task_drop(c, task);
+    }
 #ifdef PEAR_UI
     if (c->primary) ui_release_pending(c);
 #endif
@@ -2797,11 +3051,8 @@ PearValue *pear_scope_leave(PearContext *c, PearTaskGroup *g) {
     if (!pear_context_failed(c)) outcome = g->failure ? g->failure : pear_result(1, pear_unit());
     else pear_drop(c, g->failure);
     g->failure = NULL;
-    while (g->tasks) {
-        Task *task = g->tasks; g->tasks = task->next; task->group = NULL;
-        task->context->parent_group = NULL; task_drop(c, task);
-    }
-    c->groups = g->previous; mutex_free(&g->mutex); free(g); return outcome;
+    pear_drop(c, g->discarded);
+    free(g); return outcome;
 }
 
 static int arity(PearContext *c, size_t actual, size_t expected) {
@@ -2898,9 +3149,9 @@ static void print_value(FILE *stream, const PearValue *v) {
 }
 void pear_report_error(PearContext *c, const PearValue *payload) {
     Shared *s = c->shared;
-    mutex_lock(&s->mutex);
+    mutex_lock(&s->output_mutex);
     print_value(s->errors, payload); fputc('\n', s->errors); fflush(s->errors);
-    mutex_unlock(&s->mutex);
+    mutex_unlock(&s->output_mutex);
 }
 static PearValue *replace_first(PearContext *c, size_t count, PearValue *const *args) {
     if (!arity(c, count, 3)) return NULL;
@@ -3220,10 +3471,10 @@ static PearValue *terminal_call(PearContext *c, const char *op, size_t count, Pe
     if (!strcmp(op, "write")) {
         if (!require(c, args[0], PEAR_STRING)) return NULL;
         size_t size = args[0]->as.text.size;
-        mutex_lock(&c->shared->mutex);
+        mutex_lock(&c->shared->output_mutex);
         FILE *output = c->shared->output;
         int failed = fwrite(args[0]->as.text.bytes, 1, size, output) != size || fflush(output);
-        mutex_unlock(&c->shared->mutex);
+        mutex_unlock(&c->shared->output_mutex);
         return failed ? error_result(c, type, "terminal write failed") : primitive_result(c, 1, pear_unit());
     }
 #if defined(__wasm__)
@@ -3355,6 +3606,9 @@ static PearValue *temporal_call(PearContext *c, const char *op, size_t count, Pe
     if (!strcmp(op, "sleep")) {
         uint64_t remaining = pear_as_nat(c, args[0]);
         if (pear_context_failed(c)) return NULL;
+#if defined(__wasm__) && defined(PEAR_ASYNC)
+        if (c->groups) return wasi_sleep(c, remaining);
+#endif
         while (remaining) {
             if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return NULL; }
             uint64_t chunk = remaining < 10 ? remaining : 10;
@@ -3431,10 +3685,62 @@ static int http_progress(void *data, curl_off_t a, curl_off_t b, curl_off_t d, c
     (void)a; (void)b; (void)d; (void)e; return pear_cancelled(data);
 }
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
-static void initialize_curl(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+static CURLcode curl_init_status;
+static void initialize_curl(void) { curl_init_status = curl_global_init(CURL_GLOBAL_DEFAULT); }
+static PearValue *http_prepare(PearContext *c, int request, PearValue *const *args, HttpBuffer *buffer, CURL **easy) {
+    const char *type = "std.net.NetError";
+    const char *method = request ? c_string(c, args[0]) : "GET";
+    const char *url = c_string(c, args[request ? 1 : 0]);
+    if (!method || !url) return NULL;
+    if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8))
+        return error_result(c, type, "only HTTP and HTTPS are supported");
+    if (strchr(method, '\r') || strchr(method, '\n')) return error_result(c, type, "invalid HTTP method");
+    if (request && !require(c, args[2], PEAR_STRING)) return NULL;
+    pthread_once(&curl_once, initialize_curl);
+    CURL *curl = curl_init_status == CURLE_OK ? curl_easy_init() : NULL;
+    if (!curl) return error_result(c, type, "HTTP initialization failed");
+    if (curl_easy_setopt(curl, CURLOPT_URL, url) ||
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method) ||
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https") ||
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) ||
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L) ||
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 30000L) ||
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, http_write) ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, buffer) ||
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, http_progress) ||
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, c) ||
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) ||
+        (request && (curl_easy_setopt(curl, CURLOPT_POSTFIELDS, args[2]->as.text.bytes) ||
+                     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)args[2]->as.text.size)))) {
+        curl_easy_cleanup(curl);
+        return error_result(c, type, "HTTP initialization failed");
+    }
+    *easy = curl;
+    return NULL;
+}
+static PearValue *http_result(PearContext *c, CURL *curl, HttpBuffer *buffer, CURLcode code) {
+    const char *type = "std.net.NetError";
+    long status = 0;
+    if (code == CURLE_OK) code = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (code != CURLE_OK) return error_result(c, type, curl_easy_strerror(code));
+    if (status >= 400) return error_result(c, type, "HTTP server returned an error status");
+    return text_result(c, buffer->data, buffer->size, type, "HTTP body is not UTF-8");
+}
 
+static PearValue *tcp_resolve(PearContext *c, PearValue *const *args, struct addrinfo **addresses) {
+    const char *host = c_string(c, args[0]);
+    uint64_t port = pear_as_nat(c, args[1]);
+    if (!host || pear_context_failed(c)) return NULL;
+    if (!port || port > 65535) return error_result(c, "std.net.NetError", "TCP port is out of range");
+    char service[8]; snprintf(service, sizeof(service), "%" PRIu64, port);
+    struct addrinfo hints = {.ai_socktype = SOCK_STREAM, .ai_family = AF_UNSPEC};
+    int code = getaddrinfo(host, service, &hints, addresses);
+    return code ? error_result(c, "std.net.NetError", gai_strerror(code)) : NULL;
+}
+
+enum { TCP_TIMEOUT_MS = 5000 };
 static int tcp_timeouts(int fd) {
-    struct timeval timeout = {5, 0};
+    struct timeval timeout = {TCP_TIMEOUT_MS / 1000, (TCP_TIMEOUT_MS % 1000) * 1000};
     return !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
            !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
@@ -3487,52 +3793,20 @@ static PearValue *net_call(PearContext *c, const char *op, size_t count, PearVal
     return error_result(c, type, "capability unavailable: WebAssembly network");
 #else
     if (!strcmp(op, "get") || !strcmp(op, "request")) {
-        int request = !strcmp(op, "request");
-        const char *method = request ? c_string(c, args[0]) : "GET", *url = c_string(c, args[request ? 1 : 0]);
-        if (!method || !url) return NULL;
-        if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) return error_result(c, type, "only HTTP and HTTPS are supported");
-        if (strchr(method, '\r') || strchr(method, '\n')) return error_result(c, type, "invalid HTTP method");
-        if (request && !require(c, args[2], PEAR_STRING)) return NULL;
-        pthread_once(&curl_once, initialize_curl);
-        CURL *curl = curl_easy_init();
-        if (!curl) return error_result(c, type, "HTTP initialization failed");
         HttpBuffer buffer = {0};
-        curl_easy_setopt(curl, CURLOPT_URL, url);
-        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
-        curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 30000L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, http_write);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, http_progress);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, c);
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        if (request) {
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, args[2]->as.text.bytes);
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)args[2]->as.text.size);
-        }
-        CURLcode code = curl_easy_perform(curl);
-        long status = 0; curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        CURL *curl = NULL;
+        PearValue *error = http_prepare(c, !strcmp(op, "request"), args, &buffer, &curl);
+        if (!curl) return error;
+        PearValue *result = http_result(c, curl, &buffer, curl_easy_perform(curl));
         curl_easy_cleanup(curl);
-        if (code != CURLE_OK || status >= 400) {
-            free(buffer.data);
-            return error_result(c, type, code != CURLE_OK ? curl_easy_strerror(code) : "HTTP server returned an error status");
-        }
-        PearValue *text = pear_string(buffer.data, buffer.size); free(buffer.data);
-        return text ? pear_result(1, text) : error_result(c, type, "HTTP body is not UTF-8");
+        free(buffer.data);
+        return result;
     }
     if (!strcmp(op, "tcp_listen")) return tcp_listen(c, args[0], pear_as_nat(c, args[1]));
     if (!strcmp(op, "tcp_connect")) {
-        const char *host = c_string(c, args[0]);
-        uint64_t port = pear_as_nat(c, args[1]);
-        if (!host || pear_context_failed(c)) return NULL;
-        if (!port || port > 65535) return error_result(c, type, "TCP port is out of range");
-        char service[8]; snprintf(service, sizeof(service), "%" PRIu64, port);
-        struct addrinfo hints = {0}, *addresses = NULL;
-        hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC;
-        int code = getaddrinfo(host, service, &hints, &addresses);
-        if (code) return error_result(c, type, gai_strerror(code));
+        struct addrinfo *addresses = NULL;
+        PearValue *error = tcp_resolve(c, args, &addresses);
+        if (error || pear_context_failed(c)) return error;
         int fd = -1;
         for (struct addrinfo *address = addresses; address; address = address->ai_next) {
             fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
@@ -3641,41 +3915,32 @@ static PearValue *concurrency_call(PearContext *c, const char *op, size_t count,
     if (!strcmp(op, "pool") || !strcmp(op, "batch") || !strcmp(op, "batch_bytes"))
         return batch_call(c, op, count, args);
     if (!arity(c, count, !strcmp(op, "lock") ? 0 : 1)) return NULL;
-#if defined(__wasm__)
-    (void)args;
-    return error_result(c, type, "capability unavailable: WebAssembly concurrency");
-#else
     if (!strcmp(op, "thread")) {
+#if defined(__wasm__)
+        return error_result(c, type, "capability unavailable: WebAssembly concurrency");
+#else
         if (!c->groups) return error_result(c, type, "thread requires an active task scope");
         PearValue *task = pear_spawn_invoke(c, c->groups, args[0], 0, NULL);
         return task ? pear_result(1, task) : NULL;
+#endif
     }
     if (!strcmp(op, "join")) {
         PearValue *outcome = pear_await(c, args[0]);
-        return outcome && outcome->tag != PEAR_RESULT ? pear_result(1, outcome) : outcome;
+        return join_result(args[0], outcome);
     }
     if (!strcmp(op, "lock")) return pear_result(1, resource_value(c, RESOURCE_LOCK));
     Resource *r = get_resource(c, args[0], RESOURCE_LOCK);
     if (!r) return NULL;
     if (!strcmp(op, "acquire")) {
-        for (;;) {
-            if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return NULL; }
-            mutex_lock(&r->mutex);
-            if (!r->locked) { r->locked = 1; r->lock_owner = pthread_self(); mutex_unlock(&r->mutex); return pear_result(1, pear_unit()); }
-            if (pthread_equal(r->lock_owner, pthread_self())) { mutex_unlock(&r->mutex); return error_result(c, type, "lock is not recursive"); }
-            mutex_unlock(&r->mutex);
-            struct timespec delay = {0, 1000000}; nanosleep(&delay, NULL);
-        }
+        PearValue *out = NULL;
+        lock_acquire(c, r, NULL, &out);
+        return out;
     }
     if (!strcmp(op, "release")) {
-        mutex_lock(&r->mutex);
-        int owner = r->locked && pthread_equal(r->lock_owner, pthread_self());
-        if (owner) r->locked = 0;
-        mutex_unlock(&r->mutex);
-        return owner ? pear_result(1, pear_unit()) : error_result(c, type, "lock is not owned by this thread");
+        if (!lock_release(c, r)) return error_result(c, type, "lock is not owned by this task");
+        return pear_result(1, pear_unit());
     }
     return error_result(c, type, "unknown Concurrency operation");
-#endif
 }
 PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValue *const *args) {
     if (pear_cancelled(c)) { pear_fail(c, "task cancelled"); return NULL; }
@@ -3684,9 +3949,9 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (USES(STRING) && !strncmp(name, "pear.runtime.string.", 20)) return primitive_string(c, name + 20, count, args);
     if (!strcmp(name, "print") || !strcmp(name, "log")) {
         if (!arity(c, count, 1)) return NULL;
-        mutex_lock(&c->shared->mutex);
+        mutex_lock(&c->shared->output_mutex);
         print_value(c->shared->output, args[0]); fputc('\n', c->shared->output); fflush(c->shared->output);
-        mutex_unlock(&c->shared->mutex);
+        mutex_unlock(&c->shared->output_mutex);
         return pear_unit();
     }
     if (!strcmp(name, "len")) return arity(c, count, 1) ? pear_nat(pear_length(c, args[0])) : NULL;
@@ -3729,3 +3994,29 @@ PearValue *pear_builtin(PearContext *c, const char *name, size_t count, PearValu
     if (USES(CONCURRENCY) && !strncmp(name, "std.concurrency.", 16)) return concurrency_call(c, name + 16, count, args);
     pear_fail(c, "unknown native function or builtin"); return NULL;
 }
+
+#if defined(PEAR_ASYNC)
+#include "pear_wait.c"
+#endif
+
+/* Pass scalars by address across generated-code boundaries. Clang's aggregate
+ * calling convention differs between native and wasm32 targets. */
+void pear_ir_unbox(PearContext *c, const PearValue *v, PearScalar *out) { *out = pear_unbox(c, v); }
+void pear_ir_unbox_owned(PearContext *c, PearValue *v, PearScalar *out) { *out = pear_unbox_owned(c, v); }
+PearValue *pear_ir_box(const PearScalar *v) { return pear_box(*v); }
+void pear_ir_operate_scalar(PearContext *c, PearOperator op, const PearScalar *a, const PearScalar *b, PearScalar *out) {
+    *out = pear_operate_scalar(c, op, *a, *b);
+}
+void pear_ir_test(PearContext *c, PearOperator op, const PearValue *a, const PearValue *b, PearScalar *out) {
+    *out = pear_test(c, op, a, b);
+}
+void pear_ir_negate(PearContext *c, const PearScalar *v, PearScalar *out) { *out = pear_negate(c, *v); }
+int pear_ir_is_scalar(const PearValue *v, const PearScalar *scalar) { return pear_is_scalar(v, *scalar); }
+const PearValue *pear_ir_index_at(PearContext *c, const PearValue *v, const PearScalar *i) { return pear_index_at(c, v, *i); }
+void pear_ir_set_index_at(PearContext *c, PearValue *v, const PearScalar *i, PearValue *owned) { pear_set_index_at(c, v, *i, owned); }
+PearValue *pear_ir_index_take_at(PearContext *c, PearValue *v, const PearScalar *i) { return pear_index_take_at(c, v, *i); }
+void pear_ir_byte_at(PearContext *c, const PearValue *v, const PearScalar *i, PearScalar *out) { *out = pear_byte_at(c, v, *i); }
+void pear_ir_byte(PearContext *c, const PearValue *v, size_t i, PearScalar *out) { *out = pear_byte(c, v, i); }
+int pear_ir_truth(PearContext *c, const PearScalar *v) { return pear_truth(c, *v); }
+int64_t pear_ir_scalar_to_int(PearContext *c, const PearScalar *v) { return pear_scalar_to_int(c, *v); }
+uint64_t pear_ir_scalar_to_nat(PearContext *c, const PearScalar *v) { return pear_scalar_to_nat(c, *v); }

@@ -30,6 +30,7 @@ use ownership::{Binding, Environment};
 enum Resource<'a> {
     Destructor(&'a str),
     Parameter(&'a str),
+    Task,
     Opaque,
 }
 
@@ -78,6 +79,7 @@ struct FunctionContext {
 struct LoopFrame {
     scope_depth: usize,
     owner_depth: usize,
+    writes: BTreeSet<ownership::Place>,
     breaks: Vec<Environment>,
     continues: Vec<Environment>,
 }
@@ -103,10 +105,14 @@ struct Checker {
     generics: BTreeSet<String>,
     loop_depth: usize,
     loop_frames: Vec<LoopFrame>,
-    task_scopes: Vec<u64>,
+    // Only written scopes grant permission to start an OS thread.
+    task_scopes: Vec<usize>,
     spawning: Option<u64>,
     future_names: Vec<BTreeSet<String>>,
-    task_groups: BTreeMap<u64, u64>,
+    task_groups: BTreeMap<u64, usize>,
+    task_choices: BTreeMap<u64, BTreeSet<u64>>,
+    async_sites: BTreeMap<u64, Span>,
+    awaited_results: BTreeSet<NodeId>,
     next_identity: u64,
     emit: bool,
     reused: BTreeSet<String>,
@@ -178,7 +184,7 @@ impl Checker {
         let mut previous_functions = BTreeMap::new();
         let builtin_bounds = pear_runtime::builtin_bounds();
         let mut policy = BTreeSet::from([format!(
-            "source-stdlib-call-contracts-v5:{builtin_bounds:?}"
+            "source-stdlib-call-contracts-v6:{builtin_bounds:?}"
         )]);
         if result.entry.program.has_views || result.modules.contains_key("std.ui") {
             policy.insert("view-build-contracts-v1".into());
@@ -234,6 +240,9 @@ impl Checker {
             spawning: None,
             future_names: vec![],
             task_groups: BTreeMap::new(),
+            task_choices: BTreeMap::new(),
+            async_sites: BTreeMap::new(),
+            awaited_results: BTreeSet::new(),
             next_identity: 1,
             emit: true,
             reused,
@@ -419,7 +428,13 @@ impl Checker {
             self.generics.clear();
             self.task_scopes.clear();
             self.provided_effects.clear();
-            self.check_statements(&unit.program.statements, &unit.program.span, false, false);
+            self.check_statements(
+                &unit.program.statements,
+                &unit.program.span,
+                false,
+                false,
+                Some(0),
+            );
             self.globals
                 .insert(module.clone(), self.environment.clone());
         }
@@ -575,7 +590,11 @@ impl Checker {
     }
 
     fn linear_type(&self, ty: &Type) -> bool {
-        self.any_resource(ty, |_| true)
+        self.any_resource(ty, |resource| !matches!(resource, Resource::Task))
+    }
+
+    fn carries_task(&self, ty: &Type) -> bool {
+        contains_task(ty) || self.any_resource(ty, |resource| matches!(resource, Resource::Task))
     }
 
     fn any_resource(&self, ty: &Type, mut matches: impl FnMut(Resource<'_>) -> bool) -> bool {
@@ -654,7 +673,9 @@ impl Checker {
                     visit(checker, ok, matches, visiting)
                         || visit(checker, error, matches, visiting)
                 }
-                Type::Task(value) => visit(checker, value, matches, visiting),
+                Type::Task(value) => {
+                    matches(Resource::Task) || visit(checker, value, matches, visiting)
+                }
                 Type::Function(function) => {
                     function
                         .call_contracts

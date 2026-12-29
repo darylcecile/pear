@@ -368,7 +368,12 @@ impl Checker {
 
     pub(crate) fn task_identity(&self, expression: &Expr) -> Option<u64> {
         match &expression.kind {
-            ExprKind::Spawn(_) => Some(expression.id.0),
+            ExprKind::Spawn(_) | ExprKind::Async(_) => Some(expression.id.0),
+            ExprKind::If { .. } | ExprKind::Match { .. }
+                if self.task_choices.contains_key(&expression.id.0) =>
+            {
+                Some(expression.id.0)
+            }
             ExprKind::Call { callee, .. } if matches!(self.result.types.get(&callee.id), Some(Type::Function(function)) if function.call_contracts.contains(THREAD)) => {
                 Some(expression.id.0)
             }
@@ -377,8 +382,46 @@ impl Checker {
         }
     }
 
+    fn selected_tasks(&self, task: u64) -> BTreeSet<u64> {
+        self.task_choices
+            .get(&task)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from([task]))
+    }
+
+    // Awaiting a branch result observes a task only if every path on
+    // which that task remains live also returns its handle.
+    pub(crate) fn record_task_choice(
+        &mut self,
+        id: u64,
+        branches: &[Environment],
+        handles: &[Option<u64>],
+    ) {
+        let choices = handles
+            .iter()
+            .map(|handle| {
+                handle
+                    .map(|task| self.selected_tasks(task))
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        let mut selected = choices.iter().flatten().copied().collect::<BTreeSet<_>>();
+        for (branch, choice) in branches.iter().zip(&choices) {
+            selected.retain(|task| {
+                choice.contains(task)
+                    || (!branch.unobserved.contains_key(task)
+                        && !branch.loans.iter().any(|loan| loan.task == Some(*task)))
+            });
+        }
+        self.task_choices.insert(id, selected);
+    }
+
     pub(crate) fn finish_task(&mut self, value: &Expr) {
-        if let Some(task) = self.task_identity(value) {
+        let Some(handle) = self.task_identity(value) else {
+            return;
+        };
+        for task in self.selected_tasks(handle) {
+            self.environment.unobserved.remove(&task);
             if let Some(next) = self.spawning {
                 for loan in &mut self.environment.loans {
                     if loan.task == Some(task) {
@@ -390,6 +433,30 @@ impl Checker {
                     .loans
                     .retain(|loan| loan.task != Some(task));
             }
+        }
+    }
+
+    // Depth zero is the implicit group. A loop exit only joins written
+    // scopes inside the loop; a function exit joins all its groups.
+    pub(crate) fn join_groups(&mut self, depth: usize) {
+        let exits = |task: &u64| {
+            self.task_groups
+                .get(task)
+                .is_some_and(|group| *group >= depth)
+        };
+        self.environment
+            .loans
+            .retain(|loan| !loan.task.as_ref().is_some_and(exits));
+        let pending = self
+            .environment
+            .unobserved
+            .keys()
+            .copied()
+            .filter(exits)
+            .collect::<Vec<_>>();
+        for task in pending {
+            let errors = self.environment.unobserved.remove(&task).unwrap();
+            self.propagate_errors(&errors, &self.async_sites[&task].clone());
         }
     }
 

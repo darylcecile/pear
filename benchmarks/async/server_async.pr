@@ -1,0 +1,22 @@
+import service.{reply}
+import std.cli as cli
+import std.net as net
+
+let requests = try cli.args()[0].to_nat()
+var listener = try net.tcp_listen("127.0.0.1", 0)
+log(try net.tcp_local_port(listener))
+
+var accepted = 0
+scope {
+  while accepted < requests {
+    // An idle listener returns an error after five seconds. Listen again.
+    match net.tcp_accept(mut listener) {
+      Ok(peer) => {
+        async reply(take peer)
+        accepted += 1
+      }
+      Err(_) => {}
+    }
+  }
+}
+log("served " + accepted.to_string())

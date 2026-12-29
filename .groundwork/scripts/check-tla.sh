@@ -8,7 +8,7 @@ if [[ "$PWD" != "$root" ]]; then
 fi
 
 version=1.8.0
-checksum=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+checksum=660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8
 url="https://github.com/tlaplus/tlaplus/releases/download/v${version}/tla2tools.jar"
 cache="$root/.groundwork/tmp/tla-tools/$version"
 jar="$cache/tla2tools.jar"
@@ -33,14 +33,21 @@ fail() {
   exit 1
 }
 
+# GNU and macOS sha256sum have different check options but the same output.
+matches_checksum() {
+  local digest
+  digest="$(sha256sum "$1")"
+  [[ "${digest%% *}" == "$checksum" ]]
+}
+
 if [[ ! -f "$jar" ]]; then
   curl --fail --location --silent --show-error --retry 2 \
     --connect-timeout 20 --max-time 120 "$url" -o "$work/tla2tools.jar"
-  printf '%s  %s\n' "$checksum" "$work/tla2tools.jar" | sha256sum --check --status \
+  matches_checksum "$work/tla2tools.jar" \
     || fail "Downloaded TLC checksum does not match the pinned release."
   mv -- "$work/tla2tools.jar" "$jar"
 fi
-printf '%s  %s\n' "$checksum" "$jar" | sha256sum --check --status \
+matches_checksum "$jar" \
   || fail "Cached TLC checksum does not match the pinned release."
 {
   printf 'TLA+ tools: %s\nURL: %s\nSHA-256: %s\n' "$version" "$url" "$checksum"
@@ -49,13 +56,15 @@ printf '%s  %s\n' "$checksum" "$jar" | sha256sum --check --status \
 : > "$evidence/commands.txt"
 : > "$evidence/summary.txt"
 
+# Pass a violated invariant only if the model must fail.
 run_model() {
-  local name="$1" module="$2" config="$3" expected="$4" code=0
+  local name="$1" module="$2" config="$3" violated="${4:-}" expected=0 code=0
+  [[ -z "$violated" ]] || expected=12
   local log="$evidence/$name.log"
   local command=(java "-Djava.io.tmpdir=$work/java-tmp" -XX:+UseParallelGC -Xmx512m
     -cp "$jar" tlc2.TLC -workers 1 -seed 1 -fp 0 -noGenerateSpecTE
     -metadir "$work/$name" -dump "$evidence/$name.dump"
-    -config "verification/tla/$config.cfg" "verification/tla/$module.tla")
+    -config "$config" "verification/tla/$module.tla")
   printf '%q ' timeout 90s "${command[@]}" >> "$evidence/commands.txt"
   printf '\n' >> "$evidence/commands.txt"
   timeout 90s "${command[@]}" > "$log" 2>&1 || code=$?
@@ -72,10 +81,8 @@ run_model() {
       fail "$name reported a TLC error."
     fi
   else
-    grep -Fq "Error: Invariant PassingCompletion is violated." "$log" \
+    grep -Fq "Error: Invariant $violated is violated." "$log" \
       || fail "$name did not report the expected invariant violation."
-    grep -Fq 'phase = "Completed"' "$log" \
-      || fail "$name did not retain a completion counterexample."
     [[ "$(grep -c '^Error:' "$log")" == 2 ]] \
       || fail "$name reported an additional error."
     grep -Fq "Error: The behavior up to this point is:" "$log" \
@@ -83,6 +90,26 @@ run_model() {
   fi
   grep -E '[0-9]+ states generated, [0-9]+ distinct states found' "$log" \
     | tee -a "$evidence/summary.txt"
+}
+
+# Check only the named invariant, so that an earlier one cannot hide it.
+run_defect() {
+  local name="$1" module="$2" defect="$3" violated="$4"
+  local config="$evidence/$name.cfg"
+  printf 'CONSTANT Defect = "%s"\nSPECIFICATION Spec\nINVARIANT %s\n' \
+    "$defect" "$violated" > "$config"
+  run_model "$name" "$module" "$config" "$violated"
+}
+
+# Require one reachable state that matches every pattern.
+assert_reachable() {
+  local name="$1" label="$2"
+  shift 2
+  awk 'BEGIN {RS=""; for (i = 1; i < ARGC - 1; i++) {want[i]=ARGV[i]; ARGV[i]=""}}
+    {for (i in want) if ($0 !~ want[i]) next; found=1; exit}
+    END {exit !found}' "$@" "$evidence/$name.dump" \
+    || fail "$name did not reach: $label."
+  printf '%s reaches: %s\n' "$name" "$label" | tee -a "$evidence/summary.txt"
 }
 
 assert_count() {
@@ -95,14 +122,16 @@ assert_count() {
     | tee -a "$evidence/summary.txt"
 }
 
-run_model quiz Quiz Quiz 0
+run_model quiz Quiz verification/tla/Quiz.cfg
 assert_count quiz '^State [0-9]+:' 123
 assert_count quiz 'phase = "Completed"' 21
-run_model quiz-blocked Quiz QuizBlocked 0
+run_model quiz-blocked Quiz verification/tla/QuizBlocked.cfg
 assert_count quiz-blocked '^State [0-9]+:' 102
 assert_count quiz-blocked 'phase = "Completed"' 0
-run_model quiz-missing-guard Quiz QuizMissingGuard 12
-run_model ownership Ownership Ownership 0
+run_model quiz-missing-guard Quiz verification/tla/QuizMissingGuard.cfg PassingCompletion
+grep -Fq 'phase = "Completed"' "$evidence/quiz-missing-guard.log" \
+  || fail "quiz-missing-guard did not retain a completion counterexample."
+run_model ownership Ownership verification/tla/Ownership.cfg
 grep -Eq 'readers = .*"reader1".*"reader2"' "$evidence/ownership.dump" \
   || fail "The ownership model did not reach two concurrent readers."
 grep -Fq 'writer = "writer"' "$evidence/ownership.dump" \
@@ -111,8 +140,8 @@ grep -Fq 'releasedBy = "store"' "$evidence/ownership.dump" \
   || fail "The ownership model did not reach cleanup after take."
 echo "ownership: two readers, a mutable borrow, and new-owner cleanup are reachable." \
   | tee -a "$evidence/summary.txt"
-run_model tasks Tasks Tasks 0
-run_model tasks-live Tasks TasksLive 0
+run_model tasks Tasks verification/tla/Tasks.cfg
+run_model tasks-live Tasks verification/tla/TasksLive.cfg
 awk 'BEGIN {RS=""}
   /phase = "Exited"/ && /awaited = \{\}/ && /firstFailure = "none"/ &&
     /Succeeded/ && !/Unstarted/ {found=1}
@@ -124,6 +153,42 @@ awk 'BEGIN {RS=""}
   || fail "The task model did not join a failed task and a cancelled sibling."
 echo "tasks: successful implicit join and failed/cancelled sibling join are reachable." \
   | tee -a "$evidence/summary.txt"
-echo "PASS: finite safety, quiz reachability, and fair task termination." \
+
+run_model async-group AsyncGroup verification/tla/AsyncGroup.cfg
+assert_reachable async-group "an Err result with a sibling still running" \
+  'stage = "Body"' 'a [|]-> "Err"' 'b [|]-> "Running"' 'failure = "none"'
+assert_reachable async-group "an automatic group that handles both errors" \
+  'written = FALSE' 'stage = "Exited"' 'a [|]-> "Err", b [|]-> "Err"' \
+  'a [|]-> "Observed", b [|]-> "Observed"' 'failure = "none"'
+assert_reachable async-group "a propagated error that cancels a sibling" \
+  'written = FALSE' 'stage = "Exited"' 'cause = "propagated"' \
+  'failure = "a"' 'b [|]-> "Cancelled"'
+assert_reachable async-group "a discarded error reported after its sibling succeeds" \
+  'written = FALSE' 'stage = "Exited"' 'cause = "unobserved"' 'failure = "a"' \
+  'a [|]-> "Dropped"' 'b [|]-> "Ok"'
+assert_reachable async-group "a spawn failure that cancels an async sibling" \
+  'stage = "Exited"' 'cause = "spawn"' 'a [|]-> "async", b [|]-> "spawn"' \
+  'a [|]-> "Cancelled"'
+run_model async-group-live AsyncGroup verification/tla/AsyncGroupLive.cfg
+run_defect async-group-err-cancels AsyncGroup err-cancels CancellationHasCause
+run_defect async-group-early-release AsyncGroup early-release OwnersOutliveTasks
+run_defect async-group-lost-error AsyncGroup lost-error NoSilentError
+
+run_model async-wait AsyncWait verification/tla/AsyncWait.cfg
+assert_reachable async-wait "an event before the task gives up its worker" \
+  'pause = "Registered"' 'winner = <<"io", "unused", "unused">>' 'cancel = FALSE'
+assert_reachable async-wait "a late event after the second wait starts" \
+  'pause = "Waiting"' 'winner = <<"timer", "pending", "unused">>' '<<1, "io">>'
+assert_reachable async-wait "cancellation during a pause" \
+  'pause = "Waiting"' 'winner = <<"cancel", "unused", "unused">>'
+assert_reachable async-wait "cleanup that waits for the host off its worker" \
+  'mode = "Cleanup"' 'pause = "Waiting"' 'runners = [{][}]' 'cancel = TRUE'
+assert_reachable async-wait "a late event after a cancelled task is released" \
+  'frame = "Released"' 'outcome = "Cancelled"' 'winner = <<"cancel"' '<<1, "io">>'
+run_model async-wait-live AsyncWait verification/tla/AsyncWaitLive.cfg
+run_defect async-wait-lost-wake AsyncWait lost-wake NoLostWake
+run_defect async-wait-double-resume AsyncWait wake-running OneWorkerPerTask
+run_defect async-wait-early-release AsyncWait early-release ReleaseAfterCompletion
+echo "PASS: finite safety, seeded defects, reachability, and fair progress." \
   | tee -a "$evidence/summary.txt"
 echo "Evidence: $evidence"

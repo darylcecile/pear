@@ -60,11 +60,11 @@ jobs:
           brew install llvm@20 openssl@3 lld@20 coreutils
           echo "LLVM_SYS_201_PREFIX=$(brew --prefix llvm@20)" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
-      - name: Build the release compiler, language server and UI host
+      - name: Build the release compiler, language server, UI host and task scheduler
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 build --locked --release -p pear-cli -p pear-lsp --bins
-          cargo +1.100.1 build --release -p pear-ui-host --locked
+          cargo +1.100.1 build --release -p pear-ui-host -p pear-scheduler --locked
       - name: Check UI lifetime and task handling under sanitizers
         run: |
           cc=clang-20

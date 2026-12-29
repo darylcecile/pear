@@ -1,42 +1,88 @@
 use super::*;
-use crate::lower::Function;
+use pear_core::{SourceFile, contracts::ModuleUnit};
 
 fn compiler() -> Compiler {
     let tools = toolchain::discover_toolchain(false).unwrap();
-    let options = BuildOptions {
+    let mut options = BuildOptions {
         target: Target::Jit,
         cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-jit-unit"),
         ..Default::default()
     };
+    let work = WorkDir::new(&options).unwrap();
+    options.cache_dir = work.path.join("cache");
+    let source = SourceFile::new(
+        "sum.pr",
+        "fn sum(a: Int, b: Int) -> Int { a + b }\nfn broken() -> Nat { 5 }\nlog(sum(19, 23))\nlog(broken())",
+    );
+    let program = pear_parser::parse(&source).unwrap();
+    let checked = pear_checker::check(ModuleUnit { source, program }, BTreeMap::new());
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let mut program = lower::lower(&checked, true).unwrap();
+    program.prune();
     Compiler {
-        engine: Engine::new(&tools).unwrap(),
+        engine: Engine::new(&tools, None).unwrap(),
         cache: Cache::new(&tools, &options, false).unwrap(),
-        work: WorkDir::new(&options).unwrap(),
-        program: Lowered {
-            functions: BTreeMap::new(),
-            dependencies: BTreeMap::new(),
-        },
+        work,
+        program,
         compiled: BTreeMap::new(),
     }
+}
+
+fn corrupt(compiler: &Compiler) -> std::path::PathBuf {
+    let context = Context::new();
+    let function = &compiler.program.functions["__main__.broken"];
+    compiler
+        .cache
+        .jit_module(
+            &context,
+            &compiler.program,
+            Some((function, Part::Full)),
+            &compiler.work.path,
+        )
+        .unwrap();
+    let cached = fs::read_dir(compiler.work.path.join("cache/llvm-artifacts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "bc"))
+        .unwrap();
+    fs::write(&cached, "not LLVM IR").unwrap();
+    cached
 }
 
 #[test]
 fn orc_materialization_reuses_address_and_reports_ir_failures() {
     let mut compiler = compiler();
-    compiler.program.functions.insert(
-        "unit.sum".into(),
-        Function {
-            name: "unit.sum".into(),
-            symbol: "sum".into(),
-            modes: "".into(),
-            source: "int sum(int left,int right){return left+right;}".into(),
-        },
-    );
-    let address = compiler.materialize("unit.sum").unwrap();
-    let sum: unsafe extern "C" fn(i32, i32) -> i32 =
-        unsafe { std::mem::transmute(address as usize) };
-    assert_eq!(unsafe { sum(19, 23) }, 42);
-    assert_eq!(compiler.materialize("unit.sum").unwrap(), address);
+    let cached = corrupt(&compiler);
+    compiler
+        .bootstrap(&runtime_flags(false, false, false, "0"))
+        .unwrap();
+    let direct = compiler.variant("__main__.sum", "d").unwrap();
+    let boxed = &compiler.program.functions["__main__.sum"].symbol;
+    assert!(compiler.engine.lookup(boxed).is_err());
+    let address = compiler.materialize("__main__.sum").unwrap();
+    assert_eq!(compiler.variant("__main__.sum", "d").unwrap(), direct);
+    unsafe {
+        let new: unsafe extern "C" fn() -> *mut c_void =
+            std::mem::transmute(compiler.engine.lookup("pear_context_new").unwrap() as usize);
+        let int: unsafe extern "C" fn(i64) -> *mut c_void =
+            std::mem::transmute(compiler.engine.lookup("pear_int").unwrap() as usize);
+        let read: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i64 =
+            std::mem::transmute(compiler.engine.lookup("pear_as_int").unwrap() as usize);
+        let release: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(compiler.engine.lookup("pear_drop").unwrap() as usize);
+        let free: unsafe extern "C" fn(*mut c_void) =
+            std::mem::transmute(compiler.engine.lookup("pear_context_free").unwrap() as usize);
+        let sum: PearFunction = std::mem::transmute(address as usize);
+        let ctx = new();
+        let args = [int(19), int(23)];
+        let result = sum(ctx, args.len(), args.as_ptr());
+        assert_eq!(read(ctx, result), 42);
+        for value in [args[0], args[1], result] {
+            release(ctx, value);
+        }
+        free(ctx);
+    }
+    assert_eq!(compiler.materialize("__main__.sum").unwrap(), address);
     assert_eq!(compiler.compiled.len(), 1);
     assert!(
         compiler.engine.lookup("missing_symbol").unwrap_err()[0]
@@ -47,51 +93,74 @@ fn orc_materialization_reuses_address_and_reports_ir_failures() {
     assert!(
         compiler
             .engine
-            .add_ir(&compiler.work.path.join("missing.ll"))
+            .add_ir(&compiler.work.path.join("missing.bc"))
             .is_err()
     );
-    let invalid = compiler.work.path.join("invalid.ll");
+    let invalid = compiler.work.path.join("invalid.bc");
     fs::write(&invalid, "not LLVM IR").unwrap();
     assert!(
         compiler.engine.add_ir(&invalid).unwrap_err()[0]
             .message
-            .contains("expected")
+            .contains("bitcode parse failed")
     );
     use std::os::unix::ffi::OsStringExt;
-    let nul = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"invalid\0.ll".to_vec()));
+    let nul = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"invalid\0.bc".to_vec()));
     assert!(compiler.engine.add_ir(&nul).is_err());
-    let source = "int corrupt_ir_test(void){return 1;}";
-    let (cached, _) = compiler
-        .cache
-        .artifact(source, "ll", &compiler.work.path)
-        .unwrap();
-    fs::write(&cached, "not LLVM IR").unwrap();
-    compiler.program.functions.insert(
-        "corrupt".into(),
-        Function {
-            name: "corrupt".into(),
-            symbol: "corrupt_ir_test".into(),
-            modes: "".into(),
-            source: source.into(),
-        },
-    );
-    assert!(compiler.materialize("corrupt").is_err());
-    fs::remove_file(cached).unwrap();
-    compiler.program.functions.insert(
-        "bad-export".into(),
-        Function {
-            name: "bad-export".into(),
-            symbol: "absent_export".into(),
-            modes: "".into(),
-            source: "int actual_export(void){return 1;}".into(),
-        },
-    );
+    assert!(compiler.materialize("__main__.broken").is_err());
+    let context = Context::new();
+    let machine = llvm::Machine::new(&BuildOptions::default()).unwrap();
+    let module = machine.module(&context, "wrong-export").unwrap();
+    module.write_bitcode(&cached).unwrap();
     assert!(
-        compiler.materialize("bad-export").unwrap_err()[0]
+        compiler.materialize("__main__.broken").unwrap_err()[0]
             .message
             .contains("not found")
     );
     assert_eq!(compiler.compiled.len(), 1);
+}
+
+#[test]
+fn invalid_blocks_fail_before_optimization_and_duplicate_exports_fail_at_link() {
+    use llvm_sys::core::*;
+    let context = Context::new();
+    let machine = llvm::Machine::new(&BuildOptions::default()).unwrap();
+    let mut module = machine.module(&context, "bad-block").unwrap();
+    let work = WorkDir::new(&BuildOptions {
+        cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-jit-unit"),
+        ..Default::default()
+    })
+    .unwrap();
+    let path = work.path.join("example.bc");
+    unsafe {
+        let ctx = LLVMGetModuleContext(module.raw);
+        let ty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), ptr::null_mut(), 0, 0);
+        let function = LLVMAddFunction(module.raw, c"example".as_ptr(), ty);
+        let block = LLVMAppendBasicBlockInContext(ctx, function, c"start".as_ptr());
+        let diagnostic = &machine.optimize(&module).unwrap_err()[0];
+        assert_eq!(diagnostic.code, "P500");
+        assert!(diagnostic.message.contains("terminator"), "{diagnostic:?}");
+        module.write_bitcode(&path).unwrap();
+        let cached = context.read(&path).err().unwrap();
+        assert_eq!(cached[0].code, "P500");
+        assert!(cached[0].message.contains("terminator"), "{cached:?}");
+        let builder = LLVMCreateBuilderInContext(ctx);
+        LLVMPositionBuilderAtEnd(builder, block);
+        LLVMBuildRetVoid(builder);
+        LLVMDisposeBuilder(builder);
+    }
+    machine.optimize(&module).unwrap();
+    module.write_bitcode(&path).unwrap();
+    let other = Context::new();
+    let foreign = other.read(&path).unwrap();
+    let errors = module.link(foreign).unwrap_err();
+    assert_eq!(errors[0].code, "P500");
+    assert!(errors[0].message.contains("different contexts"));
+    let duplicate = context.read(&path).unwrap();
+    assert!(
+        module.link(duplicate).unwrap_err()[0]
+            .message
+            .contains("example")
+    );
 }
 
 unsafe extern "C" fn collect_error(context: *mut c_void, text: *const c_char) {
@@ -105,16 +174,8 @@ unsafe extern "C" fn collect_error(context: *mut c_void, text: *const c_char) {
 
 #[test]
 fn lazy_resolver_contains_failures_at_the_c_boundary() {
-    let mut compiler = compiler();
-    compiler.program.functions.insert(
-        "broken".into(),
-        Function {
-            name: "broken".into(),
-            symbol: "broken".into(),
-            modes: "".into(),
-            source: "this is not valid C".into(),
-        },
-    );
+    let compiler = compiler();
+    corrupt(&compiler);
     let mut state = ResolverState {
         compiler: Mutex::new(compiler),
         fail: collect_error,
@@ -124,7 +185,7 @@ fn lazy_resolver_contains_failures_at_the_c_boundary() {
     let user = (&mut state as *mut ResolverState).cast();
     unsafe {
         assert!(resolve(context, c"absent".as_ptr(), user).is_none());
-        assert!(resolve(context, c"broken".as_ptr(), user).is_none());
+        assert!(resolve(context, c"__main__.broken".as_ptr(), user).is_none());
         assert!(resolve(context, [255u8, 0].as_ptr().cast(), user).is_none());
     }
     {
@@ -160,13 +221,18 @@ fn lazy_resolver_contains_failures_at_the_c_boundary() {
 #[test]
 fn compiler_reports_tool_io_and_library_load_failures() {
     let mut compiler = compiler();
-    assert!(compiler.module("not valid C").is_err());
+    assert!(
+        compiler
+            .bootstrap(&["-invalid-compiler-option".into()])
+            .is_err()
+    );
     let invalid_library = compiler.work.path.join("not-a-library.so");
     fs::write(&invalid_library, "not a shared object").unwrap();
     let mut tools = toolchain::discover_toolchain(false).unwrap();
+    assert!(Engine::new(&tools, Some(&invalid_library)).is_err());
     tools.llvm_library = invalid_library;
     assert!(
-        Engine::new(&tools).err().unwrap()[0]
+        Engine::new(&tools, None).err().unwrap()[0]
             .message
             .contains("cannot load")
     );
@@ -174,7 +240,7 @@ fn compiler_reports_tool_io_and_library_load_failures() {
     fs::write(&file, "file").unwrap();
     let original = compiler.work.path.clone();
     compiler.work.path = file;
-    assert!(compiler.module("int inaccessible;").is_err());
+    assert!(compiler.bootstrap(&[]).is_err());
     compiler.work.path = original;
 }
 
@@ -184,7 +250,7 @@ fn engine_rejects_an_unloadable_runtime_dependency() {
     if std::env::var_os("PEAR_MISSING_RUNTIME_LIBRARY").is_some() {
         let tools = toolchain::discover_toolchain(false).unwrap();
         assert!(
-            Engine::new(&tools).err().unwrap()[0]
+            Engine::new(&tools, None).err().unwrap()[0]
                 .message
                 .contains("runtime library")
         );

@@ -41,20 +41,21 @@ toolkit="$stage/$name"
 "$clang" --version | grep -q 'clang version 20\.'
 cp "$binary" "$toolkit/bin/pear"
 cp "$lsp" "$toolkit/bin/pear-lsp"
-cp "$root/runtime/"{pear_runtime.c,pear_runtime.h,pear_scalar.h,pear_cli.c,pear_std.c,pear_packed.c,pear_document.c,pear_batch.c,pear_native.h,pear_process.c,pear_regex.c,pear_captures.c,pear_unicode.c,pear_categories.inc} \
-  "$toolkit/share/pear/runtime/"
+cp "$root/runtime/"*.{c,h,inc} "$toolkit/share/pear/runtime/"
 cp -R "$root/runtime/desktop" "$toolkit/share/pear/runtime/"
-mkdir "$toolkit/share/pear/runtime/ui"
+mkdir "$toolkit/share/pear/runtime/"{ui,scheduler}
 cp "$root/runtime/ui/"{bindings.c,pear_ui.h} "$toolkit/share/pear/runtime/ui/"
-ui_lib=$(dirname "$binary")/libpear_ui_host
+libraries=$(dirname "$binary")
 case "$platform" in
   linux-*) shared=so ;;
   macos-*) shared=dylib ;;
 esac
-if [[ $(dirname "$binary") == "$root/target/release" ]]; then
+if [[ $libraries == "$root/target/release" ]]; then
   (cd "$root" && cargo build --release -p pear-ui-host --locked)
+  (cd "$root" && cargo build --release -p pear-scheduler --lib --locked)
 fi
-cp "$ui_lib.a" "$ui_lib.$shared" "$toolkit/share/pear/runtime/ui/"
+cp "$libraries/libpear_ui_host."{a,$shared} "$toolkit/share/pear/runtime/ui/"
+cp "$libraries/libpear_scheduler."{a,$shared} "$toolkit/share/pear/runtime/scheduler/"
 "$clang" "${flags[@]}" \
   -c "$toolkit/share/pear/runtime/pear_runtime.c" -o "$stage/pear_runtime.o"
 ar rcs "$toolkit/lib/libpear_runtime.a" "$stage/pear_runtime.o"
@@ -84,7 +85,7 @@ This is an automated **main snapshot prerelease**, not a stable version.
 - Snapshot tag: \`$tag\`
 - Platforms: **Ubuntu 24.04 x86_64** and **macOS 15+ on Apple Silicon**.
 - Includes the Pear CLI/compiler, matching \`pear-lsp\` language server, native runtime
-  archive and sources, the native UI host, embedded standard modules, examples and documentation.
+  archive and sources, the native task scheduler and UI host, embedded standard modules, examples and documentation.
 - Install the separate \`pear-language-$tag.vsix\` from this release with
   \`pear lsp install --vsix pear-language-$tag.vsix\`, or from VS Code directly.
 

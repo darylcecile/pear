@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn live_output_writes_each_line_once_without_capturing_it() {
+    if std::env::var_os("PEAR_LIVE_OUTPUT_CHILD").is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env("PEAR_LIVE_OUTPUT_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.matches("Your name?\n").count(), 1, "{stdout}");
+        return;
+    }
+    let result = checked(r#"log("Your name?")"#);
+    let directory = Directory::new();
+    let live =
+        pear_backend::run_with_output(&result, &[], &directory.options(Target::Jit), true).unwrap();
+    assert_eq!(live.exit_code, 0, "{}", live.stderr);
+    assert_eq!(live.stdout, "");
+}
+
+#[test]
 fn arguments_are_per_invocation_and_preserve_boundaries_on_all_targets() {
     let result = checked(
         r#"

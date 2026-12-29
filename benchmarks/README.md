@@ -101,6 +101,60 @@ for hello and 286,152 bytes for the function workload, including edited builds.
 These are local observations, not a Blood comparison, Apple Silicon
 measurement, or a performance guarantee.
 
+## Async calls
+
+These checks compare `async` with OS threads. They also compare the new
+compiler with the original compiler:
+
+```sh
+bash .groundwork/scripts/check-async.sh progress
+bash .groundwork/scripts/check-async.sh memory
+bash .groundwork/scripts/check-async.sh server
+bash .groundwork/scripts/check-async.sh existing
+```
+
+| Check | It passes when |
+| --- | --- |
+| `progress` | One worker serves client B before client A sends data. Each supported wait lets another task run. |
+| `memory` | An async task uses less physical memory than an OS-thread task, at 64 and 256 live jobs. 10,000 waiting tasks complete. |
+| `server` | The async server sustains more requests each second than the `spawn` server. Replies are correct and memory is stable. |
+| `existing` | Existing programs give the same output. No measurement has a repeatable loss. |
+
+Set these variables if the defaults do not apply:
+
+| Variable | Default |
+| --- | --- |
+| `PEAR_BIN` | The script builds `target/release/pear` and the scheduler. |
+| `PEAR_REFERENCE_BIN` | `.groundwork/tmp/llvm-reference/src/target/release/pear` |
+| `PEAR_CLANG` | Clang 20 from Homebrew or `PATH` |
+| `GROUNDWORK_EVIDENCE_DIR` | `.groundwork/tmp/async-evidence/CHECK` |
+
+Build the reference compiler from the commit before the change. Use the
+release profile. Only `server` and `existing` use the reference compiler.
+
+Run one check at a time on a quiet host. `server` and `existing` need a load
+average of at most half the processor count. A full run waits up to five minutes
+for this load. A smoke run does not wait. If the load stays too high, the check
+continues but its result is inconclusive. `result.json` records the first load
+as `load_initial` and the load at the start of the work as `load_before`.
+
+Exit code 0 is a pass, 1 is a failure and 2 is inconclusive. A missing compiler
+is always inconclusive. Use `--smoke` for a short test of the driver. Use
+`--control` to put the same implementation on each side: OS threads, or the
+original compiler for `existing`. Neither mode can pass.
+
+`server` applies 16 to 1,024 clients to a new server in each run. One quarter of
+the clients send data slowly. The rate is the best step that has no errors and
+meets the response limit. Five separate `spawn` runs at 64 clients set that
+limit before the comparison. The result uses 30 paired rounds.
+
+A slow client waits 20 ms between the two parts of its request. The client
+subtracts this intentional delay from the response time. Thus, p99 does not
+include it.
+
+`existing` alternates the compilers in two batches. A loss counts if the 95%
+interval excludes zero in both batches. For size, each increase is a loss.
+
 ## Regular expressions
 
 Use the [regex benchmark](../docs/regex.md#reproduce-the-comparison) to

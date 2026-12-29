@@ -48,6 +48,17 @@ fn mark(names: &mut BTreeSet<String>, expression: &Expr) {
 }
 
 impl Catalog<'_> {
+    pub(super) fn signature(&self, definition: &Definition) -> Option<&FunctionType> {
+        match &definition.body {
+            Body::Lambda(_, id) => match self.checked.types.get(id) {
+                Some(Type::Function(signature)) => Some(signature),
+                _ => None,
+            },
+            Body::Effect(name, _) => self.checked.functions.get(name),
+            _ => self.checked.functions.get(&definition.name),
+        }
+    }
+
     pub(super) fn base<'t>(&'t self, mut ty: &'t Type) -> &'t Type {
         while let Type::Named(name, _) = ty {
             match self.checked.refinements.get(name) {
@@ -73,6 +84,29 @@ impl Catalog<'_> {
             .types
             .get(&expression.id)
             .is_some_and(|ty| self.is_scalar(ty))
+    }
+
+    pub(super) fn scalar_tuple<'a>(&self, value: &'a Expr, arity: usize) -> Option<&'a [Expr]> {
+        let ExprKind::Tuple(items) = &value.kind else {
+            return None;
+        };
+        (items.len() == arity && items.iter().all(|item| self.scalar_expression(item)))
+            .then_some(items)
+    }
+
+    pub(super) fn scalar_tuple_assignment<'a>(
+        &self,
+        target: &'a Expr,
+        value: &'a Expr,
+        operator: &str,
+    ) -> Option<(&'a [Expr], &'a [Expr])> {
+        let ExprKind::Tuple(targets) = &target.kind else {
+            return None;
+        };
+        if operator != "=" || !targets.iter().all(|t| matches!(t.kind, ExprKind::Name(_))) {
+            return None;
+        }
+        Some((targets, self.scalar_tuple(value, targets.len())?))
     }
 
     pub(super) fn is_struct(&self, ty: &Type) -> bool {
@@ -176,14 +210,17 @@ impl Catalog<'_> {
             if result == Storage::Scalar && !self.scalar_block(body) {
                 result = Storage::Boxed;
             }
-            // A task scope and `try` can both leave a Result behind.
-            walk_block(body, false, &mut |node, _| match node {
+        }
+        if result != Storage::Boxed {
+            // A task group or `try` can leave a Result, even if it runs
+            // only while evaluating an omitted function or constructor argument.
+            definition.walk(&mut |node, _| match node {
                 Node::Statement(Stmt {
                     kind: StmtKind::Scope(_),
                     ..
                 })
                 | Node::Expression(Expr {
-                    kind: ExprKind::Try(_),
+                    kind: ExprKind::Try(_) | ExprKind::Async(_),
                     ..
                 }) => result = Storage::Boxed,
                 Node::Statement(Stmt {
@@ -212,9 +249,9 @@ impl Catalog<'_> {
 
     /// Names whose storage needs an address or can hold a non-scalar value.
     /// The result is per name, so a shadowing binding is boxed with the other.
-    pub(super) fn boxed_names(&self, block: &Block) -> BTreeSet<String> {
+    pub(super) fn boxed_names(&self, definition: &Definition) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
-        walk_block(block, false, &mut |node, nested| match node {
+        definition.walk(&mut |node, nested| match node {
             Node::Statement(Stmt {
                 kind:
                     StmtKind::Provide { provider, .. }
@@ -226,12 +263,23 @@ impl Catalog<'_> {
                 mark(&mut names, provider);
             }
             Node::Statement(statement) => {
-                if let StmtKind::Assignment { target, value, .. } = &statement.kind
-                    && (nested
-                        || !matches!(target.kind, ExprKind::Name(_))
-                        || (!self.scalar_expression(value)
-                            && self.record_expression(value).is_none()))
-                {
+                let StmtKind::Assignment {
+                    target,
+                    value,
+                    operator,
+                } = &statement.kind
+                else {
+                    return;
+                };
+                let direct = match target.kind {
+                    ExprKind::Name(_) => {
+                        self.scalar_expression(value) || self.record_expression(value).is_some()
+                    }
+                    _ => self
+                        .scalar_tuple_assignment(target, value, operator)
+                        .is_some(),
+                };
+                if nested || !direct {
                     mark(&mut names, target);
                 }
             }

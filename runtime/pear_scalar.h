@@ -47,6 +47,23 @@ PearScalar pear_negate(PearContext *context, PearScalar value);
 int pear_is_text(const PearValue *value, const char *data, size_t length);
 int pear_is_scalar(const PearValue *value, PearScalar scalar);
 
+/* Direct LLVM entries use pointers, not target-specific aggregate arguments. */
+void pear_ir_unbox(PearContext *, const PearValue *, PearScalar *out);
+void pear_ir_unbox_owned(PearContext *, PearValue *owned, PearScalar *out);
+PearValue *pear_ir_box(const PearScalar *);
+void pear_ir_operate_scalar(PearContext *, PearOperator, const PearScalar *, const PearScalar *, PearScalar *out);
+void pear_ir_test(PearContext *, PearOperator, const PearValue *, const PearValue *, PearScalar *out);
+void pear_ir_negate(PearContext *, const PearScalar *, PearScalar *out);
+int pear_ir_is_scalar(const PearValue *, const PearScalar *);
+const PearValue *pear_ir_index_at(PearContext *, const PearValue *, const PearScalar *);
+void pear_ir_set_index_at(PearContext *, PearValue *, const PearScalar *, PearValue *owned);
+PearValue *pear_ir_index_take_at(PearContext *, PearValue *, const PearScalar *);
+void pear_ir_byte_at(PearContext *, const PearValue *, const PearScalar *, PearScalar *out);
+void pear_ir_byte(PearContext *, const PearValue *, size_t, PearScalar *out);
+int pear_ir_truth(PearContext *, const PearScalar *);
+int64_t pear_ir_scalar_to_int(PearContext *, const PearScalar *);
+uint64_t pear_ir_scalar_to_nat(PearContext *, const PearScalar *);
+
 /* The checks before every compiled call: record cancellation, then return
  * whether the context may still run the callee. */
 int pear_ready(PearContext *context);

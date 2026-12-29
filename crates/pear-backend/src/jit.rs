@@ -2,16 +2,14 @@ use crate::{
     Result, WorkDir,
     cache::Cache,
     error, io,
-    lower::{self, Lowered},
-    runtime_source, toolchain,
+    llvm::{self, Context, Module, llvm_error},
+    lower::{self, Function, Lowered, Part},
+    runtime_flags, toolchain,
 };
 use llvm_sys::{
-    core::{LLVMCreateMemoryBufferWithContentsOfFile, LLVMDisposeMessage},
-    error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage},
-    ir_reader::LLVMParseIRInContext,
+    error::{LLVMDisposeErrorMessage, LLVMGetErrorMessage},
     orc2::{lljit::*, *},
     support::{LLVMLoadLibraryPermanently, LLVMSearchForAddressOfSymbol},
-    target::{LLVM_InitializeNativeAsmPrinter, LLVM_InitializeNativeTarget},
 };
 use pear_core::contracts::{BuildOptions, CheckResult, RunResult, Target, Toolchain};
 use std::{
@@ -43,30 +41,12 @@ type Bootstrap = unsafe extern "C" fn(
 type Finish = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_int) -> c_int;
 type Fail = unsafe extern "C" fn(*mut c_void, *const c_char);
 
-fn llvm_error(failure: LLVMErrorRef) -> Result<()> {
-    if failure.is_null() {
-        return Ok(());
-    }
-    // LLVM owns the ErrorRef; GetErrorMessage consumes it.
-    unsafe {
-        let message = LLVMGetErrorMessage(failure);
-        let text = CStr::from_ptr(message).to_string_lossy().into_owned();
-        LLVMDisposeErrorMessage(message);
-        Err(error(text))
-    }
-}
-
 struct Engine(LLVMOrcLLJITRef);
 
 impl Engine {
-    fn new(tools: &Toolchain) -> Result<Self> {
+    fn new(tools: &Toolchain, scheduler: Option<&Path>) -> Result<Self> {
+        llvm::initialize()?;
         unsafe {
-            static INITIALIZED: OnceLock<bool> = OnceLock::new();
-            if !INITIALIZED.get_or_init(|| {
-                LLVM_InitializeNativeTarget() == 0 && LLVM_InitializeNativeAsmPrinter() == 0
-            }) {
-                return Err(error("LLVM cannot initialize the native target"));
-            }
             let library = toolchain::path_cstring(&tools.llvm_library)?;
             if LLVMLoadLibraryPermanently(library.as_ptr()) != 0 {
                 return Err(error("cannot load PEAR_LLVM_LIBRARY"));
@@ -99,16 +79,11 @@ impl Engine {
             #[cfg(target_os = "macos")]
             let crypto = toolchain::path_cstring(&toolchain::libcrypto())?;
             #[cfg(not(target_os = "macos"))]
-            let crypto = c"libcrypto.so.3";
-            let mut crypto_generator = ptr::null_mut();
-            llvm_error(LLVMOrcCreateDynamicLibrarySearchGeneratorForPath(
-                &mut crypto_generator,
-                crypto.as_ptr(),
-                prefix,
-                None,
-                ptr::null_mut(),
-            ))?;
-            LLVMOrcJITDylibAddGenerator(dylib, crypto_generator);
+            let crypto = c"libcrypto.so.3".to_owned();
+            engine.load(&crypto)?;
+            if let Some(path) = scheduler {
+                engine.load(&toolchain::path_cstring(path)?)?;
+            }
 
             let mut process_generator = ptr::null_mut();
             llvm_error(LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
@@ -122,39 +97,31 @@ impl Engine {
         }
     }
 
-    fn add_ir(&self, path: &Path) -> Result<()> {
-        let path = toolchain::path_cstring(path)?;
+    fn load(&self, library: &CStr) -> Result<()> {
         unsafe {
-            let context = LLVMOrcCreateNewThreadSafeContext();
-            let mut buffer = ptr::null_mut();
-            let mut message = ptr::null_mut();
-            if LLVMCreateMemoryBufferWithContentsOfFile(path.as_ptr(), &mut buffer, &mut message)
-                != 0
-            {
-                let text = CStr::from_ptr(message).to_string_lossy().into_owned();
-                LLVMDisposeMessage(message);
-                LLVMOrcDisposeThreadSafeContext(context);
-                return Err(error(text));
-            }
-            let mut module = ptr::null_mut();
-            if LLVMParseIRInContext(
-                LLVMOrcThreadSafeContextGetContext(context),
-                buffer,
-                &mut module,
-                &mut message,
-            ) != 0
-            {
-                let text = CStr::from_ptr(message).to_string_lossy().into_owned();
-                LLVMDisposeMessage(message);
-                LLVMOrcDisposeThreadSafeContext(context);
-                return Err(error(text));
-            }
-            let module = LLVMOrcCreateNewThreadSafeModule(module, context);
-            LLVMOrcDisposeThreadSafeContext(context);
+            let mut generator = ptr::null_mut();
+            llvm_error(LLVMOrcCreateDynamicLibrarySearchGeneratorForPath(
+                &mut generator,
+                library.as_ptr(),
+                LLVMOrcLLJITGetGlobalPrefix(self.0),
+                None,
+                ptr::null_mut(),
+            ))?;
+            LLVMOrcJITDylibAddGenerator(LLVMOrcLLJITGetMainJITDylib(self.0), generator);
+            Ok(())
+        }
+    }
+
+    fn add_ir(&self, path: &Path) -> Result<()> {
+        self.add(Context::new().read(path)?)
+    }
+
+    fn add(&self, module: Module) -> Result<()> {
+        unsafe {
             llvm_error(LLVMOrcLLJITAddLLVMIRModule(
                 self.0,
                 LLVMOrcLLJITGetMainJITDylib(self.0),
-                module,
+                module.into_thread_safe(),
             ))
         }
     }
@@ -185,46 +152,62 @@ struct Compiler {
     cache: Cache,
     work: WorkDir,
     program: Lowered,
-    compiled: BTreeMap<String, u64>,
+    // None means the direct body is loaded, but its boxed entry is not.
+    compiled: BTreeMap<String, Option<u64>>,
 }
 
 // All access is under ResolverState's mutex. LLJIT retains code until all tasks join.
 unsafe impl Send for Compiler {}
 
 impl Compiler {
-    fn module(&mut self, source: &str) -> Result<()> {
-        let (ir, _) = self.cache.artifact(source, "ll", &self.work.path)?;
-        self.engine.add_ir(&ir)
+    fn bootstrap(&self, flags: &[String]) -> Result<()> {
+        let (ir, _) = self.cache.runtime(flags, &self.work.path)?;
+        self.engine.add_ir(&ir)?;
+        self.add_module(None)
+    }
+
+    fn add_module(&self, unit: Option<(&Function, Part)>) -> Result<()> {
+        let context = Context::new();
+        self.engine.add(
+            self.cache
+                .jit_module(&context, &self.program, unit, &self.work.path)?,
+        )
+    }
+
+    fn function(&self, name: &str) -> Result<&Function> {
+        self.program
+            .functions
+            .get(name)
+            .ok_or_else(|| error(format!("unknown compiled function {name}")))
     }
 
     fn materialize(&mut self, name: &str) -> Result<u64> {
-        if let Some(address) = self.compiled.get(name) {
-            return Ok(*address);
-        }
-        let function = self
-            .program
-            .functions
-            .get(name)
-            .ok_or_else(|| error(format!("unknown compiled function {name}")))?;
-        let (symbol, source) = (function.symbol.clone(), function.source.clone());
-        let dependency = self
-            .program
-            .dependencies
-            .get(&format!("code:{name}:jit"))
-            .map_or("", String::as_str);
-        let (ir, _) = self
-            .cache
-            .dependent_artifact(&source, "ll", dependency, &self.work.path)?;
-        self.engine.add_ir(&ir)?;
-        let address = self.engine.lookup(&symbol)?;
-        self.compiled.insert(name.into(), address);
+        let part = match self.compiled.get(name) {
+            Some(Some(address)) => return Ok(*address),
+            Some(None) => Part::Wrapper,
+            None => Part::Full,
+        };
+        let function = self.function(name)?;
+        self.add_module(Some((function, part)))?;
+        let address = self.engine.lookup(&function.symbol)?;
+        self.compiled.insert(name.into(), Some(address));
         Ok(address)
     }
 
-    fn materialize_direct(&mut self, name: &str) -> Result<u64> {
-        self.materialize(name)?;
-        let symbol = &self.program.functions[name].symbol;
-        self.engine.lookup(&format!("{symbol}_d"))
+    fn variant(&mut self, name: &str, suffix: &str) -> Result<u64> {
+        let function = self.function(name)?;
+        let symbol = format!("{}_{suffix}", function.symbol);
+        if self.compiled.contains_key(name) {
+            return self.engine.lookup(&symbol);
+        }
+        if suffix != "d" || function.resumable() {
+            self.materialize(name)?;
+            return self.engine.lookup(&symbol);
+        }
+        self.add_module(Some((function, Part::Direct)))?;
+        let address = self.engine.lookup(&symbol)?;
+        self.compiled.insert(name.into(), None);
+        Ok(address)
     }
 }
 
@@ -249,7 +232,10 @@ unsafe extern "C" fn resolve(
             .lock()
             .map_err(|_| error("JIT resolver lock is poisoned"))?;
         if let Some(name) = name.strip_prefix("$direct:") {
-            return compiler.materialize_direct(name).map(Some);
+            return compiler.variant(name, "d").map(Some);
+        }
+        if let Some(name) = name.strip_prefix("$async:") {
+            return compiler.variant(name, "async").map(Some);
         }
         static BUILTINS: OnceLock<std::collections::BTreeSet<String>> = OnceLock::new();
         if !compiler.program.functions.contains_key(name)
@@ -304,7 +290,12 @@ pub(crate) fn run(
         .collect::<Result<Vec<_>>>()?;
     let argv = arguments.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
     let tools = toolchain::discover_toolchain(false)?;
-    let program = lower::lower(&result.program, true)?;
+    let mut program = lower::lower(&result.program, true)?;
+    let families = program.prune();
+    let scheduler = program
+        .uses_scheduler()
+        .then(|| toolchain::scheduler(true))
+        .transpose()?;
     let work = WorkDir::new(options)?;
     let directory = work.path.clone();
     let desktop = result.program.modules.contains_key("std.desktop");
@@ -314,7 +305,9 @@ pub(crate) fn run(
         target: Target::Jit,
         ..options.clone()
     };
-    let cache = Cache::new(&tools, &options, desktop)?.with_ui_host(ui_host.as_deref())?;
+    let cache = Cache::new(&tools, &options, desktop)?
+        .with_ui_host(ui_host.as_deref())?
+        .with_scheduler(scheduler.as_deref())?;
     if let Some(host) = ui_host {
         let path = toolchain::path_cstring(&host)?;
         if unsafe { LLVMLoadLibraryPermanently(path.as_ptr()) } != 0 {
@@ -350,7 +343,7 @@ pub(crate) fn run(
         }
         DESKTOP_LOADED.get_or_init(|| ());
     }
-    let engine = Engine::new(&tools)?;
+    let engine = Engine::new(&tools, scheduler.as_deref())?;
     let recording = options
         .record_path
         .as_deref()
@@ -363,17 +356,8 @@ pub(crate) fn run(
         program,
         compiled: BTreeMap::new(),
     };
-    let bootstrap_source = format!(
-        "{}#include <stdio.h>\n\
-         PearContext *pear_bootstrap(PearResolver resolver,void *user,const char *output,const char *error,\
-         const char *recording,size_t count,const char *const *args){{\
-         PearContext *ctx=pear_context_new_with_args(count,args);if(!ctx)return NULL;pear_set_output(ctx,output,error);{}\
-         pear_set_resolver(ctx,resolver,user);if(recording)pear_record_begin(ctx,recording);return ctx;}}\n{}",
-        runtime_source(desktop, ui, "~0"),
-        compiler.program.registrations(true),
-        lower::finish_source()
-    );
-    compiler.module(&bootstrap_source)?;
+    let flags = runtime_flags(desktop, ui, compiler.program.uses_scheduler(), &families);
+    compiler.bootstrap(&flags)?;
     let bootstrap: Bootstrap =
         unsafe { std::mem::transmute(compiler.engine.lookup("pear_bootstrap")? as usize) };
     let finish: Finish =

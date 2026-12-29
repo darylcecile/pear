@@ -142,11 +142,11 @@
     },
     "keywords": {
       "name": "keyword.control.pear",
-      "match": "\\b(?:and|as|always|annotation|break|continue|else|export|fails|false|for|if|implies|import|in|let|match|mut|not|on|or|provide|ref|repeat|return|scope|self|spawn|start|take|true|try|uses|var|while)\\b"
+      "match": "\\b(?:and|as|always|annotation|async(?=\\s+(?!(?:and|as|or|in|implies|with)\\b)(?:[\\p{L}\\p{N}_$\"]|\\([^)]*\\)\\s*[.(\\[]|\\[[^\\]]*\\]\\s*[.\\[]))|await|break|continue|else|export|fails|false|for|if|implies|import|in|let|match|mut|not|on|or|provide|ref|repeat|return|scope|self|spawn|start|take|true|try|uses|var|while)\\b"
     },
     "types": {
       "name": "support.type.pear",
-      "match": "\\b(?:Bool|Bytes|Float|Int|List|Map|Nat|Never|Option|Result|Set|String|Text|Tuple|Unit)\\b"
+      "match": "\\b(?:Bool|Bytes|Float|Int|List|Map|Nat|Never|Option|Result|Set|String|Task|Text|Tuple|Unit)\\b"
     },
     "constants": {
       "name": "constant.language.pear",

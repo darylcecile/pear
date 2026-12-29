@@ -2,7 +2,7 @@
   "checks": {
     "formal-models": {
       "command": "bash .groundwork/scripts/check-tla.sh",
-      "expect": "Finite quiz, ownership, and task models pass safety checks; the missing guard yields its named counterexample; reachability and fair task termination are checked separately.",
+      "expect": "Finite quiz, ownership, task, async group and async wait models pass safety checks; the missing guard and six seeded async defects yield their named counterexamples; reachability and fair progress are checked separately.",
       "kind": "constraint",
       "paths": [
         "verification/tla/**",
@@ -26,13 +26,39 @@
         "tasks.log",
         "tasks.dump",
         "tasks-live.log",
-        "tasks-live.dump"
+        "tasks-live.dump",
+        "async-group.log",
+        "async-group.dump",
+        "async-group-live.log",
+        "async-group-live.dump",
+        "async-group-err-cancels.cfg",
+        "async-group-err-cancels.log",
+        "async-group-err-cancels.dump",
+        "async-group-early-release.cfg",
+        "async-group-early-release.log",
+        "async-group-early-release.dump",
+        "async-group-lost-error.cfg",
+        "async-group-lost-error.log",
+        "async-group-lost-error.dump",
+        "async-wait.log",
+        "async-wait.dump",
+        "async-wait-live.log",
+        "async-wait-live.dump",
+        "async-wait-lost-wake.cfg",
+        "async-wait-lost-wake.log",
+        "async-wait-lost-wake.dump",
+        "async-wait-double-resume.cfg",
+        "async-wait-double-resume.log",
+        "async-wait-double-resume.dump",
+        "async-wait-early-release.cfg",
+        "async-wait-early-release.log",
+        "async-wait-early-release.dump"
       ]
     }
   },
   "behaviours": {
     "finite-proposal-models": {
-      "description": "Independently check finite abstractions of quiz completion, ownership permissions, and structured task lifetime.",
+      "description": "Independently check finite abstractions of quiz completion, ownership permissions, structured task lifetime, async error handling, and task waits.",
       "paths": ["verification/tla/**", ".groundwork/scripts/check-tla.sh"],
       "entry": "bash .groundwork/scripts/check-tla.sh",
       "guide": ".groundwork/guides/formal-models.md#journey"

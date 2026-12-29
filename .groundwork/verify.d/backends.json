@@ -5,7 +5,7 @@
       "expect": "Real LLVM ORC, native and wasm-ld/WASI execution prints Fibonacci 55. The same semantic and proof gates reject invalid programs. The ORC resolver does not compile unused functions.",
       "paths": ["crates/pear-backend/**", "runtime/**", "stdlib/**", "docs/backends.md", "docs/standard-library.md", "docs/datetime.md", "examples/beginner_values.pr", "examples/datetime_values.pr"],
       "covers": ["llvm-backends"],
-      "artifacts": ["execution.txt", "fibonacci.c", "fibonacci.ll", "fibonacci.wasm", "stdlib-native.json", "stdlib-wasi.json", "stdlib-body-cache.json", "beginner-prototypes.json", "datetime-values.json"],
+      "artifacts": ["execution.txt", "fibonacci.ll", "fibonacci.wasm", "stdlib-native.json", "stdlib-wasi.json", "stdlib-body-cache.json", "beginner-prototypes.json", "datetime-values.json"],
       "kind": "constraint"
     }
   },

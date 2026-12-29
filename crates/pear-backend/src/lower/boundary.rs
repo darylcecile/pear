@@ -1,16 +1,27 @@
-use super::{quoted, symbol};
+use super::{ir::*, symbol};
 use crate::{Result, error};
 use pear_core::{
     contracts::CheckedProgram,
     types::{ERROR_UNION_NAME, Type},
 };
-use std::{collections::BTreeMap, fmt::Write};
+use std::collections::BTreeMap;
 
+#[derive(Debug)]
 pub(super) struct Descriptors {
     prefix: String,
     names: BTreeMap<Type, String>,
-    declarations: String,
-    definitions: String,
+    pub definitions: BTreeMap<String, Descriptor>,
+    pub helpers: BTreeMap<String, Code>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Descriptor {
+    pub kind: i64,
+    pub nominal: Option<String>,
+    pub children: Vec<String>,
+    pub fields: Vec<String>,
+    pub predicate: Option<String>,
+    pub destructor: Option<String>,
 }
 
 impl Descriptors {
@@ -18,28 +29,23 @@ impl Descriptors {
         Self {
             prefix: format!("{}_boundary", symbol(function)),
             names: BTreeMap::new(),
-            declarations: String::new(),
-            definitions: String::new(),
+            definitions: BTreeMap::new(),
+            helpers: BTreeMap::new(),
         }
-    }
-
-    pub fn source(&self) -> String {
-        format!("{}{}", self.declarations, self.definitions)
     }
 
     pub fn add(&mut self, checked: &CheckedProgram, ty: &Type) -> Result<String> {
         if let Some(name) = self.names.get(ty) {
-            return Ok(format!("&{name}"));
+            return Ok(name.clone());
         }
         let name = format!("{}_{}", self.prefix, self.names.len());
         self.names.insert(ty.clone(), name.clone());
-        writeln!(self.declarations, "static const PearType {name};").unwrap();
         let mut children = Vec::new();
         let mut described_children = Vec::new();
         let mut fields = Vec::new();
-        let mut nominal = "NULL".to_owned();
-        let mut predicate = "NULL".to_owned();
-        let mut destructor = "NULL".to_owned();
+        let mut nominal = None;
+        let mut predicate = None;
+        let mut destructor = None;
         let kind = match ty {
             Type::Unit => "PEAR_TYPE_UNIT",
             Type::Bool => "PEAR_TYPE_BOOL",
@@ -76,23 +82,22 @@ impl Descriptors {
                 let payload = self.add(checked, &Type::Tuple(payload.clone()))?;
                 let stage_type = self.add(checked, &Type::String)?;
                 let base = format!("{name}_state");
-                writeln!(
-                    self.definitions,
-                    "static const PearType *const {base}_children[]={{ {stage_type},{payload} }};\
-                     static const char *const {base}_fields[]={{\"__stage\",\"__payload\"}};\
-                     static const PearType {base}={{.kind=PEAR_TYPE_OBJECT,.name={},.count=2,\
-                     .children={base}_children,.field_names={base}_fields}};",
-                    quoted(machine)
-                )
-                .unwrap();
-                described_children.push(format!("&{base}"));
-                nominal = quoted(&schema);
-                predicate = format!("{name}_stage");
-                writeln!(self.definitions,
-                    "static PearValue *{predicate}(PearContext *ctx,size_t argc,PearValue *const *argv){{\
-                     PearValue *expected=pear_string({},{});\
-                     int ok=argc==1&&pear_equal(pear_field(ctx,argv[0],\"__stage\"),expected);\
-                     pear_drop(ctx,expected);return pear_bool(ok);}}", quoted(stage), stage.len()).unwrap();
+                self.definitions.insert(
+                    base.clone(),
+                    Descriptor {
+                        kind: 11,
+                        nominal: Some(machine.clone()),
+                        children: vec![stage_type, payload],
+                        fields: vec!["__stage".into(), "__payload".into()],
+                        ..Default::default()
+                    },
+                );
+                described_children.push(base);
+                nominal = Some(schema);
+                let check = format!("{name}_stage");
+                self.helpers
+                    .insert(check.clone(), predicate_check(stage, true)?);
+                predicate = Some(check);
                 "PEAR_TYPE_REFINEMENT"
             }
             Type::Named(class, arguments) if class == ERROR_UNION_NAME => {
@@ -108,7 +113,7 @@ impl Descriptors {
                 }
             }
             Type::Named(class, _) if class == "std.json.Value" => {
-                nominal = quoted(class);
+                nominal = Some(class.clone());
                 children.extend([
                     Type::Unit,
                     Type::Bool,
@@ -136,23 +141,22 @@ impl Descriptors {
                 ]
                 .contains(&class.as_str()) =>
             {
-                nominal = quoted(class);
+                nominal = Some(class.clone());
                 "PEAR_TYPE_RESOURCE"
             }
             Type::Named(class, _) if checked.refinements.contains_key(class) => {
-                nominal = quoted(class);
+                nominal = Some(class.clone());
                 children.push(checked.refinements[class].base.clone());
-                predicate = format!("{name}_predicate");
-                writeln!(self.definitions,
-                    "static PearValue *{predicate}(PearContext *ctx,size_t argc,PearValue *const *argv){{\
-                     PearValue *r=pear_call(ctx,{},argc,argv);\
-                     int ok=!pear_context_failed(ctx)&&pear_tag(r)==PEAR_RESULT&&pear_result_is_ok(ctx,r);\
-                     pear_drop(ctx,r);return pear_bool(ok);}}",
-                    quoted(&format!("{class}.check"))).unwrap();
+                let check = format!("{name}_predicate");
+                self.helpers.insert(
+                    check.clone(),
+                    predicate_check(&format!("{class}.check"), false)?,
+                );
+                predicate = Some(check);
                 "PEAR_TYPE_REFINEMENT"
             }
             Type::Named(class, arguments) => {
-                nominal = quoted(class);
+                nominal = Some(class.clone());
                 let parameters = checked
                     .functions
                     .get(class)
@@ -174,14 +178,9 @@ impl Descriptors {
                 }
                 let drop = format!("{class}.destruct");
                 if checked.functions.contains_key(&drop) {
-                    destructor = format!("{name}_destruct");
-                    writeln!(
-                        self.definitions,
-                        "static void {destructor}(PearContext *ctx,PearValue *self){{\
-                         PearValue *r=pear_call(ctx,{},1,&self);pear_drop(ctx,r);}}",
-                        quoted(&drop)
-                    )
-                    .unwrap();
+                    let callback = format!("{name}_destruct");
+                    self.helpers.insert(callback.clone(), drop_callback(&drop)?);
+                    destructor = Some(callback);
                 }
                 "PEAR_TYPE_OBJECT"
             }
@@ -198,42 +197,90 @@ impl Descriptors {
                 .collect::<Result<Vec<_>>>()?,
         );
         let children = described_children;
-        let count = children.len();
-        let child_array = if children.is_empty() {
-            "NULL".into()
-        } else {
-            writeln!(
-                self.definitions,
-                "static const PearType *const {name}_children[]={{ {} }};",
-                children.join(",")
-            )
-            .unwrap();
-            format!("{name}_children")
-        };
-        let field_array = if fields.is_empty() {
-            "NULL".into()
-        } else {
-            writeln!(
-                self.definitions,
-                "static const char *const {name}_fields[]={{ {} }};",
-                fields
-                    .iter()
-                    .map(|field| quoted(field))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-            .unwrap();
-            format!("{name}_fields")
-        };
-        writeln!(
-            self.definitions,
-            "static const PearType {name}={{.kind={kind},.name={nominal},.count={count},\
-             .children={child_array},.field_names={field_array},.refinement_check={predicate},\
-             .destructor={destructor}}};"
-        )
-        .unwrap();
-        Ok(format!("&{name}"))
+        let kind = [
+            "UNIT",
+            "BOOL",
+            "INT",
+            "NAT",
+            "FLOAT",
+            "STRING",
+            "BYTES",
+            "TUPLE",
+            "LIST",
+            "MAP",
+            "SET",
+            "OBJECT",
+            "RESULT",
+            "TASK",
+            "RESOURCE",
+            "FUNCTION",
+            "UNION",
+            "REFINEMENT",
+            "JSON_CURSOR",
+        ]
+        .iter()
+        .position(|tag| kind.strip_prefix("PEAR_TYPE_") == Some(*tag))
+        .ok_or_else(|| error("unknown boundary kind"))? as i64;
+        self.definitions.insert(
+            name.clone(),
+            Descriptor {
+                kind,
+                nominal,
+                children,
+                fields,
+                predicate,
+                destructor,
+            },
+        );
+        Ok(name)
     }
+}
+
+pub(super) fn drop_callback(name: &str) -> Result<Code> {
+    let mut g = Graph::new(vec![Ty::Ptr, Ty::Ptr], Ty::Void, Default::default());
+    let array = g.array(&[Arg::Param(1)]);
+    let value = g.ptr(
+        "pear_call",
+        vec![CTX, Arg::Str(name.into()), Arg::Size(1), array],
+    );
+    g.void("pear_drop", vec![CTX, value]);
+    g.end(Terminator::Return(Arg::Null));
+    g.finish()
+}
+
+fn predicate_check(name: &str, stage: bool) -> Result<Code> {
+    use Arg::*;
+    let mut g = Graph::new(
+        vec![Ty::Ptr, Ty::Size, Ty::Ptr],
+        Ty::Ptr,
+        Default::default(),
+    );
+    let ok = g.saved(Int(0));
+    if stage {
+        let valid = g.binary(Bin::Eq, Param(1), Size(1));
+        g.branch(valid, false, EXIT);
+        let v = g.load(Ty::Ptr, Param(2), Size(0));
+        let field = g.ptr("pear_field", vec![CTX, v, Str("__stage".into())]);
+        let value = g.int(
+            "pear_is_text",
+            vec![field, Str(name.into()), Size(name.len())],
+        );
+        g.set(ok, value);
+    } else {
+        let result = g.ptr("pear_call", vec![CTX, Str(name.into()), Param(1), Param(2)]);
+        let tag = g.int("pear_tag", vec![result.clone()]);
+        let valid = g.binary(Bin::Eq, tag, Int(12));
+        let release = g.block();
+        g.branch(valid, false, release);
+        let value = g.int("pear_result_is_ok", vec![CTX, result.clone()]);
+        g.set(ok, value);
+        g.join(release);
+        g.void("pear_drop", vec![CTX, result]);
+    }
+    g.join(EXIT);
+    let result = g.ptr("pear_bool", vec![Slot(ok)]);
+    g.end(Terminator::Return(result));
+    g.finish()
 }
 
 fn substitute(ty: &Type, bindings: &BTreeMap<String, Type>) -> Type {

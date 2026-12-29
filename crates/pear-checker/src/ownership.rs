@@ -30,6 +30,7 @@ impl Place {
 #[derive(Clone, Debug)]
 pub(crate) struct Binding {
     pub identity: u64,
+    pub declaration: Option<pear_core::Position>,
     pub ty: Type,
     pub mutable: bool,
     pub permission: Ownership,
@@ -58,7 +59,9 @@ pub(crate) struct Environment {
     // Present only in a fired view handler. Reassignment cannot revive a row index.
     pub row_changes: Option<views::RowChanges>,
     pub loans: Vec<Loan>,
-    pub pending_assertions: BTreeMap<u64, Span>,
+    pub pending_results: BTreeMap<u64, Diagnostic>,
+    // A path that skips await leaves the group responsible for this error.
+    pub unobserved: BTreeMap<u64, Type>,
 }
 
 impl Default for Environment {
@@ -69,7 +72,8 @@ impl Default for Environment {
             definitely_moved: BTreeSet::new(),
             row_changes: None,
             loans: vec![],
-            pending_assertions: BTreeMap::new(),
+            pending_results: BTreeMap::new(),
+            unobserved: BTreeMap::new(),
         }
     }
 }
@@ -120,11 +124,12 @@ impl Environment {
             });
         }
         self.loans.clear();
-        self.pending_assertions.clear();
+        self.pending_results.clear();
+        self.unobserved.clear();
         for branch in branches {
             self.moved.extend(branch.moved.iter().cloned());
-            self.pending_assertions
-                .extend(branch.pending_assertions.clone());
+            self.pending_results.extend(branch.pending_results.clone());
+            self.unobserved.extend(branch.unobserved.clone());
             for loan in &branch.loans {
                 if !self.loans.contains(loan) {
                     self.loans.push(loan.clone());
@@ -222,6 +227,20 @@ impl Checker {
         );
     }
 
+    pub(crate) fn record_write(&mut self, place: &Place, mode: Ownership) {
+        if mode == Ownership::Ref {
+            return;
+        }
+        if let Some(changes) = &mut self.environment.row_changes {
+            changes.insert(place.clone());
+        }
+        if self.emit {
+            for frame in &mut self.loop_frames {
+                frame.writes.insert(place.clone());
+            }
+        }
+    }
+
     pub(crate) fn access(&mut self, expression: &Expr, mode: Ownership) {
         let Some((place, binding)) = self.place(expression) else {
             if mode == Ownership::Mut {
@@ -240,11 +259,7 @@ impl Checker {
                 .and_modify(|old| *old = (*old).max(mode))
                 .or_insert(mode);
         }
-        if mode != Ownership::Ref
-            && let Some(changes) = &mut self.environment.row_changes
-        {
-            changes.insert(place.clone());
-        }
+        self.record_write(&place, mode);
         if self
             .environment
             .moved
@@ -274,11 +289,12 @@ impl Checker {
                 &expression.span,
             );
         }
-        if self.environment.loans.iter().any(|loan| {
+        if let Some(conflict) = self.environment.loans.iter().find(|loan| {
             loan.borrower != binding.identity
                 && loan.place.overlaps(&place)
                 && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
         }) {
+            let task = conflict.task;
             let source = self.source_text(expression);
             if let ExprKind::Name(name) = &expression.kind
                 && binding.global.is_some()
@@ -292,12 +308,44 @@ impl Checker {
                     &expression.span,
                 );
             }
+            if let Some(task) = task {
+                self.note_async_borrow(task);
+            }
         }
         if mode == Ownership::Take {
             if self.has_capturing_destructors {
                 self.environment.definitely_moved.insert(place.clone());
             }
             self.environment.moved.insert(place);
+        }
+    }
+
+    fn note_async_borrow(&mut self, task: u64) {
+        let Some(site) = self.async_sites.get(&task).filter(|_| self.emit) else {
+            return;
+        };
+        let handle = self
+            .environment
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter())
+            .find(|(name, binding)| {
+                binding.task == Some(task)
+                    && self
+                        .environment
+                        .get(name)
+                        .is_some_and(|b| b.identity == binding.identity)
+            });
+        let action = handle.map_or_else(
+            || "Use a shorter `scope`".to_owned(),
+            |(name, _)| format!("Use `await {name}`"),
+        );
+        if let Some(diagnostic) = self.result.diagnostics.last_mut() {
+            diagnostic.notes.push(format!(
+                "The task at {}:{}:{} still borrows this value. {action} before this access.",
+                site.file, site.start.line, site.start.column,
+            ));
         }
     }
 
@@ -353,6 +401,7 @@ impl Checker {
         let identity = self.identity();
         Binding {
             identity,
+            declaration: None,
             ty,
             mutable,
             permission: Ownership::Take,

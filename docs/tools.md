@@ -65,7 +65,8 @@ Backend build files can still use the build directory.
 `--json` writes one JSON object to standard output.
 It includes `ok`, `exit_code`, `diagnostics`, `proofs`, `reused`, and `repeated`.
 Program output is in `stdout` and `stderr`.
-A compile result has `artifact`.
+A compile result has `artifact` with `format_version`, `path`, `target` and
+`llvm_ir`. See the [artifact fields](backends.md#compile).
 A run result has `execution`, including separate backend timers.
 `expand` adds `expansions` for the annotations it checks.
 `test` adds `tests` with counts and individual results.
@@ -105,7 +106,7 @@ The backend supports these overrides:
 
 | Variable | Tool |
 | --- | --- |
-| `PEAR_CLANG` | Clang executable |
+| `PEAR_CLANG` | Clang executable for the C runtime and native links |
 | `PEAR_LLVM_LIBRARY` | LLVM shared library |
 | `PEAR_WASM_LD` | WebAssembly linker |
 | `PEAR_WASI_SYSROOT` | WASI system headers and libraries |

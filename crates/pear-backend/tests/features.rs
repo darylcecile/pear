@@ -47,7 +47,7 @@ fn execute(entry: ModuleUnit, modules: BTreeMap<String, ModuleUnit>, expected: &
         },
     )
     .unwrap();
-    let generated = fs::read_to_string(artifact.generated_c.unwrap()).unwrap();
+    let generated = fs::read_to_string(artifact.llvm_ir).unwrap();
     let output = Command::new(artifact.path).output().unwrap();
     assert!(
         output.status.success(),
@@ -98,6 +98,45 @@ log(word in [other, word])
         };
     }
     execute(entry, BTreeMap::new(), "true\nfalse\nfalse\ntrue\ntrue\n");
+}
+
+#[test]
+fn scalar_tuples_snapshot_values_before_binding_or_assigning_names() {
+    let generated = execute(
+        unit(
+            "swap.pr",
+            r#"
+var count = 3
+fn show(n: Nat) -> Nat { log(n); n }
+fn swap(mut other: Nat) {
+  var (a, b) = (show(1), show(2))
+  (a, b) = (b, a)
+  if true {
+    let (a, b) = (b, a)
+    log(a)
+    log(b)
+  }
+  (other, count, a) = (show(a), show(other), count)
+  log(a)
+}
+fn run() {
+  var (first, second) = (4, 5)
+  swap(mut first)
+  (first, second) = (second, first)
+  log(first)
+  log(second)
+}
+run()
+log(count)
+"#,
+        ),
+        BTreeMap::new(),
+        "1\n2\n1\n2\n2\n4\n3\n5\n2\n4\n",
+    );
+    assert!(
+        !generated.contains("call ptr @pear_sequence_owned("),
+        "{generated}"
+    );
 }
 
 #[test]
@@ -186,7 +225,7 @@ log(branch(true, -1, 23))
         BTreeMap::new(),
         "payload\n6\npayload\n12\n7\n19\n-23\n-1\n",
     );
-    assert!(!generated.contains("pear_result("), "{generated}");
+    assert!(!generated.contains("call ptr @pear_result("), "{generated}");
 }
 
 #[test]
@@ -219,6 +258,13 @@ fn local_owner(flag: Bool, n: Int) -> Int {
   let outcome = if flag { let item = Label("local"); Ok(n) } else { Err(n) }
   match outcome { Ok(v) => v; Err(v) => -v }
 }
+fn fallback() -> Result[Int, Int] { Err(observe(7)) }
+fn selected(flag: Bool, n: Int) {
+  let first = if flag { fallback() } else { Ok(n) }
+  let second = if flag { Ok(n) } else { fallback() }
+  match first { Ok(v) => log(v); Err(v) => log(-v) }
+  match second { Ok(v) => log(v); Err(v) => log(-v) }
+}
 let number = Ok(7)
 match number { Ok(value) => log(value); Err(_) => log("unexpected") }
 match Ok(Label("released")) {
@@ -230,12 +276,14 @@ log(captured(true, 13, 14))
 log(side_effects(false, 3))
 log(side_effects(true, 4))
 log(local_owner(true, 5))
+selected(false, 4)
+selected(true, 9)
 "#,
         ),
         BTreeMap::new(),
-        "7\nreleased\n9\n9\n13\n-3\ncalled\n4\nlocal\n5\n",
+        "7\nreleased\n9\n9\n13\n-3\ncalled\n4\nlocal\n5\ncalled\n4\n-7\ncalled\n-7\n9\n",
     );
-    assert!(generated.contains("pear_result("));
+    assert!(generated.contains("call ptr @pear_result("));
 }
 
 #[test]
@@ -327,8 +375,8 @@ log(choose(false, 12, 34))
         ..Default::default()
     };
     let artifact = pear_backend::compile(&result, &options).unwrap();
-    let generated = fs::read_to_string(artifact.generated_c.unwrap()).unwrap();
-    assert!(!generated.contains("pear_result("));
+    let generated = fs::read_to_string(artifact.llvm_ir).unwrap();
+    assert!(!generated.contains("call ptr @pear_result("));
     let host = std::env::var("PEAR_WASM_HOST").unwrap_or_else(|_| "wasmtime".into());
     let output = Command::new(host).arg(artifact.path).output().unwrap();
     assert!(

@@ -15,6 +15,12 @@ The script verifies it on every invocation. This does not install global tools.
 The checksum is supplied by the official GitHub release API, not by an
 independent signature authority.
 
+Upstream replaced the 1.8.0 asset on 2026-12-27, so the first pinned checksum
+could no longer be downloaded. The current pin matches the release API. The
+revision in the jar matches the `v1.8.0` tag, commit `52a6ba2`. The release is
+not immutable. A later replacement makes the driver fail until a person checks
+the new asset.
+
 ## Journey
 
 Start from the repository root with Java, Bash, curl, sha256sum, and timeout on
@@ -25,7 +31,7 @@ through the real Groundwork CLI. The driver writes evidence to
 `GROUNDWORK_EVIDENCE_DIR` when present. Standalone runs create an ignored
 `.groundwork/tmp/tla-runs/<run>/` directory.
 
-The driver performs six TLC runs:
+The driver performs 16 TLC runs:
 
 1. Quiz safety with a guard of 80; require all 123 states and 21 completions.
 2. Quiz safety with a guard of 101; require 102 states and no completions.
@@ -33,10 +39,16 @@ The driver performs six TLC runs:
 4. Ownership permissions, transfer, and release safety.
 5. Structured task safety without fairness.
 6. Structured task eventual exit with explicit weak-fairness assumptions.
+7. Async group safety, then eventual exit in a separate fair run.
+8. Three async group defects; require exit 12 and the named invariant for each.
+9. Async wait safety, then resume and release in a separate fair run.
+10. Three async wait defects; require exit 12 and the named invariant for each.
 
 It additionally inspects state dumps for concurrent read borrows, exclusive
 mutable borrowing, cleanup by the new owner, successful implicit joining,
-and cancellation followed by joining.
+and cancellation followed by joining. For `async`, it requires handled errors
+with a successful exit, a discarded error, a propagated error, a mixed group,
+an early event, late events, and a cleanup wait without a worker.
 
 ## Assertions and assumptions
 
@@ -55,14 +67,21 @@ Liveness assumes the scope closes, every active task eventually settles, and
 an enabled exit eventually executes. A host operation that never stops is
 outside that liveness assumption.
 
+The async group model separates a returned `Err`, its observation, and its
+propagation. Only propagation or a `spawn` failure requests cancellation.
+The async wait model covers one task and two workers. Its fair run assumes that
+the host stops an abandoned operation, not that an I/O event arrives.
+The two models are not composed. The driver writes each defect configuration
+to the evidence directory.
+
 Full assumptions and excluded implementation details are in
 [`verification/tla/README.md`](../../verification/tla/README.md).
 
 ## Evidence review
 
-Inspect `summary.txt`, `tooling.txt`, `commands.txt`, the six `.log` files, and
-the six `.dump` files. The invalid-guard log is expected to contain a real
-counterexample. All other logs must report complete checking with no errors.
+Inspect `summary.txt`, `tooling.txt`, `commands.txt`, the `.log` files, and
+the `.dump` files. The invalid-guard log and the six defect logs must contain a
+real counterexample. All other logs must report complete checking with no errors.
 An unexpected exit code or error fails the driver. A timeout is not a proof.
 
 Use the invocation's returned Groundwork run ID to inspect its saved report.

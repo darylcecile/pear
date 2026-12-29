@@ -814,9 +814,23 @@ let input = ["a".bytes(), "pear".bytes()]
 log(try tasks.batch(mut workers, input, size))  // [1, 4]
 ```
 
+Use [`async`](async.md) to start most calls. It needs no import.
+Some operations let other `async` tasks run while they wait:
+
+| Operation | While it waits |
+| --- | --- |
+| `sleep`, `join`, `acquire` | The task gives its worker to another task. |
+| `net` requests and socket operations | The task gives its worker to another task. |
+| `process.run`, `process.shell` | The task gives its worker to another task. |
+| File operations | A helper thread does the blocking work. |
+
+A loop in an `async` call also lets other tasks run at intervals.
+A single native operation, such as a large sort, keeps its worker until it ends.
+A socket operation keeps its 5-second timeout in an `async` call.
+
 `thread` requires an active `scope`.
 Its callback must be pure and must not declare failures.
-It starts a real native thread. `spawn` uses the same task implementation.
+It starts a real native thread. Outside an `async` call, `spawn` does too.
 Task completion can overlap.
 A scope joins all children on normal return, failure, and cancellation.
 Dropping a task handle does not detach its child.
@@ -829,7 +843,9 @@ Mutable arguments remain exclusive loans.
 Take arguments transfer their original identity.
 The compiler must prove each loan's lifetime and exclude conflicting access.
 
-The first recorded task or scope-body failure requests cancellation.
+The first recorded `spawn`, `thread` or scope-body failure requests cancellation.
+An `Err` from an `async` task does not. See
+[async errors](language.md#handle-an-async-error).
 The scope reports that same failure after all children join.
 A later canceled child cannot replace its domain error payload.
 Runtime faults use a separate context failure channel.
@@ -844,8 +860,9 @@ The runtime does not terminate a thread forcibly.
 
 Locks are shared synchronization handles.
 They are not recursive.
-The thread that acquired a lock must release it.
-Releasing another thread's lock returns an error.
+The task that acquired a lock must release it.
+It can continue on a different thread and still own the lock.
+Releasing another task's lock returns an error.
 The API does not prevent a program from creating a lock-order deadlock.
 
 ## Crypto
@@ -942,17 +959,22 @@ Runtime code also checks bounds, frozen values, arithmetic, and resource types.
 Native builds require POSIX threads and sockets, libcurl, OpenSSL, and libm.
 Link with `-lcurl -lcrypto -lm -pthread`.
 
-WebAssembly builds use Clang, wasm-ld, a WASI sysroot, and a real WASI host.
+WebAssembly builds use Clang for the C runtime, wasm-ld, a WASI sysroot, and a
+real WASI host.
 Pure values, arithmetic, strings, and collections work in that target.
 Console and clock operations require host support.
 The current wasm runtime returns explicit capability errors for live filesystem, file stream,
-network, process, thread, lock, recording capture, terminal input and size,
+network, process, thread, recording capture, terminal input and size,
 native windows, and cryptographic operations.
+`spawn` also fails. Use `async` for tasks in WebAssembly.
+Locks work in every WebAssembly program.
 A WebAssembly build that imports `std.ui` stops at compile time with
 `std.ui requires a native target`.
 Replay can load a saved recording from a directory preopened by the WASI host.
 That access does not enable live `Files` operations or recording capture.
-It does not substitute fake success or sequential tasks.
+It does not substitute fake success.
+WebAssembly `async` tasks share one worker. They can wait at the same time,
+but they do not calculate at the same time.
 
 ## Verification
 

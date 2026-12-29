@@ -357,7 +357,7 @@ impl Lower<'_> {
                     "`try` would leave the view without saving its state. Handle the result with `match` in the action.",
                 ));
             }
-            ExprKind::Spawn(_) | ExprKind::Await(_)
+            ExprKind::Async(_) | ExprKind::Spawn(_) | ExprKind::Await(_)
                 if self.scope.build || self.scope.pure_callback =>
             {
                 return Err(error(
@@ -367,6 +367,7 @@ impl Lower<'_> {
                 ));
             }
             ExprKind::Try(v)
+            | ExprKind::Async(v)
             | ExprKind::Spawn(v)
             | ExprKind::Await(v)
             | ExprKind::Member { value: v, .. } => self.expression(v)?,

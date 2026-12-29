@@ -378,6 +378,7 @@ impl Linter {
             }),
             ExprKind::Unary { operand, .. }
             | ExprKind::Try(operand)
+            | ExprKind::Async(operand)
             | ExprKind::Spawn(operand)
             | ExprKind::Await(operand) => self.expression(operand),
             ExprKind::Binary { left, right, .. } => {
