@@ -147,6 +147,7 @@ pub enum ExprKind {
     },
     Try(Box<Expr>),
     Spawn(Box<Expr>),
+    Async(Box<Expr>),
     Await(Box<Expr>),
     Match {
         value: Box<Expr>,

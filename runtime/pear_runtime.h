@@ -75,8 +75,12 @@ PearContext *pear_context_new_with_args(size_t count, const char *const *args);
 void pear_context_free(PearContext *context);
 int pear_context_failed(const PearContext *context);
 int pear_exit_code(const PearContext *context);
+/* For a live context this buffer has a stable address until pear_context_free.
+ * Compiled guards read its first byte: nonzero means pear_context_failed. */
 const char *pear_context_error(const PearContext *context);
 void pear_fail(PearContext *context, const char *message);
+int pear_start_failure(void);
+int pear_finish(PearContext *context, PearValue *owned_result, int *failed);
 /* Output streams are context-local and inherited by child tasks. NULL uses the
  * standard stream. Owned files close after task joins and global destruction.
  * An open failure preserves both previous streams and records context failure. */
@@ -91,6 +95,8 @@ void pear_record_end(PearContext *context);
 void pear_set_resolver(PearContext *context, PearResolver resolver, void *userdata);
 void pear_register(PearContext *context, const char *name,
                    PearFunction function, const char *parameter_modes);
+/* Mark after registration when a returned Result is data, not a failure. */
+void pear_register_infallible(PearContext *context, const char *name);
 PearValue *pear_call(PearContext *context, const char *name,
                      size_t argc, PearValue *const *argv);
 /* A closure consumes its captures; invoke borrows them and prepends them to
@@ -103,6 +109,7 @@ PearValue *pear_function_borrowed(PearContext *context, const char *name,
                                  size_t capture_count, PearValue *const *borrowed_captures);
 PearValue *pear_invoke(PearContext *context, const PearValue *function,
                        size_t argc, PearValue *const *argv);
+int pear_function_infallible(PearContext *context, const PearValue *function);
 /* Globals are owned by the context. set consumes an owner, get borrows its
  * stable cell, and take removes the binding and returns its owner. */
 void pear_global_set(PearContext *context, const char *name, PearValue *owned_value);
@@ -209,6 +216,10 @@ PearValue *pear_effect_call(PearContext *context, const char *effect,
 PearValue *pear_effect_call_typed(PearContext *context, const char *effect,
                                   const char *operation, size_t argc,
                                   PearValue *const *argv, const PearType *result_type);
+/* One mode per explicit argument. Consume each 't' even on Replay or failure. */
+PearValue *pear_effect_call_owned(PearContext *context, const char *effect,
+                                  const char *operation, size_t argc, PearValue *const *argv,
+                                  const char *modes, const PearType *result_type);
 
 /* Spawn copies provider context and copyable read-only arguments. Noncopyable
  * read arguments are loans through join. Mut captures must be disjoint;
@@ -222,6 +233,9 @@ PearValue *pear_spawn(PearContext *context, PearTaskGroup *group,
 PearValue *pear_spawn_invoke(PearContext *context, PearTaskGroup *group,
                              const PearValue *function, size_t argc,
                              PearValue *const *argv);
+/* A callback can have fewer errors than its declared type. Mark the fresh
+ * task before sharing it so await adds an outer Ok only when necessary. */
+void pear_task_widen(PearContext *context, PearValue *task);
 PearValue *pear_await(PearContext *context, PearValue *task);
 /* Move an outcome once without consuming its task handle. pear_await may clone
  * copyable outcomes, but must also move a noncopyable outcome at most once. */
@@ -233,6 +247,8 @@ PearValue *pear_await_take(PearContext *context, PearValue *task);
 void pear_scope_fail(PearContext *context, PearTaskGroup *group, PearValue *owned_error_result);
 PearValue *pear_scope_leave(PearContext *context, PearTaskGroup *group);
 int pear_cancelled(PearContext *context);
+
+#include "pear_task.h"
 
 #ifdef __cplusplus
 }

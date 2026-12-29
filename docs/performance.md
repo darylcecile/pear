@@ -71,9 +71,12 @@ See [when to use each tool](ui.md#performance).
 
 Start independent operations before you wait for their results.
 Starting one task and immediately waiting for it cannot overlap two operations.
-Spawning a task takes time. Read-only task arguments can require copies.
-Limit the number of active tasks. Use a `scope` to join each group.
-Measure before replacing a short loop with tasks.
+Use [`async`](async.md) for calls that wait, such as file reads and requests.
+Starting a task takes time. Read-only task arguments can require copies.
+Limit the number of active tasks. Use a `scope` to finish one group before
+you start the next.
+Do not use `async` for a short calculation. Measure before you replace a loop
+with tasks.
 
 For a bounded batch of byte records, see the native
 [price pipeline](../examples/price_pipeline.pr). It projects one numeric field

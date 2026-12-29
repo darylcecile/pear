@@ -4,11 +4,13 @@
 
 **Rust is the compiler and tooling language.** The initial Python proposal was
 rejected by the user and superseded. The active rationale is
-[Rust compiler foundation](../decisions/rust-compiler-foundation.md).
+[Rust compiler foundation](../decisions/rust-compiler-foundation.md) and
+[direct LLVM lowering and async tasks](../decisions/direct-llvm-async.md).
 The original requirements remain unchanged.
 
-The compiler uses a Cargo workspace. The real native C ownership runtime is
-lowered with Clang 20.1. Native and WebAssembly builds use LLVM; `run` uses
+The compiler uses a Cargo workspace. `pear-backend` lowers checked Pear code
+directly to LLVM IR. Clang 20.1 compiles only the C ownership runtime and links
+native executables. Native and WebAssembly builds use LLVM; `run` uses
 LLVM ORC with function-granular lazy resolution. Do not use an interpreter or
 precomputed output as a backend.
 
@@ -25,6 +27,7 @@ ABI; declarations are not implementation evidence.
 | Semantics | `crates/pear-checker/` including module resolution, semantic checks and tests |
 | Runtime / stdlib | `runtime/pear_runtime.c`, more `runtime/*.c`, `crates/pear-runtime/`, `stdlib/` |
 | Backend | `crates/pear-backend/` including lowering, LLVM ORC, native/wasm, tool discovery and tests |
+| Task scheduler | `crates/pear-scheduler/`, `runtime/pear_scheduler.h`, `runtime/pear_task.{c,h}`, `runtime/pear_wait.c` |
 | Verification / tools | `crates/pear-verifier/` including finite models, incremental queries, lint and tests |
 | CLI / integration | `crates/pear-cli/`, benchmark harness, acceptance tests, CLI docs |
 | Existing docs worker | `docs/language.md`, `docs/proposal-coverage.md`, `examples/`, `.groundwork/decisions/language-gaps.md` |
@@ -242,7 +245,7 @@ a one-statement Block. Module declarations populate `Program.module`.
 | Ownership call modes | `Parameter.mode`, `Argument.mode`; omitted = `Ownership::Ref` |
 | Effects / provider | `EffectDecl` operations are bodyless FunctionDecl; `StmtKind::Provide` |
 | Results / try | `ExprKind::Call` to Ok/Err; `ExprKind::Try` |
-| Tasks | `StmtKind::Scope`, `ExprKind::Spawn`, `ExprKind::Await` |
+| Tasks | `StmtKind::Scope`, `ExprKind::Async`, `ExprKind::Spawn`, `ExprKind::Await` |
 | Match | `ExprKind::Match`, `MatchArm`, `PatternKind::Variant` |
 | Typestate | `StateDecl`, `Transition`, `StatePattern`, `StateTarget` |
 | Models | `ModelDecl`, `ModelProperty`; implies uses `ExprKind::Binary` |
@@ -400,6 +403,14 @@ classes, results, calls, providers, and task groups.
   snapshots and noncopyable loans. Explicit argument modes follow capture
   parameters in the compiled signature. It returns an owned task handle.
 
+- `async` tasks use the private ABI in `runtime/pear_task.h`. A resume function
+  returns 0 when the task is pending and 1 when it is complete. The task owns
+  its frame storage until the frame is released once. A pause must not move
+  borrowed values. See the [async guide](async.md).
+- An `Err` from an `async` task is an outcome, not a group failure. The group
+  keeps it until `await` observes it or the group exits. Group exit reports the
+  unobserved error from the task that finished first. `spawn` and `thread` failures still cancel the group.
+
 Runtime and backend behaviour tests must demonstrate one destructor for
 `make() -> Label fails Problem` followed by try/take, one for
 `Shelf(take label)`, and one for a task's transferred Label result. C header
@@ -415,6 +426,7 @@ user ASTs. No target GC, source pointers, or unsafe source construct exists.
 Wasm must be real wasm32 output linked by wasm-ld. Console output requires
 WASI or a documented host import. Verify with a real host. Unsupported
 threads, sockets, or crypto must report capability errors, not fake success.
+`async` tasks run on one cooperative WASI worker.
 
 ## Standard libraries and Replay
 

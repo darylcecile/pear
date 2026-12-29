@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn cache_hits_skip_clang_and_body_or_abi_changes_compile_again() {
+fn cache_hits_skip_clang_and_runtime_family_or_abi_changes_compile_again() {
     let tools = toolchain::discover_toolchain(false).unwrap();
     let options = BuildOptions {
         cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-cache-unit"),
@@ -11,99 +11,160 @@ fn cache_hits_skip_clang_and_body_or_abi_changes_compile_again() {
     let mut options = options;
     options.cache_dir = work.path.join("retained");
     let mut cache = Cache::new(&tools, &options, false).unwrap();
-    let first = "int sum(int x,int y){return x+y;}";
-    let (path, compiled) = cache.artifact(first, "o", &work.path).unwrap();
+    let first = crate::runtime_flags(false, false, false, "0");
+    let second = crate::runtime_flags(false, false, false, "FAMILY_STRING");
+    let (path, compiled) = cache.runtime(&first, &work.path).unwrap();
     assert!(compiled);
     let bytes = fs::read(&path).unwrap();
     let clang = cache.tools.clang.clone();
     cache.tools.clang = "/nonexistent/clang-must-not-run".into();
-    let (reused, compiled) = cache.artifact(first, "o", &work.path).unwrap();
+    let (reused, compiled) = cache.runtime(&first, &work.path).unwrap();
     assert!(!compiled);
     assert_eq!(reused, path);
     assert_eq!(fs::read(&reused).unwrap(), bytes);
-    assert!(
-        cache
-            .artifact("int sum(int x,int y){return x-y;}", "o", &work.path)
-            .is_err()
-    );
+    assert!(cache.runtime(&second, &work.path).is_err());
     cache.tools.clang = clang;
-    let (changed, compiled) = cache
-        .artifact("int sum(int x,int y){return x-y;}", "o", &work.path)
-        .unwrap();
+    let (changed, compiled) = cache.runtime(&second, &work.path).unwrap();
     assert!(compiled);
     assert_ne!(changed, path);
     cache.identity.update(b"changed-runtime-ABI");
-    let (abi, compiled) = cache.artifact(first, "o", &work.path).unwrap();
+    let (abi, compiled) = cache.runtime(&first, &work.path).unwrap();
     assert!(compiled);
     assert_ne!(abi, path);
-    let (ir, compiled) = cache.artifact(first, "ll", &work.path).unwrap();
+}
+
+#[test]
+fn jit_caches_the_runtime_family_reached_through_a_method_value() {
+    use pear_core::{
+        SourceFile,
+        contracts::{CheckResult, ModuleUnit},
+    };
+    let tools = toolchain::discover_toolchain(false).unwrap();
+    let mut options = BuildOptions {
+        target: Target::Jit,
+        cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-cache-unit"),
+        ..Default::default()
+    };
+    let work = WorkDir::new(&options).unwrap();
+    options.cache_dir = work.path.join("retained");
+    let cache = Cache::new(&tools, &options, false).unwrap();
+    let minimal = crate::runtime_flags(false, false, false, "0");
+    let (ir, compiled) = cache.runtime(&minimal, &work.path).unwrap();
     assert!(compiled);
-    assert!(fs::read_to_string(ir).unwrap().contains("define "));
-    let (dependent, compiled) = cache
-        .dependent_artifact(first, "o", "callee-body-v1", &work.path)
-        .unwrap();
-    assert!(compiled);
-    cache.tools.clang = "/nonexistent/clang-must-not-run".into();
-    assert!(
-        !cache
-            .dependent_artifact(first, "o", "callee-body-v1", &work.path)
-            .unwrap()
-            .1
+    let context = Context::new();
+    let runtime = context.read(&ir).unwrap();
+    let function =
+        unsafe { llvm_sys::core::LLVMGetNamedFunction(runtime.raw, c"pear_call".as_ptr()) };
+    assert!(!function.is_null());
+
+    let source = SourceFile::new(
+        "label.pr",
+        "let clean = String.trim\nlog(clean(\"  pear  \"))",
     );
+    let program = pear_parser::parse(&source).unwrap();
+    let program = pear_checker::check(ModuleUnit { source, program }, Default::default());
+    let checked = CheckResult {
+        proofs: pear_verifier::verify(&program, 100_000),
+        program,
+        diagnostics: vec![],
+        reused: vec![],
+        repeated: vec![],
+    };
+    let result = crate::run(&checked, &[], &options).unwrap();
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    assert_eq!(result.stdout, "pear\n");
+    assert!(result.compiled_functions.iter().any(|f| f == "String.trim"));
+    let strings = crate::runtime_flags(false, false, false, "FAMILY_STRING");
+    let (text, compiled) = cache.runtime(&strings, &work.path).unwrap();
     assert!(
-        cache
-            .dependent_artifact(first, "o", "callee-body-v2", &work.path)
-            .is_err()
+        !compiled,
+        "ORC must cache only the reachable runtime families"
     );
-    assert!(dependent.is_file());
+    assert_ne!(text, ir);
+    fs::write(text, "truncated runtime").unwrap();
+    let errors = crate::run(&checked, &[], &options).unwrap_err();
+    assert_eq!(errors[0].code, "P500");
+    assert!(errors[0].message.contains("bitcode parse failed"));
 }
 
 #[test]
 fn transitive_body_edits_invalidate_an_unchanged_caller_object() {
     use pear_core::{SourceFile, contracts::ModuleUnit};
     use std::collections::BTreeMap;
-    let lower = |value: u8| {
+    let lower = |prefix: &str, value: u8| {
         let source = SourceFile::new(
             "dependencies.pr",
             format!(
-                "fn child() -> Nat {{ {value} }}\nfn caller() -> Nat {{ child() }}\nlog(caller())"
+                "{prefix}fn child() -> Nat {{ {value} }}\n\
+                 fn caller() -> Nat {{ child() }}\n\
+                 let add = fn(n: Nat) -> Nat {{ n + 1 }}\n\
+                 log(add(caller()))"
             ),
         );
         let program = pear_parser::parse(&source).unwrap();
         let checked = pear_checker::check(ModuleUnit { source, program }, BTreeMap::new());
         assert!(checked.is_ok(), "{:?}", checked.diagnostics);
-        crate::lower::lower(&checked, false).unwrap()
+        let mut lowered = crate::lower::lower(&checked, false).unwrap();
+        lowered.prune();
+        lowered
     };
-    let before = lower(3);
-    let after = lower(4);
-    let source = &before.functions["__main__.caller"].source;
-    assert_eq!(source, &after.functions["__main__.caller"].source);
+    let before = lower("", 3);
+    let shifted = lower("fn unrelated() -> Nat { 0 }\n", 3);
+    let after = lower("", 4);
+    let caller = "__main__.caller";
+    assert_eq!(
+        before.functions[caller].fingerprint(false),
+        after.functions[caller].fingerprint(false)
+    );
     let key = "code:__main__.caller:native";
     assert_ne!(before.dependencies[key], after.dependencies[key]);
     let tools = toolchain::discover_toolchain(false).unwrap();
     let mut options = BuildOptions {
         cache_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/backend-cache-dependencies"),
+        optimize: 2,
         ..Default::default()
     };
     let work = WorkDir::new(&options).unwrap();
     options.cache_dir = work.path.join("artifacts");
     let cache = Cache::new(&tools, &options, false).unwrap();
-    let (old, compiled) = cache
-        .dependent_artifact(source, "o", &before.dependencies[key], &work.path)
-        .unwrap();
-    assert!(compiled);
-    assert!(
-        !cache
-            .dependent_artifact(source, "o", &before.dependencies[key], &work.path)
+    let build = |cache: &Cache, program: &Lowered| {
+        cache
+            .objects(program, &work.path, &work.path.join("program.ll"))
             .unwrap()
-            .1
+            .into_iter()
+            .map(|path| {
+                let stamp = file_stamp(&fs::metadata(&path).unwrap());
+                (path, stamp)
+            })
+            .collect::<Vec<_>>()
+    };
+    let old = build(&cache, &before);
+    assert_eq!(old, build(&cache, &before));
+    assert_eq!(
+        old,
+        build(&cache, &shifted),
+        "unrelated edit moved the code"
     );
-    let (new, compiled) = cache
-        .dependent_artifact(source, "o", &after.dependencies[key], &work.path)
+    let new = build(&cache, &after);
+    for name in [caller, "__main__.child"] {
+        let index = before.functions.keys().position(|key| key == name).unwrap();
+        assert_ne!(old[index].0, new[index].0, "{name}");
+    }
+    assert_eq!(old.last(), new.last(), "unchanged registration object");
+
+    options.debug = true;
+    let debug = Cache::new(&tools, &options, false).unwrap();
+    let caller = before
+        .functions
+        .keys()
+        .position(|key| key == caller)
         .unwrap();
-    assert!(compiled);
-    assert_ne!(old, new);
+    assert_ne!(
+        build(&debug, &before)[caller].0,
+        build(&debug, &shifted)[caller].0,
+        "debug objects must carry the new source locations"
+    );
 }
 
 #[test]
@@ -129,8 +190,8 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
     tools.clang = compiler.clone();
     let before = Cache::new(&tools, &options, false).unwrap();
-    let source = "int unchanged(void){return 55;}";
-    let (old, compiled) = before.artifact(source, "o", &work.path).unwrap();
+    let flags = crate::runtime_flags(false, false, false, "0");
+    let (old, compiled) = before.runtime(&flags, &work.path).unwrap();
     assert!(compiled);
     let version = execute(Command::new(&compiler).arg("--version"))
         .unwrap()
@@ -148,7 +209,7 @@ fn compiler_bytes_invalidate_with_the_same_path_and_version() {
             .stdout
     );
     let after = Cache::new(&tools, &options, false).unwrap();
-    let (new, compiled) = after.artifact(source, "o", &work.path).unwrap();
+    let (new, compiled) = after.runtime(&flags, &work.path).unwrap();
     assert!(compiled);
     assert_ne!(old, new);
 }
@@ -257,17 +318,16 @@ fn cache_io_failures_do_not_publish_an_artifact() {
     let work = WorkDir::new(&options).unwrap();
     options.cache_dir = work.path.join("artifacts");
     let cache = Cache::new(&tools, &options, false).unwrap();
-    let source = "int io_test(void){return 7;}";
-    let key = cache.key(source, "o", "");
+    let source = runtime_dir().join("pear_runtime.c");
+    let key = cache.key(&source.to_string_lossy(), "runtime", "");
     let artifact = cache.root.join(format!("{key}.o"));
     fs::create_dir(&artifact).unwrap();
-    assert!(cache.artifact(source, "o", &work.path).is_err());
+    assert!(cache.runtime(&[], &work.path).is_err());
     assert!(artifact.is_dir());
     fs::remove_dir(&artifact).unwrap();
-    let input = cache.root.join(format!("{key}.c"));
-    fs::remove_file(&input).unwrap();
-    fs::create_dir(&input).unwrap();
-    assert!(cache.artifact(source, "o", &work.path).is_err());
+    let inaccessible = work.path.join("not-a-directory");
+    fs::write(&inaccessible, "file").unwrap();
+    assert!(cache.runtime(&[], &inaccessible).is_err());
     assert!(!artifact.exists());
     let mut unavailable = tools;
     unavailable.llvm_library = work.path.join("removed-LLVM.so");
@@ -275,4 +335,51 @@ fn cache_io_failures_do_not_publish_an_artifact() {
     options.cache_dir = work.path.join("not-a-directory");
     fs::write(&options.cache_dir, "file").unwrap();
     assert!(Cache::new(&cache.tools, &options, false).is_err());
+}
+
+#[test]
+fn interrupted_object_build_recovers_from_cached_bitcode() {
+    use pear_core::{SourceFile, contracts::ModuleUnit};
+    let source = SourceFile::new("answer.pr", "log(42)");
+    let program = pear_parser::parse(&source).unwrap();
+    let checked = pear_checker::check(ModuleUnit { source, program }, Default::default());
+    assert!(checked.is_ok(), "{:?}", checked.diagnostics);
+    let mut program = crate::lower::lower(&checked, false).unwrap();
+    program.prune();
+
+    let mut options = BuildOptions {
+        cache_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/backend-cache-io"),
+        ..Default::default()
+    };
+    let work = WorkDir::new(&options).unwrap();
+    options.cache_dir = work.path.join("cache");
+    let tools = toolchain::discover_toolchain(false).unwrap();
+    let cache = Cache::new(&tools, &options, false).unwrap();
+    let missing = work.path.join("missing");
+    let ir = work.path.join("program.ll");
+    let failure = cache.objects(&program, &missing, &ir).unwrap_err();
+    assert!(failure[0].message.contains("cannot write LLVM bitcode"));
+    assert!(!ir.exists());
+
+    let objects = cache.objects(&program, &work.path, &ir).unwrap();
+    let first = &objects[0];
+    let bitcode = first.with_extension("bc");
+    let stamp = file_stamp(&fs::metadata(&bitcode).unwrap());
+    fs::remove_file(first).unwrap();
+    fs::remove_file(&ir).unwrap();
+    let failure = cache.objects(&program, &missing, &ir).unwrap_err();
+    assert!(failure[0].message.contains("object emission failed"));
+    assert!(!first.exists() && !ir.exists());
+    let failure = cache
+        .objects(&program, &work.path, &missing.join("program.ll"))
+        .unwrap_err();
+    assert!(failure[0].message.contains("IR output failed"));
+    assert_eq!(objects, cache.objects(&program, &work.path, &ir).unwrap());
+    assert_eq!(stamp, file_stamp(&fs::metadata(bitcode).unwrap()));
+    assert!(fs::metadata(first).unwrap().len() > 0);
+    assert!(
+        fs::read_to_string(ir)
+            .unwrap()
+            .contains("define i32 @main(")
+    );
 }

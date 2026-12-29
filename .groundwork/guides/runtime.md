@@ -4,7 +4,8 @@
 
 The implementation is `runtime/pear_runtime.c`. It includes `pear_regex.c`,
 `pear_captures.c`, `pear_process.c`, `pear_cli.c`, `pear_batch.c`,
-`pear_packed.c` and `pear_std.c` (which includes `pear_document.c`).
+`pear_packed.c`, `pear_task.c`, `pear_wait.c` and `pear_std.c` (which includes
+`pear_document.c`).
 The public ABI is `runtime/pear_runtime.h`.
 The foundation owns ABI declarations.
 The compiler calls native functions. There is no source interpreter.
@@ -21,16 +22,25 @@ It permits a new destructor-bearing object but rejects shared resource fields.
 Result, field, and index take operations leave drop-safe empty storage.
 Task await copies a copyable result. It moves a linear result once.
 
-POSIX threads provide real task overlap.
+A `spawn` or `thread` task outside an `async` call uses a POSIX thread.
+An `async` task runs on the scheduler pool. See the [async guide](async.md).
+A lock belongs to a task context, not to a thread.
 A scope owns its task records until it joins every child.
 Read-only copyable inputs use snapshots. Linear read-only inputs remain loans.
 The checker must enforce each loan's lifetime until the child joins.
 An explicit await can establish that join before the enclosing scope ends.
 Task providers share Replay cursors safely.
-The first failure retains payload identity internally.
+The first `spawn`, `thread` or body failure retains payload identity internally.
+An `async` task's Err stays in its outcome and does not cancel the group.
 Later failures cannot replace its cause.
 A body Err reaches `pear_scope_fail` before the join.
 Spawning into a failed group does not execute the new task.
+
+`runtime/pear_wait.c` owns the native waits and non-blocking checks for `async`
+tasks. `print`, `log`, `std.stream` calls and `std.cli.write_stdout` and
+`write_stderr` run on a helper thread there. The shared output mutex keeps the
+bytes of each write together. `runtime/tests/waits.c` checks the waits. Run only
+these checks with the `--async-waits` option of an async native test driver.
 
 Cancellation is cooperative, not forced.
 Sleep checks at 10 ms intervals. Runtime calls and compiler loop checks
@@ -121,6 +131,8 @@ The wasm driver uses `PEAR_CLANG`, `PEAR_WASM_LD`, `PEAR_WASI_SYSROOT`, and
 `PEAR_WASMTIME`, or the confirmed local backend tool locations.
 Unsupported wasm OS operations return capability errors.
 WASI Replay can read a saved recording from a host-preopened directory.
+The wasm check gives Wasmtime a private directory with `--dir`. It reads a saved
+recording there while timers, a lock and joins are active.
 Live Files operations and recording capture remain unsupported.
 Pure runtime operations execute in an actual Wasmtime process.
 
@@ -141,7 +153,8 @@ It supplements the explicit synchronization and join assertions.
 
 `pear_record_begin` starts a context-owned writer.
 It appends `.json` when needed.
-`pear_effect_call` records actual effect outcomes under the shared context lock.
+`pear_effect_call` records actual effect outcomes under a dedicated recording
+mutex. Recording I/O does not hold the shared context lock.
 The format is UTF-8 JSON with `version:1` and a `calls` array.
 Each call has `effect`, `operation`, `arguments`, and exactly one Ok or Err result.
 Canonical class names and complete fields are written.
@@ -213,9 +226,13 @@ macOS uses Homebrew LLVM 23 or newer, `llvm-cov gcov`, and `openssl@3`.
 Apple Clang does not support LeakSanitizer at the required setting.
 Both platforms need Node.js, Cargo, libcurl, and GNU `timeout`.
 On macOS, install Homebrew coreutils.
-The driver builds `pear-ui-host` with Cargo. It enables `PEAR_UI` and links the
-real host library in all three builds. The C driver does not instrument the
-Rust host library. The UI tests use headless windows.
+The driver first builds the runtime without `PEAR_ASYNC` and runs `--tasks`.
+This build does not link the scheduler.
+The driver then builds `pear-ui-host` and `pear-scheduler` with Cargo. The three
+main builds enable `PEAR_UI` and `PEAR_ASYNC` and link both real libraries.
+They use `PEAR_WORKERS=1`. ThreadSanitizer also runs `--async-tasks` with four
+workers. The C driver does not instrument the Rust libraries. The UI tests use
+headless windows.
 
 The driver runs each invocation in a new `.groundwork/cache/runtime-check-ID`.
 It copies full build, test, sanitizer, and coverage evidence to Groundwork.
@@ -235,4 +252,5 @@ The workspace-wide Rust coverage worker owns the combined compiler report.
 `runtime-wasm` compiles both the actual runtime and the capability test with
 Clang, links with wasm-ld, and executes the result with Wasmtime.
 The check asserts real arithmetic and string results.
-It also asserts explicit capability errors for unsupported OS operations.
+It also asserts timer overlap, locks, joins, saved Replay and explicit
+capability errors for unsupported OS operations.

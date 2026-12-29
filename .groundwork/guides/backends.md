@@ -1,7 +1,8 @@
 # Backend verification
 
 Read `docs/backends.md` for tool configuration and ABI behavior. The bounded
-decision is `.groundwork/decisions/llvm-backends.md`.
+decision is `.groundwork/decisions/direct-llvm-async.md`. It supersedes the C
+lowering in `.groundwork/decisions/llvm-backends.md`.
 
 ## Check
 
@@ -9,8 +10,12 @@ Run `cargo test -p pear-backend`. Tests exercise the actual public APIs with
 parser/checker/verifier output. They compare JIT and native behavior and execute
 the Fibonacci wasm32 command with a real WASI host. The ORC test checks the
 materialized function set; a declared unused function must not enter LLVM.
+For a direct call to a function without a resume entry, ORC compiles the body first.
+If a callback later needs the boxed entry, ORC compiles only that wrapper.
+`orc_reuses_a_function_across_direct_and_callback_calls` checks both call
+orders with one cache. It then repeats the first case with cached bitcode.
 
-Set `PEAR_BACKEND_EVIDENCE` to retain Fibonacci generated C, LLVM IR, WebAssembly
+Set `PEAR_BACKEND_EVIDENCE` to retain Fibonacci LLVM IR, WebAssembly
 and measured output. The Groundwork driver sets it for the run's evidence.
 Tool failure tests run in child processes so their environment overrides cannot
 race another test.
@@ -19,6 +24,7 @@ The cache unit tests check that persisted tool digests skip rereading bytes and
 invalidate on same-size writes with restored mtimes, file replacement and
 symlink retargeting. Missing tools and malformed/unreadable digest records must
 fail explicitly. Concurrent writers must publish the same complete digest.
+The per-function cache holds checked bitcode (`.bc`) and objects (`.o`).
 Existing compiler-byte and caller-body tests still require artifact misses
 when the relevant content changes. Run the native compilation measurements in
 the [CLI benchmark guide](cli.md#benchmarks) to compare complete fresh-process

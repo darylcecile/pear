@@ -28,6 +28,7 @@ pub(crate) fn visit_expression(expression: &Expr, visitor: &mut impl FnMut(&Expr
         }
         ExprKind::Unary { operand, .. }
         | ExprKind::Try(operand)
+        | ExprKind::Async(operand)
         | ExprKind::Spawn(operand)
         | ExprKind::Await(operand) => visit_expression(operand, visitor),
         ExprKind::Binary { left, right, .. } => {

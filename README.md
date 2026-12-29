@@ -16,11 +16,12 @@ To build from a checkout, install the Rust and LLVM toolchain described
 in [Getting started](docs/getting-started.md). Then run:
 
 ```sh
-cargo build -p pear-cli --bin pear
+cargo build --locked -p pear-cli -p pear-scheduler
 target/debug/pear run examples/fibonacci.pr
 ```
 
 - [Language reference](docs/language.md)
+- [Do two things at the same time with `async`](docs/async.md)
 - [Visual Studio Code extension](editors/vscode/README.md)
 - [Values, operators, and control flow](docs/expressions.md)
 - [Choose a tuple, struct or class](docs/language.md#03-structs-classes-and-prototypes)

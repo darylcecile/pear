@@ -986,6 +986,175 @@ fn references_cannot_escape_or_take_the_owner() {
 }
 
 #[test]
+fn async_calls_keep_the_selected_signature_and_only_schedule_the_outer_call() {
+    let result = accepts(
+        r#"
+import std.files.{Files, read}
+fn seven() -> Int { 7 }
+fn async(task: Int) -> Int { task }
+class Title { construct(text: String) {} }
+let callback = seven
+let answer: Task[Int] = async callback()
+let title = async Title("  Moon  ")
+let name: Task[String] = async (await title).text.trim()
+log(await name)
+log(async (await answer))
+export fn read_both() uses Files {
+    let first = async read("one")
+    let second = async Files.read("two")
+    let result = await first
+    match result { Ok(text) => log(text), Err(error) => log("missing") }
+    match await second { Ok(text) => log(text), Err(error) => log("missing") }
+    let again = async read("three")
+    match await again { Ok(text) => log(text), Err(error) => log("missing") }
+}
+"#,
+    );
+    assert!(
+        result
+            .types
+            .values()
+            .any(|ty| ty.to_string() == "Task[Result[String, std.files.FileError]]")
+    );
+    accepts(&format!(
+        "{IMAGE}fn work(n:Nat) {{ log(n) }}\nvar x=Image(1)\nlet a=async work(read(x))\nwrite(mut x)\nawait a"
+    ));
+    accepts("fn echo(n:Nat)->Nat {n}\nvar x=1\nlet a=async echo(x)\nx=2\nlog(await a)");
+    rejects(
+        "import std.files.{read}\nexport fn bad() { let job=async read(\"x\")\nmatch await job {Ok(s)=>log(s),Err(e)=>log(e)} }",
+        "P301",
+    );
+    rejects("fn f() {}\nlet t=async f", "P205");
+}
+
+#[test]
+fn async_group_propagates_only_unobserved_failures_on_each_exit() {
+    let source = "class Problem {}\nfn read()->Nat fails Problem { 1 }\n";
+    let handled = "match await job { Ok(n)=>log(n), Err(e)=>log(e) }";
+    let result = accepts(&format!("{source}
+fn implicit() {{ let job=async read() }}
+fn nested() {{ scope {{ async read() }} }}
+fn propagate() -> Nat {{ try await async read() }}
+export fn both(flag:Bool) {{ let job=async read()\nif flag {{ {handled}\nreturn }}\n{handled} }}
+export fn all(flag:Bool) {{ let job=async read()\nif flag {{ {handled} }} else {{ {handled} }} }}
+export fn choice(flag:Bool) {{ let job=if flag {{ async read() }} else {{ async read() }}\n{handled} }}
+export fn from_match(flag:Bool) {{ let job=match flag {{ true=>async read(), false=>async read() }}\n{handled} }}
+export fn stored() {{ let job=async read()\nlet r=await job\nlet alias=r\nmatch alias {{ Ok(n)=>log(n), Err(e)=>log(e) }} }}
+class Primary {{}}
+export fn fail() fails Primary {{ let unused=async read()\nreturn Err(Primary()) }}
+fn data() -> Result[Nat,Problem] {{ Err(Problem()) }}
+export fn collect() {{ let unused=async data() }}
+"));
+    for name in ["implicit", "nested", "propagate"] {
+        assert_eq!(
+            result.functions[&format!("__main__.{name}")].fails,
+            [Type::named("__main__.Problem")]
+        );
+    }
+    for body in [
+        format!("if flag {{ {handled} }}"),
+        format!("if flag {{ return }}\n{handled}"),
+        format!("while flag {{ {handled}\nbreak }}"),
+        "log(2 < 1 < (match await job { Ok(n)=>n, Err(e)=>0 }))".into(),
+        "let unused=await job".into(),
+        "await job\nlog(1)".into(),
+        "let result=await job\nif flag { match result {Ok(n)=>log(n),Err(e)=>log(e)} }".into(),
+    ] {
+        rejects(
+            &format!("{source}export fn bad(flag:Bool) {{let job=async read()\n{body}}}"),
+            "P302",
+        );
+    }
+    rejects(
+        &format!("{source}export fn bad() {{ scope {{let _=async read()}} }}"),
+        "P302",
+    );
+    for tail in ["Err(Problem())", "return Err(Problem())"] {
+        rejects(
+            &format!(
+                "{source}export fn data()->Result[Nat,Problem] {{let job=async read()\n{tail}}}"
+            ),
+            "P302",
+        );
+    }
+    rejects(
+        &format!(
+            "{source}export fn bad(flag:Bool) {{let a=async read()\nlet b=async read()\nlet job=if flag {{a}} else {{b}}\n{handled}}}"
+        ),
+        "P302",
+    );
+}
+
+#[test]
+fn async_groups_control_loans_but_do_not_grant_thread_permission() {
+    let conflict = checked(&format!(
+        "{IMAGE}var x=Image(1)\nlet a=async write(mut x)\nlet b=async write(mut x)"
+    ));
+    assert!(
+        conflict
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "P204" && d.notes.iter().any(|note| note.contains("await a")))
+    );
+    accepts(&format!(
+        "{IMAGE}var x=Image(1)\nlet a=async write(mut x)\nlet alias=a\nrepeat 1 {{ await alias }}\nscope {{ async write(mut x) }}\nread(x)"
+    ));
+    rejects(
+        &format!("{IMAGE}var x=Image(1)\nlet _=async write(mut x)\nscope {{log(1)}}\nread(x)"),
+        "P204",
+    );
+    rejects(
+        &format!("{IMAGE}var x=Image(1)\nrepeat 2 {{ async write(mut x) }}"),
+        "P204",
+    );
+    rejects(
+        &format!(
+            "{LINEAR}var label=Label(\"one\")\nrepeat 2 {{label.name=\"two\"\nasync inspect(label)}}"
+        ),
+        "P204",
+    );
+    accepts(&format!(
+        "{IMAGE}var x=Image(1)\nrepeat 2 {{ scope {{ async write(mut x)\ncontinue }} }}\nread(x)"
+    ));
+    rejects(
+        &format!("{LINEAR}if true {{let label=Label(\"one\")\nlet job=async inspect(label)}}"),
+        "P203",
+    );
+    accepts(&format!(
+        "{LINEAR}fn early() {{if true {{let label=Label(\"one\")\nlet job=async inspect(label)\nreturn}}}}"
+    ));
+    rejects(
+        &format!(
+            "{LINEAR}fn bad() {{let label=Label(\"one\")\nlet f=fn() {{inspect(label)}}\nlet job=async f()\nconsume(take label)}}"
+        ),
+        "P204",
+    );
+    rejects(
+        "var n=0\nfn inc(){n+=1}\nlet a=async inc()\nlet b=async inc()",
+        "P204",
+    );
+    rejects("fn f() {}\nlet a=async f()\nlet b=spawn f()", "P205");
+    rejects(
+        "import std.concurrency.{thread}\nfn f() {}\nlet a=async f()\nlet b=try thread(f)",
+        "P205",
+    );
+    rejects(
+        "fn f() {}\nscope {let run=fn() {let a=async f()\nlet b=spawn f()}}",
+        "P205",
+    );
+    let tail = checked("fn f() {}\nfn leak() {async f()}");
+    assert_eq!(tail.diagnostics.len(), 1, "{:?}", tail.diagnostics);
+    let error = &tail.diagnostics[0];
+    assert_eq!(error.code, "P206");
+    assert_eq!(error.span.start.line, 2);
+    assert!(error.message.contains("`scope`"));
+    rejects(
+        "class Box {construct(job:Task[Unit]) {}}\nfn f() {}\nfn leak()->Box {Box(async f())}",
+        "P206",
+    );
+}
+
+#[test]
 fn task_conflicts_await_and_disjoint_fields() {
     rejects(
         &format!(

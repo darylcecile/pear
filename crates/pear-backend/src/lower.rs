@@ -11,21 +11,14 @@ mod lookup_tests;
 use crate::{Result, error};
 use pear_core::{ast::*, contracts::CheckedProgram};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
-pub(crate) fn quoted(text: &str) -> String {
-    let mut result = String::from("\"");
-    for byte in text.bytes() {
-        match byte {
-            b'"' => result.push_str("\\\""),
-            b'\\' => result.push_str("\\\\"),
-            32..=126 => result.push(byte as char),
-            _ => result.push_str(&format!("\\{byte:03o}")),
-        }
-    }
-    result.push('"');
-    result
-}
+mod check;
+mod ir;
+mod llvm;
+mod pauses;
 
+use ir::{Arg, Code};
 pub(crate) fn symbol(name: &str) -> String {
     let mut result = String::from("pear_fn_");
     for byte in name.bytes() {
@@ -34,32 +27,18 @@ pub(crate) fn symbol(name: &str) -> String {
     result
 }
 
-pub(crate) fn finish_source() -> &'static str {
-    "int pear_finish(PearContext *ctx,PearValue *out,int *failed){\
-     int reported=pear_tag(out)==PEAR_RESULT&&!pear_result_is_ok(ctx,out);\
-     int status=reported;\
-     if(reported)pear_report_error(ctx,pear_result_value(ctx,out));\
-     pear_drop(ctx,out);pear_record_end(ctx);\
-     if(pear_context_failed(ctx)){const char *m=pear_context_error(ctx);\
-       if(!reported||strcmp(m,\"task cancelled\")){\
-         PearValue *e=pear_string(m,strlen(m));pear_report_error(ctx,e);pear_drop(ctx,e);\
-       }status=1;\
-     }\
-     if(failed)*failed=status;\
-     if(!status)status=pear_exit_code(ctx);\
-     pear_context_free(ctx);return status;}\n"
-}
-
 #[derive(Clone)]
 enum Body {
     Function(FunctionDecl),
+    Lambda(FunctionDecl, NodeId),
     Script(Block, Vec<String>),
-    Constructor(ClassDecl),
+    Constructor(std::rc::Rc<ClassDecl>),
     Refinement(Expr),
     State(StateDecl),
     Event(StateDecl, String),
     Effect(String, pear_core::types::Type),
     Primitive(String),
+    Result(bool),
 }
 
 #[derive(Clone)]
@@ -71,11 +50,49 @@ struct Definition {
     body: Body,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Full,
+    Direct,
+    Wrapper,
+}
+
 pub(crate) struct Function {
     pub name: String,
     pub symbol: String,
     pub modes: String,
-    pub source: String,
+    infallible: bool,
+    direct: Code,
+    wrapper: Code,
+    descriptors: boundary::Descriptors,
+    resume: Option<Code>,
+}
+
+impl Function {
+    pub fn infallible(&self) -> bool {
+        self.infallible
+    }
+
+    pub fn resumable(&self) -> bool {
+        self.resume.is_some()
+    }
+    pub fn fingerprint(&self, debug: bool) -> String {
+        let mut key = format!(
+            "{}:{}:{:?}",
+            self.modes, self.infallible, self.descriptors.definitions
+        );
+        self.direct.write_key(&mut key, debug);
+        self.wrapper.write_key(&mut key, debug);
+        if let Some(body) = &self.resume {
+            key.push_str("resume");
+            body.write_key(&mut key, debug);
+        }
+        for (name, helper) in &self.descriptors.helpers {
+            write!(key, "helper:{name:?}").unwrap();
+            helper.write_key(&mut key, debug);
+        }
+        key
+    }
 }
 
 pub(crate) struct Lowered {
@@ -84,55 +101,19 @@ pub(crate) struct Lowered {
 }
 
 impl Lowered {
-    pub fn registrations(&self, lazy: bool) -> String {
-        let mut source = String::new();
-        for function in self.functions.values() {
-            source.push_str(&format!(
-                "pear_register(ctx, {}, {}, {});\n",
-                quoted(&function.name),
-                if lazy { "NULL" } else { &function.symbol },
-                quoted(&function.modes)
-            ));
-        }
-        source
-    }
-
-    pub fn native_source(&self) -> String {
-        let mut source = String::from("#include \"pear_runtime.h\"\n#include <stdio.h>\n");
-        for function in self.functions.values() {
-            source.push_str(&function.source);
-        }
-        source.push_str(&self.entry_source());
-        source
-    }
-
-    pub fn entry_source(&self) -> String {
-        let mut source =
-            String::from("#include \"pear_runtime.h\"\n#include <stdio.h>\n#include <string.h>\n");
-        for function in self.functions.values() {
-            source.push_str(&format!(
-                "PearValue *{}(PearContext*,size_t,PearValue *const*);\n",
-                function.symbol
-            ));
-        }
-        source.push_str(finish_source());
-        source.push_str(
-            "int main(int argc,char **argv) {\n\
-             PearContext *ctx=pear_context_new_with_args(argc>1?argc-1:0,argc>1?(const char *const *)(argv+1):NULL);\n\
-             if(!ctx){fputs(\"cannot allocate runtime context\\n\",stderr);return 1;}\n\
-             if(pear_context_failed(ctx))return pear_finish(ctx,NULL,NULL);\n",
-        );
-        source.push_str(&self.registrations(false));
-        source.push_str(
-            "PearValue *out=pear_call(ctx,\"__pear_entry\",0,NULL);\nreturn pear_finish(ctx,out,NULL);\n}\n",
-        );
-        source
+    pub fn uses_scheduler(&self) -> bool {
+        self.functions.values().any(|f| {
+            f.direct
+                .calls()
+                .any(|(name, _)| matches!(name, "pear_async" | "pear_async_invoke"))
+        })
     }
 }
 
 struct Catalog<'a> {
     checked: &'a CheckedProgram,
     definitions: BTreeMap<String, Definition>,
+    lambdas: BTreeMap<String, BTreeMap<NodeId, usize>>,
     layouts: BTreeMap<String, facts::Layout>,
     globals: BTreeSet<String>,
     mutable_globals: bool,
@@ -237,7 +218,7 @@ impl Catalog<'_> {
                         module,
                         name.clone(),
                         fields.clone(),
-                        Body::Constructor(class.clone()),
+                        Body::Constructor(std::rc::Rc::new(class.clone())),
                         parameters,
                     );
                     if let Some(layout) = self.record_layout(&name, class, &fields) {
@@ -353,6 +334,7 @@ pub(crate) fn lower(checked: &CheckedProgram, lazy: bool) -> Result<Lowered> {
     let mut catalog = Catalog {
         checked,
         definitions: BTreeMap::new(),
+        lambdas: BTreeMap::new(),
         layouts: BTreeMap::new(),
         globals: BTreeSet::new(),
         mutable_globals: false,
@@ -448,8 +430,23 @@ pub(crate) fn lower(checked: &CheckedProgram, lazy: bool) -> Result<Lowered> {
         let function = emit::emit(&mut catalog, &definition, lazy)?;
         functions.insert(definition.name, function);
     }
-    Ok(Lowered {
+    let mut program = Lowered {
         functions,
         dependencies: pear_verifier::IncrementalCache::fingerprints(checked),
-    })
+    };
+    if program.uses_scheduler() {
+        for (name, function) in &mut program.functions {
+            let definition = catalog.definitions[name].clone();
+            if !matches!(definition.body, Body::Script(..)) {
+                function.resume = Some(emit::resume(&mut catalog, &definition, function)?);
+            }
+        }
+        let resumable = pauses::resumable(&program.functions);
+        for (name, function) in &mut program.functions {
+            if !resumable.contains(name) {
+                function.resume = None;
+            }
+        }
+    }
+    Ok(program)
 }

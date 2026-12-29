@@ -73,38 +73,48 @@ run_build() {
   printf 'exit status: %s\n' "$status" >> "$cache/build.log"
   return "$status"
 }
-run_build cargo build --locked -j3 -p pear-ui-host
+run_build cargo build --locked -j3 -p pear-ui-host -p pear-scheduler
 build_tests() {
   local binary=$1
   shift
-  run_build "$cc" "${common[@]}" -DPEAR_UI -DPEAR_UI_RUNTIME_TEST "$@" \
+  run_build "$cc" "${common[@]}" -DPEAR_UI -DPEAR_UI_RUNTIME_TEST -DPEAR_ASYNC "$@" \
     "$root/runtime/tests/runtime_test.c" "$root/runtime/ui/tests/ownership.c" \
-    -o "$cache/$binary" "$host/$library" -Wl,-rpath,"$host" "${libraries[@]}"
+    -o "$cache/$binary" "$host/$library" "$host/libpear_scheduler.a" -Wl,-rpath,"$host" "${libraries[@]}"
 }
 run_tests() (
   cd "$cache"
   local binary=$1 log=$2
-  env "$library_path" "$timeout" --kill-after=5s 180s "./$binary" --adapter "$cache/adapter.so" > "$log" 2>&1
+  env "$library_path" PEAR_WORKERS=1 "$timeout" --kill-after=5s 180s "./$binary" --adapter "$cache/adapter.so" > "$log" 2>&1
 )
 
 run_build "$cc" --version
 run_build "$cc" "${common[@]}" -shared -fPIC "$root/runtime/tests/native_adapter.c" -o "$cache/adapter.so"
+run_build "$cc" "${common[@]}" "$root/runtime/tests/runtime_test.c" -o "$cache/synchronous" "${libraries[@]}"
+(cd "$cache" && "$timeout" --kill-after=5s 180s ./synchronous --tasks >> build.log 2>&1)
 build_tests sanitized -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 nm "${nm_flags[@]}" "$cache/sanitized" > "$cache/symbols.txt"
 node -e '
 const fs = require("node:fs");
-const header = fs.readFileSync(process.argv[1], "utf8");
-const symbols = new Set(fs.readFileSync(process.argv[2], "utf8").trim().split("\n")
+const [symbolFile, scalarFile, ...headers] = process.argv.slice(1);
+const header = headers.map(path => fs.readFileSync(path, "utf8")).join("\n");
+const scalar = fs.readFileSync(scalarFile, "utf8");
+const symbols = new Set(fs.readFileSync(symbolFile, "utf8").trim().split("\n")
   .map(line => line.trim().split(/\s+/).pop().replace(/^_/, "")));
-const names = [...new Set([...header.matchAll(/\b(pear_[A-Za-z_]+)\s*\(/g)].map(match => match[1]))];
+const names = [...new Set([
+  ...header.matchAll(/\b(pear_[A-Za-z_]+)\s*\(/g),
+  ...scalar.matchAll(/\b(pear_ir_[A-Za-z_]+)\s*\(/g),
+].map(match => match[1]))];
 const missing = names.filter(name => !symbols.has(name));
 console.log(`${names.length} declared ABI functions checked; missing: ${missing.join(", ") || "none"}`);
 if (missing.length) process.exit(1);
-' "$root/runtime/pear_runtime.h" "$cache/symbols.txt" > "$cache/abi.log"
+' "$cache/symbols.txt" "$root/runtime/pear_scalar.h" "$root/runtime/pear_runtime.h" \
+  "$root/runtime/pear_task.h" "$root/runtime/pear_scheduler.h" > "$cache/abi.log"
 ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$root/runtime/tests/$leak_suppressions" \
   run_tests sanitized sanitizer.log
 build_tests thread-sanitized -fsanitize=thread
 run_tests thread-sanitized tsan.log
+(cd "$cache" && env "$library_path" PEAR_WORKERS=4 "$timeout" --kill-after=5s 180s \
+  ./thread-sanitized --async-tasks >> tsan.log 2>&1)
 build_tests coverage --coverage
 run_tests coverage tests.log
 (cd "$cache" && "${gcov[@]}" -o coverage-runtime_test.gcno "$root/runtime/pear_runtime.c" > gcov.log 2>&1)

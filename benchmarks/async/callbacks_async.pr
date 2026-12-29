@@ -1,0 +1,11 @@
+import jobs.{callback, ready}
+import std.cli as cli
+
+let count = try cli.args()[0].to_nat()
+try ready()
+scope {
+  repeat count {
+    async callback()
+  }
+}
+log("done")

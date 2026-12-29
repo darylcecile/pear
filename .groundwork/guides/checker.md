@@ -105,6 +105,21 @@ result types: a body must return the declared generic type, not an arbitrary
 concrete or unrelated generic type. `abs` widens refined numeric input to its
 base numeric result.
 
+`async` tasks belong to an implicit group at depth zero, or to the nearest
+written scope. `task_groups` stores the depth. A loop exit joins only the
+written scopes inside the loop. A function exit joins all groups. Fallible
+`async` calls stay in `environment.unobserved` until an await. A group exit
+propagates the remaining errors at the original call. Check these codes:
+
+| Case | Code |
+| --- | --- |
+| `async value` without a call | `P205` |
+| `spawn` without a written scope | `P205` |
+| A task that can outlive a borrowed local | `P203` at the `async` call |
+| Access during another task's loan | `P204` at the argument, with a note for the task |
+| An unawaited error, or a discarded awaited Result | `P302` |
+| A returned task handle, including `async` on the last line | `P206` |
+
 `std.concurrency.thread` is a source wrapper. Its `Callback[T]` alias denotes a
 pure, nonfailing zero-argument callable. It requires an active scope and retains
 capture loans until join. Only a complete, parameter-for-parameter forwarding

@@ -520,6 +520,12 @@ fn backend_output_paths_options_arguments_and_failures() {
         "--no-cache",
     ]);
     assert!(compiled.status.success(), "{}", json(&compiled));
+    let artifact = &json(&compiled)["artifact"];
+    assert_eq!(artifact["format_version"], 2);
+    assert_eq!(artifact["target"], "native");
+    assert_eq!(artifact["path"], binary.to_str().unwrap());
+    let ir = fs::read_to_string(artifact["llvm_ir"].as_str().unwrap()).unwrap();
+    assert!(ir.contains("!DILocation") && ir.contains("main.pr"));
     let output = Command::new(&binary).output().unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"7\n");

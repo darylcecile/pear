@@ -17,7 +17,10 @@ No global installation is required.
 The checksum comes from the `tla2tools.jar` asset in the
 [official release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
 It is
-`b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7`.
+`660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8`.
+Upstream replaced this asset on 2026-12-27. The script stops if it changes
+again. Compare a new asset with the release API and the tag before you update
+the checksum.
 
 ## Quiz
 
@@ -90,6 +93,85 @@ It also checks exit after one failure and one acknowledged cancellation.
 There are no nested scopes, returned values, effects, shared data, real threads,
 or scheduling costs in this model.
 
+This model keeps the rule for `spawn`: the first task failure requests
+cancellation. The next two models add the rules for `async` calls.
+
+## Async groups
+
+`AsyncGroup.tla` has one group and at most two calls. The group is automatic or
+a written scope. An automatic group accepts only `async`. A written scope also
+accepts `spawn`, so the model includes mixed groups.
+
+The model keeps three events separate:
+
+| Event | Action | Effect |
+|---|---|---|
+| A call returns `Err`. | `AsyncErr` | Stores the result. Siblings continue and new calls can start. |
+| The body gets the result. | `Observe` | Marks the result as observed. |
+| The error leaves the body. | `Propagate` | Records the group error and requests cancellation. |
+
+A normal end or an early successful return requests no cancellation. The group
+waits for each call, including a call with a dropped handle. It then releases
+the owners and exits. If no error failed the group, it reports the first `Err`
+that the body did not observe. It does not report an observed `Err` again.
+Here, "first" means the order in which the calls returned.
+
+A `spawn` error fails the group immediately. The first group error stays
+unchanged. A stored `async` error is not a group error before exit.
+
+## Async waits
+
+`AsyncWait.tla` has one task, two workers and at most two waits in the task body.
+A host event or a cancellation request can come before or after the task gives
+up its worker. The model checks these rules:
+
+- A task that waits has no worker.
+- An early event is remembered. The task then goes back to the ready queue.
+- The first event completes a wait. A late event changes nothing.
+- One worker at most runs the task.
+- A cancellation request completes a wait in the body. It does not complete
+  the task or interrupt cleanup.
+- Cleanup starts to release resources only when no host operation uses the
+  buffer. It gives up its worker while it waits for the host.
+- Resources are released once, in reverse order. The frame is released last.
+
+`Resume` has no guard against a second worker. The exclusive resume must follow
+from the queue rules.
+
+A settled call in `AsyncGroup.tla` stands for a finished task in
+`AsyncWait.tla`. TLC does not check this link between the models.
+
+## Checks for the async models
+
+`AsyncGroup.cfg` finds 2,827 states. `AsyncWait.cfg` finds 4,551 states.
+The `Live` configurations use the same states and add weak fairness:
+
+- `AsyncGroupLive.cfg` checks that the group exits. It assumes that the body
+  ends and that each call settles.
+- `AsyncWaitLive.cfg` checks that a completed wait resumes and that a cancelled
+  task is released. It does not assume that a socket becomes ready or that a
+  timer expires. It assumes that the host stops an abandoned operation.
+
+Each model has a `Defect` constant. The script sets it to add one defect.
+TLC must then report the named invariant and return status 12:
+
+| Defect | Violated invariant |
+|---|---|
+| `err-cancels`: a stored `Err` cancels a sibling. | `CancellationHasCause` |
+| `early-release`: owners are released before the join. | `OwnersOutliveTasks` |
+| `lost-error`: an unobserved `Err` is not reported. | `NoSilentError` |
+| `lost-wake`: an early event is forgotten. | `NoLostWake` |
+| `wake-running`: an event queues a task that still runs. | `OneWorkerPerTask` |
+| `early-release`: a request releases the frame. | `ReleaseAfterCompletion` |
+
+The script also checks that ten important states are reachable. Examples are an
+exit after both errors are handled and a late event after release.
+
+These models have no nested or recursive groups, runtime faults, locks, Replay,
+work stealing order, task budgets or early release of completed calls. They do
+not check the contents of a buffer that two waits share. They do not check the
+atomic operations or memory order that a real scheduler needs.
+
 ## Evidence and limits
 
 Set `GROUNDWORK_EVIDENCE_DIR` to save logs in a chosen directory.
@@ -99,7 +181,7 @@ short summary. The script removes only its own intermediate state.
 
 Each TLC run has a 90-second limit and a 512 MiB Java heap limit.
 A timeout, parse error, unexpected violation, or incomplete search fails the
-script. Only the named missing-guard violation is an expected failure.
+script. Only the missing guard and the six async defects must fail.
 
 Finite model checks do not measure compiler test coverage. They do not establish
 the requested 95% code coverage. TLC uses state fingerprints; its logs report

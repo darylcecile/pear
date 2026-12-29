@@ -1,0 +1,12 @@
+import jobs.{ready, wait_on_socket}
+import std.cli as cli
+
+let count = try cli.args()[0].to_nat()
+let port = try cli.args()[1].to_nat()
+try ready()
+scope {
+  repeat count {
+    spawn wait_on_socket(port)
+  }
+}
+log("done")

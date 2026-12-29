@@ -1,0 +1,175 @@
+import std.cli as cli
+import std.concurrency as work
+import std.files.{Files, FileError}
+import std.net as net
+import std.process as process
+import std.temporal as time
+
+// Task A tells the driver when each wait starts and ends.
+fn report(mut driver: net.Socket, text: String) fails net.NetError {
+  let sent = try net.tcp_send(mut driver, (text + "\n").bytes())
+}
+
+fn accept(mut driver: net.Socket) fails net.NetError {
+  var listener = try net.tcp_listen("127.0.0.1", 0)
+  try report(mut driver, "start " + (try net.tcp_local_port(listener)).to_string())
+  var peer = try net.tcp_accept(mut listener)
+  try net.close(mut peer)
+  try net.close(mut listener)
+}
+
+fn receive(mut driver: net.Socket) fails net.NetError {
+  try report(mut driver, "start")
+  let signal = try net.tcp_receive(mut driver, 1)
+}
+
+// The driver does not read until it releases the wait.
+fn send(mut driver: net.Socket, target: String) fails net.NetError {
+  var data = "x"
+  repeat 23 {
+    data = data + data
+  }
+  try report(mut driver, "start")
+  var peer = try net.tcp_connect("127.0.0.1", port(target))
+  let sent = try net.tcp_send(mut peer, data.bytes())
+  try net.close(mut peer)
+  try report(mut driver, "sent " + sent.to_string())
+}
+
+fn port(target: String) -> Nat {
+  match target.to_nat() {
+    Ok(value) => value
+    Err(_) => 0
+  }
+}
+
+fn connect(mut driver: net.Socket, host: String, target: String) fails net.NetError {
+  try report(mut driver, "start")
+  var peer = try net.tcp_connect(host, port(target))
+  try net.close(mut peer)
+}
+
+fn sleep(mut driver: net.Socket) fails net.NetError, time.TimeError {
+  try report(mut driver, "start")
+  try time.sleep(1500)
+}
+
+fn http(mut driver: net.Socket, target: String) fails net.NetError {
+  try report(mut driver, "start")
+  let page = try net.get("http://" + target + "/")
+  try report(mut driver, "page " + page)
+}
+
+fn read_file(mut driver: net.Socket, path: String) uses Files fails net.NetError, FileError {
+  try report(mut driver, "start")
+  let text = try Files.read(path)
+  try report(mut driver, "text " + text)
+}
+
+fn write_file(mut driver: net.Socket, path: String) uses Files fails net.NetError, FileError {
+  try report(mut driver, "start")
+  try Files.write(path, "written")
+}
+
+fn child(mut driver: net.Socket, path: String) fails net.NetError, process.ProcessError {
+  try report(mut driver, "start")
+  let output = try process.run("/bin/cat", [path])
+  try report(mut driver, "output " + output.stdout)
+}
+
+fn acquire(mut driver: net.Socket, lock: work.Lock) fails net.NetError, work.ConcurrencyError {
+  try report(mut driver, "start")
+  try work.acquire(lock)
+  try work.release(lock)
+}
+
+fn join_task(mut driver: net.Socket, target: String) fails net.NetError {
+  try report(mut driver, "start")
+  let wait = async connect_and_wait(port(target))
+  try await wait
+}
+
+fn connect_and_wait(port: Nat) fails net.NetError {
+  var peer = try net.tcp_connect("127.0.0.1", port)
+  let signal = try net.tcp_receive(mut peer, 1)
+  try net.close(mut peer)
+}
+
+fn total() -> Nat {
+  var sum = 0
+  repeat 200 {
+    repeat 1000000 {
+      sum = (sum + 1) % 1000
+    }
+  }
+  sum
+}
+
+fn join_thread(mut driver: net.Socket) fails net.NetError, work.ConcurrencyError {
+  try report(mut driver, "start")
+  scope {
+    let thread = try work.thread(total)
+    let sum = try work.join(thread)
+  }
+}
+
+fn compute(mut driver: net.Socket) fails net.NetError {
+  try report(mut driver, "start")
+  try report(mut driver, "total " + total().to_string())
+}
+
+fn task_a(kind: String, target: String, control: Nat, lock: work.Lock) uses Files fails net.NetError, time.TimeError, FileError, process.ProcessError, work.ConcurrencyError {
+  var driver = try net.tcp_connect("127.0.0.1", control)
+  try report(mut driver, "A")
+  let signal = try net.tcp_receive(mut driver, 1)
+  if kind == "accept" { try accept(mut driver) }
+  if kind == "receive" { try receive(mut driver) }
+  if kind == "send" { try send(mut driver, target) }
+  if kind == "connect" { try connect(mut driver, "127.0.0.1", target) }
+  if kind == "name" { try connect(mut driver, "held.invalid", target) }
+  if kind == "sleep" { try sleep(mut driver) }
+  if kind == "http" { try http(mut driver, target) }
+  if kind == "read" { try read_file(mut driver, target) }
+  if kind == "write" { try write_file(mut driver, target) }
+  if kind == "process" { try child(mut driver, target) }
+  if kind == "lock" { try acquire(mut driver, lock) }
+  if kind == "task" { try join_task(mut driver, target) }
+  if kind == "thread" { try join_thread(mut driver) }
+  if kind == "compute" { try compute(mut driver) }
+  try report(mut driver, "end")
+  try net.close(mut driver)
+}
+
+// Task B answers one byte at a time while task A waits.
+fn task_b(control: Nat) fails net.NetError {
+  var driver = try net.tcp_connect("127.0.0.1", control)
+  try report(mut driver, "B")
+  while true {
+    let data = try net.tcp_receive(mut driver, 1)
+    if len(data) == 0 { break }
+    let sent = try net.tcp_send(mut driver, data)
+  }
+  try net.close(mut driver)
+}
+
+// Task C holds the lock until the driver releases it.
+fn task_c(control: Nat, lock: work.Lock) fails net.NetError, work.ConcurrencyError {
+  var driver = try net.tcp_connect("127.0.0.1", control)
+  try work.acquire(lock)
+  try report(mut driver, "C")
+  let signal = try net.tcp_receive(mut driver, 1)
+  try work.release(lock)
+  try net.close(mut driver)
+}
+
+let options = cli.args()
+let kind = options[0]
+let control = try options[1].to_nat()
+let target = options[2]
+let lock = try work.lock()
+scope {
+  async task_c(control, lock)
+  async task_a(kind, target, control, lock)
+  async task_b(control)
+}
+log("done")

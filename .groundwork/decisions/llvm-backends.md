@@ -1,6 +1,8 @@
 # Rust lowering through Clang and function-granular ORC
 
-- Status: implemented mechanism; conformance and coverage require runtime checks.
+- Status: C lowering superseded by
+  [direct LLVM lowering and async tasks](direct-llvm-async.md). The execution
+  modes, gates, tool discovery and ownership rules below remain in effect.
 - Scope: `crates/pear-backend`, all three execution modes.
 - Source: the architecture contract and backend task 008.
 

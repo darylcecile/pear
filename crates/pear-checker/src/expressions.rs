@@ -17,8 +17,10 @@ impl Checker {
     // An owned input transfers its temporaries into the new owner instead of dropping them.
     pub(crate) fn owned_expression(&mut self, expression: &Expr) -> Type {
         let ty = self.check_expression(expression);
-        if self.emit && assertion_result(&ty) && !matches!(expression.kind, ExprKind::Name(_)) {
-            self.discarded_assertion(&expression.span);
+        if !matches!(expression.kind, ExprKind::Name(_))
+            && let Some(diagnostic) = self.result_obligation(expression, &ty)
+        {
+            self.result.diagnostics.push(diagnostic);
         }
         ty
     }
@@ -34,13 +36,16 @@ impl Checker {
     // Only these callers handle the Result or transfer it to another checked position.
     pub(crate) fn result_expression(&mut self, expression: &Expr) -> Type {
         let ty = self.check_expression(expression);
-        if !self.environment.pending_assertions.is_empty()
-            && assertion_result(&ty)
+        if !self.environment.pending_results.is_empty()
+            && matches!(ty, Type::Result(..))
             && let Some((_, binding)) = self.place(expression)
+            && self
+                .environment
+                .pending_results
+                .remove(&binding.identity)
+                .is_some()
         {
-            self.environment
-                .pending_assertions
-                .remove(&binding.identity);
+            self.awaited_results.insert(expression.id);
         }
         ty
     }
@@ -126,10 +131,15 @@ impl Checker {
                 if operands.len() != operators.len() + 1 || operators.is_empty() {
                     self.error("P101", "Malformed comparison chain.", &expression.span);
                 }
+                let mut exits = Vec::new();
                 let types = operands
                     .iter()
                     .enumerate()
                     .map(|(i, operand)| {
+                        // A failed comparison skips all remaining operands, including awaits.
+                        if i > 1 {
+                            exits.push(self.environment.clone());
+                        }
                         let ty = self.expression(operand);
                         if i > 0 {
                             views::recheck_row_place(self, &operands[i - 1]);
@@ -137,6 +147,10 @@ impl Checker {
                         ty
                     })
                     .collect::<Vec<_>>();
+                if !exits.is_empty() {
+                    exits.push(self.environment.clone());
+                    self.environment.join(&exits);
+                }
                 for (index, operator) in operators.iter().enumerate() {
                     if let (Some(left), Some(right)) =
                         (operands.get(index), operands.get(index + 1))
@@ -172,7 +186,9 @@ impl Checker {
                         &expression.span,
                     );
                 }
-                if self.any_resource(&ty, |resource| !matches!(resource, Resource::Destructor(_))) {
+                if self.any_resource(&ty, |resource| {
+                    !matches!(resource, Resource::Destructor(_) | Resource::Task)
+                }) {
                     self.error(
                         "P203",
                         "With cannot make an independent copy of a resource field.",
@@ -228,8 +244,9 @@ impl Checker {
                     Type::Unknown
                 }
             }
-            ExprKind::Spawn(value) => {
-                if self.task_scopes.is_empty() {
+            ExprKind::Async(value) | ExprKind::Spawn(value) => {
+                let asynchronous = matches!(expression.kind, ExprKind::Async(_));
+                if !asynchronous && self.task_scopes.is_empty() {
                     self.error(
                         "P205",
                         "Spawn requires an active task scope.",
@@ -237,13 +254,29 @@ impl Checker {
                     );
                 }
                 if !matches!(value.kind, ExprKind::Call { .. }) {
-                    self.error("P205", "Spawn requires a function call.", &value.span);
+                    if asynchronous {
+                        let name = self.source_text(value);
+                        self.error(
+                            "P205",
+                            format!("`async` requires a call. Use `async {name}()`."),
+                            &expression.span,
+                        );
+                    } else {
+                        self.error("P205", "Spawn requires a function call.", &value.span);
+                    }
                 }
-                let old = self.spawning.replace(expression.id.0);
-                if let Some(group) = self.task_scopes.last() {
-                    self.task_groups.insert(expression.id.0, *group);
+                let task = expression.id.0;
+                let old = self.spawning.replace(task);
+                let depth = self.task_scopes.last().copied().unwrap_or(0);
+                self.task_groups.insert(task, depth);
+                if asynchronous {
+                    self.async_sites.insert(task, expression.span.clone());
                 }
-                let result = self.owned_expression(value);
+                let result = if asynchronous {
+                    self.check_expression(value)
+                } else {
+                    self.owned_expression(value)
+                };
                 self.spawning = old;
                 Type::Task(Box::new(result))
             }
@@ -263,14 +296,19 @@ impl Checker {
                     }
                 }
             }
-            ExprKind::Match { value, arms } => self.match_expression(value, arms),
+            ExprKind::Match { value, arms } => self.match_expression(expression.id, value, arms),
             ExprKind::If {
                 condition,
                 then_block,
                 else_block,
             } => {
-                self.branch(condition, then_block, else_block.as_ref(), true)
-                    .ty
+                self.branch(
+                    condition,
+                    then_block,
+                    else_block.as_ref(),
+                    Some(expression.id),
+                )
+                .ty
             }
             ExprKind::Lambda {
                 parameters,
@@ -279,6 +317,25 @@ impl Checker {
             } => self.lambda(expression, parameters, body, return_type.as_ref()),
         };
         self.unfinished_owners.truncate(owners);
+        if self.emit && matches!(&ty, Type::Result(_, errors) if **errors != Type::Never) {
+            let awaited_tail = |block: &Block| {
+                matches!(block.statements.last().map(|s| &s.kind),
+                Some(StmtKind::Expression(value)) if self.awaited_results.contains(&value.id))
+            };
+            let awaited = match &expression.kind {
+                ExprKind::Await(_) => true,
+                ExprKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => awaited_tail(then_block) || else_block.as_ref().is_some_and(awaited_tail),
+                ExprKind::Match { arms, .. } => arms.iter().any(|arm| awaited_tail(&arm.body)),
+                _ => false,
+            };
+            if awaited {
+                self.awaited_results.insert(expression.id);
+            }
+        }
         self.result.types.insert(expression.id, ty.clone());
         ty
     }
@@ -793,6 +850,9 @@ impl Checker {
         arguments: &[Argument],
         type_arguments: &[TypeExpr],
     ) -> Type {
+        // Only the outer call runs as a task. The caller computes its
+        // callee, receiver and arguments, including nested calls and awaits.
+        let previous_spawning = self.spawning.take();
         if let ExprKind::Name(name) = &callee.kind
             && ["Ok", "Err"].contains(&name.as_str())
             && self.environment.get(name).is_none()
@@ -818,6 +878,7 @@ impl Checker {
                     ty
                 })
                 .unwrap_or(Type::Unknown);
+            self.spawning = previous_spawning;
             return if name == "Ok" {
                 Type::Result(Box::new(ty), Box::new(Type::Never))
             } else {
@@ -836,6 +897,7 @@ impl Checker {
             if callee_ty != Type::Unknown {
                 self.error("P101", "This value is not callable.", &callee.span);
             }
+            self.spawning = previous_spawning;
             return Type::Unknown;
         };
         let mut function = *function;
@@ -859,7 +921,7 @@ impl Checker {
             .context
             .as_ref()
             .is_some_and(|context| context.forwarding_lifecycle);
-        let previous_spawning = self.spawning;
+        self.spawning = previous_spawning;
         if starts_thread {
             if let Some(group) = self.task_scopes.last() {
                 self.task_groups.insert(expression.id.0, *group);
@@ -940,11 +1002,12 @@ impl Checker {
                         &callee.span,
                     );
                 }
+                let task = self.capture_task(&capture);
                 self.environment.loans.push(Loan {
                     place: capture,
                     mode: Ownership::Ref,
                     borrower: call_identity,
-                    task: self.spawning,
+                    task,
                 });
             }
         }
@@ -982,9 +1045,14 @@ impl Checker {
             if self.has_views && self.emit {
                 views::record_receiver(self, callee, value, receiver.mode);
             }
-            let actual = self.place_type(value);
+            let actual = self
+                .result
+                .types
+                .get(&value.id)
+                .cloned()
+                .unwrap_or_else(|| self.place_type(value));
             self.infer_arguments(&receiver.ty, &actual, &mut substitutions);
-            self.borrow_argument(value, receiver.mode, call_identity);
+            self.borrow_argument(value, receiver.mode, call_identity, Some(&actual));
         }
         if arguments.len() > parameters.len() {
             self.error(
@@ -1016,6 +1084,7 @@ impl Checker {
                     &argument.value.span,
                 );
             }
+            let task = self.spawning.take();
             let actual = match argument.mode {
                 Ownership::Ref => self.expression(&argument.value),
                 Ownership::Take
@@ -1025,6 +1094,7 @@ impl Checker {
                 }
                 _ => self.place_type(&argument.value),
             };
+            self.spawning = task;
             if let Some(parameter) = parameter {
                 if parameter.mode != argument.mode {
                     self.error(
@@ -1070,11 +1140,13 @@ impl Checker {
                 {
                     self.error("P203", "This constructor field cannot copy a linear argument; declare a take parameter.", &argument.value.span);
                 }
-                self.borrow_argument(&argument.value, argument.mode, call_identity);
+                self.borrow_argument(&argument.value, argument.mode, call_identity, Some(&actual));
                 if argument.mode == Ownership::Take && index + 1 < arguments.len() {
                     self.hold_owner(&actual);
                 }
-                if starts_thread && let Type::Function(callback) = &actual {
+                if self.spawning.is_some()
+                    && let Type::Function(callback) = &actual
+                {
                     self.borrow_function_globals(&argument.value, callback, call_identity);
                 }
             } else {
@@ -1162,11 +1234,9 @@ impl Checker {
                 &expression.span,
             );
         }
-        if self.spawning.is_none() {
-            self.environment
-                .loans
-                .retain(|loan| loan.borrower != call_identity);
-        }
+        self.environment
+            .loans
+            .retain(|loan| loan.borrower != call_identity || loan.task.is_some());
         if joins_thread
             && !forwarding_lifecycle
             && let Some(argument) = arguments.first()
@@ -1197,6 +1267,15 @@ impl Checker {
             context.dependencies.insert(format!("body:{name}"));
         }
         let result = substitute(&result_type(&function), &substitutions);
+        // A declared Result is data. Only `fails` can make an unobserved call fail its group.
+        if let Some(task) = previous_spawning
+            && self.async_sites.contains_key(&task)
+            && !function.fails.is_empty()
+            && let Type::Result(_, errors) = &result
+            && **errors != Type::Never
+        {
+            self.environment.unobserved.insert(task, *errors.clone());
+        }
         self.result.types.insert(
             callee.id,
             substitute(&Type::Function(Box::new(function)), &substitutions),
@@ -1217,6 +1296,25 @@ impl Checker {
                     .call_contracts
                     .iter()
                     .any(|target| target.starts_with("$drop:"))
+    }
+
+    fn capture_task(&self, place: &ownership::Place) -> Option<u64> {
+        let task = self.spawning?;
+        if self.async_sites.contains_key(&task)
+            && self
+                .environment
+                .scopes
+                .iter()
+                .flat_map(|scope| scope.values())
+                .any(|binding| {
+                    binding.identity == place.root
+                        && binding.global.is_none()
+                        && !self.linear_type(&binding.ty)
+                })
+        {
+            return None;
+        }
+        Some(task)
     }
 
     fn borrow_function_globals(
@@ -1250,11 +1348,12 @@ impl Checker {
                     &expression.span,
                 );
             }
+            let task = self.capture_task(&place);
             self.environment.loans.push(Loan {
                 place,
                 mode: Ownership::Ref,
                 borrower,
-                task: self.spawning,
+                task,
             });
         }
         let mut targets = function.call_contracts.clone();
@@ -1372,11 +1471,7 @@ impl Checker {
             if mode == Ownership::Take {
                 self.environment.moved.insert(place.clone());
             }
-            if mode != Ownership::Ref
-                && let Some(changes) = &mut self.environment.row_changes
-            {
-                changes.insert(place.clone());
-            }
+            self.record_write(&place, mode);
             // An outer call's arguments are not local aliases of the callback.
             // Check them against the selected provider when the callback runs.
             let first_local = self.context.as_ref().map_or(0, |c| c.first_local);
@@ -1419,7 +1514,7 @@ impl Checker {
             let target = match resource {
                 Resource::Destructor(class) => format!("{class}.destruct"),
                 Resource::Parameter(var) => format!("$drop:{var}"),
-                Resource::Opaque => return false,
+                Resource::Opaque | Resource::Task => return false,
             };
             targets.insert(target);
             false
@@ -1512,14 +1607,10 @@ impl Checker {
             let binding = self.global_binding(&global);
             if let Some((local, _, true)) = binding {
                 let synthetic = Expr::new(ExprKind::Name(local.into()), span.clone());
-                self.borrow_argument(&synthetic, mode, borrower);
+                self.borrow_argument(&synthetic, mode, borrower, None);
             } else if let Some((name, binding, false)) = binding {
                 let place = binding.place.clone();
-                if mode != Ownership::Ref
-                    && let Some(changes) = &mut self.environment.row_changes
-                {
-                    changes.insert(place.clone());
-                }
+                self.record_write(&place, mode);
                 if self.environment.loans.iter().any(|loan| {
                     loan.place.overlaps(&place)
                         && (loan.mode != Ownership::Ref || mode != Ownership::Ref)
@@ -1536,7 +1627,13 @@ impl Checker {
         }
     }
 
-    fn borrow_argument(&mut self, expression: &Expr, mode: Ownership, borrower: u64) {
+    fn borrow_argument(
+        &mut self,
+        expression: &Expr,
+        mode: Ownership,
+        borrower: u64,
+        argument: Option<&Type>,
+    ) {
         self.access(expression, mode);
         if let Some((place, binding)) = self.place(expression) {
             if mode == Ownership::Mut
@@ -1551,18 +1648,22 @@ impl Checker {
                 );
             }
             if mode == Ownership::Mut
-                && self
-                    .environment
-                    .pending_assertions
-                    .contains_key(&binding.identity)
+                && let Some(diagnostic) = self.environment.pending_results.get(&binding.identity)
             {
-                self.discarded_assertion(&expression.span);
+                self.result.diagnostics.push(diagnostic.clone());
             }
+            // Copyable read arguments are snapshots. Direct global access
+            // (no argument) still borrows the original storage.
+            let task = self.spawning.filter(|task| {
+                mode != Ownership::Ref
+                    || !self.async_sites.contains_key(task)
+                    || argument.is_none_or(|ty| self.linear_type(ty))
+            });
             self.environment.loans.push(Loan {
                 place,
                 mode,
                 borrower,
-                task: self.spawning,
+                task,
             });
         }
     }
@@ -1682,7 +1783,7 @@ impl Checker {
         }
     }
 
-    fn match_expression(&mut self, value: &Expr, arms: &[MatchArm]) -> Type {
+    fn match_expression(&mut self, id: NodeId, value: &Expr, arms: &[MatchArm]) -> Type {
         let ty = self.result_expression(value);
         let task = self.task_identity(value);
         let consuming = self.linear_type(&ty);
@@ -1691,6 +1792,7 @@ impl Checker {
         }
         let before = self.environment.clone();
         let mut after = vec![];
+        let mut handles = vec![];
         let mut result = Type::Never;
         let mut covered = BTreeSet::new();
         let mut wildcard = false;
@@ -1740,9 +1842,10 @@ impl Checker {
             }
             let outcome = self.check_block(&arm.body, false, true);
             result = self.join_types(&result, &outcome.ty, &arm.span);
-            self.environment.pop();
+            self.end_scope(&arm.span);
             if outcome.falls_through {
                 after.push(self.environment.clone());
+                handles.push(outcome.task);
             }
         }
         let exhaustive = wildcard
@@ -1772,6 +1875,9 @@ impl Checker {
             );
         }
         self.environment = before;
+        if matches!(result, Type::Task(_)) {
+            self.record_task_choice(id.0, &after, &handles);
+        }
         self.environment.join(&after);
         result
     }
@@ -1784,7 +1890,8 @@ impl Checker {
         return_type: Option<&TypeExpr>,
     ) -> Type {
         let mut captured = self.environment.clone();
-        captured.pending_assertions.clear();
+        captured.pending_results.clear();
+        captured.unobserved.clear();
         let old_context = self.context.take();
         let old_providers = std::mem::take(&mut self.provided_effects);
         let old_owners = std::mem::take(&mut self.unfinished_owners);
@@ -1827,7 +1934,7 @@ impl Checker {
             inferred_contracts: BTreeSet::new(),
             forwarding_lifecycle: false,
         });
-        let outcome = self.check_block(body, false, true);
+        let outcome = self.check_statements(&body.statements, &body.span, false, true, Some(0));
         if outcome.falls_through
             && let Some(Stmt {
                 kind: StmtKind::Expression(value),

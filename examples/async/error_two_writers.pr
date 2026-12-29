@@ -1,0 +1,14 @@
+class Photo {
+  construct(width: Nat) { }
+}
+
+fn crop(mut photo: Photo, width: Nat) {
+  photo.width = width
+}
+
+var photo = Photo(100)
+let a = async crop(mut photo, 80)
+let b = async crop(mut photo, 60)
+await a
+await b
+log(photo.width)

@@ -18,7 +18,7 @@ Choose one installation method:
   [native dependencies](releases.md#install). From the repository root, run:
 
 ```sh
-cargo build --locked -p pear-cli --bin pear
+cargo build --locked -p pear-cli -p pear-scheduler
 export PATH="$PWD/target/debug:$PATH"
 ```
 
@@ -122,6 +122,19 @@ The original still has spaces and capital letters.
 The [UTC example](../examples/datetime_values.pr) adds a day to 28 February 2024
 and sets a meeting time. See [DateTime](datetime.md) for the date rules.
 
+## Start two reads
+
+This program reads a title and an author. It starts the second read before
+the first one ends:
+
+```sh
+pear run examples/async/read_two.pr
+```
+
+Expect `The Moon`, then `Mia`. `async` starts a call without waiting for it.
+`await` gets the result. Follow [Do two things at the same time](async.md) to
+write this program and try three exercises.
+
 ## Try a user interface
 
 Run each example separately:
@@ -145,6 +158,7 @@ A window requires a display. See the [tools for each module](backends.md#tools).
 
 - Learn [expressions and control flow](expressions.md) or choose a task
   in the [language reference](language.md).
+- Start several calls with [`async` and `await`](async.md).
 - Build a [command-line program](cli-programs.md) or a [service](services.md).
 - Read [diagnostics and proof results](tools.md) or
   [check changes with an agent](agents.md).

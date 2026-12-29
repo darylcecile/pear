@@ -265,14 +265,7 @@ fn check_and_execute(path: &Path, options: &Options, report: &mut Report, live_s
             }
         }
         Command::Compile => match pear_backend::compile(&checked, &build) {
-            Ok(artifact) => {
-                report.artifact = Some(serde_json::json!({
-                    "path": artifact.path,
-                    "target": artifact.target,
-                    "llvm_ir": artifact.llvm_ir,
-                    "generated_c": artifact.generated_c
-                }))
-            }
+            Ok(artifact) => report.artifact = Some(serde_json::json!(artifact)),
             Err(diagnostics) => report.fail(diagnostics),
         },
         _ => {}

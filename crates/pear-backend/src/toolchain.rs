@@ -177,16 +177,39 @@ pub(crate) fn desktop(command: &mut Command) -> Result<()> {
 }
 
 pub(crate) fn ui_host(shared: bool) -> Result<PathBuf> {
-    let name = format!(
-        "libpear_ui_host.{}",
-        if shared {
-            env::consts::DLL_EXTENSION
-        } else {
-            "a"
-        }
-    );
+    runtime_library(
+        "std.ui",
+        "ui",
+        "pear-ui-host",
+        shared,
+        &["release", "debug"],
+    )
+}
+
+pub(crate) fn scheduler(shared: bool) -> Result<PathBuf> {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    runtime_library("async", "scheduler", "pear-scheduler", shared, &[profile])
+}
+
+fn runtime_library(
+    feature: &str,
+    folder: &str,
+    package: &str,
+    shared: bool,
+    profiles: &[&str],
+) -> Result<PathBuf> {
+    let extension = if shared {
+        env::consts::DLL_EXTENSION
+    } else {
+        "a"
+    };
+    let name = format!("lib{}.{extension}", package.replace('-', "_"));
     let runtime = runtime_dir();
-    let packaged = runtime.join("ui").join(&name);
+    let packaged = runtime.join(folder).join(&name);
     if packaged.is_file() {
         return Ok(packaged);
     }
@@ -197,25 +220,37 @@ pub(crate) fn ui_host(shared: bool) -> Result<PathBuf> {
         let root = env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| runtime.join("../target"));
-        for dir in [
-            bin.to_owned(),
-            bin.parent().unwrap_or(bin).to_owned(),
-            root.join("release"),
-            root.join("debug"),
-        ] {
+        let local = [bin.to_owned(), bin.parent().unwrap_or(bin).to_owned()];
+        for dir in local
+            .into_iter()
+            .chain(profiles.iter().map(|p| root.join(p)))
+        {
             let path = dir.join(&name);
             if path.is_file() {
                 return Ok(path);
             }
         }
     }
+    let release = if cfg!(debug_assertions) {
+        ""
+    } else {
+        " --release"
+    };
     Err(error(format!(
-        "std.ui requires {name}; reinstall the matching toolkit or build `cargo build --release -p pear-ui-host --locked`"
+        "{feature} requires {name}; reinstall the matching toolkit or run `cargo build{release} -p {package} --locked`"
     )))
 }
 
 fn io_current_exe() -> Result<PathBuf> {
     std::env::current_exe().map_err(|e| error(format!("cannot locate the Pear executable: {e}")))
+}
+
+pub(crate) fn link_scheduler(command: &mut Command, library: &Path) {
+    command.arg(library);
+    #[cfg(target_os = "macos")]
+    command.arg("-liconv");
+    #[cfg(target_os = "linux")]
+    command.args(["-lgcc_s", "-lutil", "-lrt"]);
 }
 
 pub(crate) fn link_ui(command: &mut Command, host: &Path) {

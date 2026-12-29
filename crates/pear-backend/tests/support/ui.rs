@@ -205,16 +205,7 @@ fn installed_runtime_requires_its_own_ui_libraries() {
     let host = runtime.join("ui").join(library);
     fs::write(&host, "not a library").unwrap();
     assert!(run()[0].message.contains("cannot read Pear runtime file"));
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-    for file in fs::read_dir(&source).unwrap() {
-        let file = file.unwrap();
-        if file.path().is_file() {
-            std::os::unix::fs::symlink(file.path(), runtime.join(file.file_name())).unwrap();
-        }
-    }
-    for path in ["ui/pear_ui.h", "ui/bindings.c"] {
-        std::os::unix::fs::symlink(source.join(path), runtime.join(path)).unwrap();
-    }
+    install_runtime_sources(&runtime);
     assert!(run()[0].message.contains("cannot load std.ui host"));
 
     let stub = directory.0.join("outdated.c");
@@ -229,4 +220,62 @@ fn installed_runtime_requires_its_own_ui_libraries() {
         .unwrap();
     assert!(status.success());
     assert!(run()[0].message.contains("incompatible std.ui host ABI"));
+}
+
+fn install_runtime_sources(runtime: &Path) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    for file in fs::read_dir(&source).unwrap() {
+        let file = file.unwrap();
+        if file.path().is_file() {
+            std::os::unix::fs::symlink(file.path(), runtime.join(file.file_name())).unwrap();
+        }
+    }
+    for path in ["ui/pear_ui.h", "ui/bindings.c"] {
+        std::os::unix::fs::symlink(source.join(path), runtime.join(path)).unwrap();
+    }
+}
+
+#[test]
+fn installed_runtime_rejects_mispackaged_ui_and_scheduler_libraries() {
+    let directory = Directory::new();
+    let ext = std::env::consts::DLL_EXTENSION;
+    if std::env::var_os("PEAR_UI_TEST_CHILD").is_none() {
+        let runtime = directory.0.join("share/pear/runtime");
+        fs::create_dir_all(directory.0.join("bin")).unwrap();
+        fs::create_dir_all(runtime.join("ui")).unwrap();
+        fs::create_dir_all(runtime.join("scheduler")).unwrap();
+        install_runtime_sources(&runtime);
+        // A loadable library is not necessarily the UI host.
+        let llvm = pear_backend::discover_toolchain(false)
+            .unwrap()
+            .llvm_library;
+        std::os::unix::fs::symlink(
+            llvm.canonicalize().unwrap(),
+            runtime.join(format!("ui/libpear_ui_host.{ext}")),
+        )
+        .unwrap();
+        fs::write(
+            runtime.join(format!("scheduler/libpear_scheduler.{ext}")),
+            "not a shared library",
+        )
+        .unwrap();
+        return run_child(&directory.0.join("bin"));
+    }
+
+    let jit = directory.options(Target::Jit);
+    let errors = pear_backend::run(&checked(GREETING), &[], &jit).unwrap_err();
+    assert!(errors[0].message.contains("does not export pear_ui_abi"));
+    let tasks = checked("fn answer() -> Nat { 42 }\nlet task = async answer()\nlog(await task)");
+    let errors = pear_backend::run(&tasks, &[], &jit).unwrap_err();
+    assert_eq!(errors[0].code, "P500");
+    assert!(
+        errors[0].message.contains("libpear_scheduler"),
+        "{errors:?}"
+    );
+    let errors = pear_backend::compile(&tasks, &directory.options(Target::Native)).unwrap_err();
+    assert!(
+        errors[0]
+            .message
+            .contains("async requires libpear_scheduler.a")
+    );
 }

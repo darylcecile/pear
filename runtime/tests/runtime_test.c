@@ -10,6 +10,23 @@
 #include <stdio.h>
 #include <signal.h>
 
+#if defined(PEAR_ASYNC) && !defined(__wasm__)
+#include <stdatomic.h>
+#include "../pear_scheduler.h"
+/* Refuse the Nth registration without exhausting real host resources. */
+static atomic_int reject_wait, reject_block, reject_start;
+static int reject_registration(atomic_int *count) {
+    int remaining = atomic_load(count);
+    while (remaining > 0) {
+        if (atomic_compare_exchange_weak(count, &remaining, remaining - 1)) return remaining == 1;
+    }
+    return 0;
+}
+#define pear_scheduler_wait(...) (!reject_registration(&reject_wait) && pear_scheduler_wait(__VA_ARGS__))
+#define pear_scheduler_block(...) (!reject_registration(&reject_block) && pear_scheduler_block(__VA_ARGS__))
+#define pear_scheduler_start(...) (!reject_registration(&reject_start) && pear_scheduler_start(__VA_ARGS__))
+#endif
+
 /* Fail one allocation at a time to exercise deterministic error cleanup. */
 static long fail_allocation = -1;
 static void *test_malloc(size_t n) {
@@ -34,6 +51,9 @@ static void *test_realloc(void *p, size_t n) {
 #undef malloc
 #undef calloc
 #undef realloc
+#undef pear_scheduler_wait
+#undef pear_scheduler_block
+#undef pear_scheduler_start
 
 static PearContext *c;
 static PearFrame *f;
@@ -1874,7 +1894,7 @@ static void task_fault_boundaries(void) {
         PearValue *original = pear_object_owned(c, "test.ReadError", 1, (const char *[]){"code"},
             (PearValue *[]){pear_int(42)}, boundary_destructor);
         PearValue *domain = pear_spawn(c, group, "failure_linear", 1, &original);
-        CHECK(cancelled && domain); task_join(domain->as.task);
+        CHECK(cancelled && domain); CHECK(task_join(c, domain->as.task));
         CHECK(!(take ? pear_await_take(c, cancelled) : pear_await(c, cancelled)));
         CHECK(c->cancellation_fault && pear_context_failed(c));
         PearValue *joined = pear_scope_leave(c, group); err(joined);
@@ -1888,7 +1908,7 @@ static void task_fault_boundaries(void) {
     PearTaskGroup *group = pear_scope_enter(c);
     PearValue *cancelled = pear_spawn(c, group, "cancel", 0, NULL);
     PearValue *failed = pear_spawn(c, group, "read", 1, &path);
-    CHECK(cancelled && failed); task_join(failed->as.task);
+    CHECK(cancelled && failed); CHECK(task_join(c, failed->as.task));
     CHECK(!pear_await(c, cancelled) && c->cancellation_fault);
     CHECK(!pear_scope_leave(c, group));
     CHECK(strstr(pear_context_error(c), "no matching unused call") && !c->cancellation_fault);
@@ -2452,6 +2472,10 @@ static void buffered_stdout_writers(void) {
 }
 static void json_values(void) {
     start();
+    CHECK(integer(ok(B("std.json.parse", S("-9223372036854775808")))) == INT64_MIN);
+    CHECK(integer(ok(B("std.json.parse", S("9223372036854775807")))) == INT64_MAX);
+    CHECK(pear_as_nat(c, ok(B("std.json.parse", S("9223372036854775808")))) == (uint64_t)INT64_MAX + 1);
+    err(B("std.json.parse", S("-9223372036854775809")));
     static const char document[] = "{\"a\":[1,-2,2.0,1e300,0.1,18446744073709551615],\"b\\n\\\"\\\\\\t\\r\\u0001\":\"\\ud83c\\udf50\",\"c\":[null,true,false,{},[]]}";
     PearValue *v = O(pear_clone(c, ok(B("std.json.parse", S(document)))));
     text(ok(B("std.json.stringify", v)),
@@ -2970,6 +2994,522 @@ static void container_growth(void) {
 void runtime_ui_ownership(void);
 #include "../ui/tests/bindings.c"
 #endif
+#if defined(PEAR_ASYNC) && !defined(__wasm__)
+#include "waits.c"
+
+typedef struct {
+    int step;
+    PearValue *task, *other, *outcome, *local;
+    PearTaskGroup *group;
+    PearFrame *owners;
+    PearScalar pair[2];
+    PearProviderScope *provider;
+} TestCall;
+
+static atomic_int timer_parked, lock_parked, frame_releases;
+static int timed_lock(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *saved = frame;
+    CHECK(count == 2);
+    PearValue *status = NULL;
+    if (!saved->step) {
+        if (!pear_poll_builtin(ctx, "std.concurrency.acquire", 1, args, &status)) return 0;
+        if (!status) return 1;
+        CHECK(pear_result_is_ok(ctx, status)); pear_drop(ctx, status);
+        CHECK(pear_poll_builtin(ctx, "std.concurrency.acquire", 1, args, &status));
+        CHECK(!pear_result_is_ok(ctx, status)); pear_drop(ctx, status);
+        saved->pair[0] = pear_scalar_nat(40);
+        saved->pair[1] = pear_scalar_nat(2);
+        saved->step = 1;
+    }
+    if (!pear_poll_builtin(ctx, "std.temporal.sleep", 1, args + 1, &status)) {
+        atomic_store(&timer_parked, 1); return 0;
+    }
+    if (!status) return 1;
+    CHECK(pear_result_is_ok(ctx, status)); pear_drop(ctx, status);
+    CHECK(pear_poll_builtin(ctx, "std.concurrency.release", 1, args, &status));
+    CHECK(pear_result_is_ok(ctx, status)); pear_drop(ctx, status);
+    PearScalar sum;
+    pear_ir_operate_scalar(ctx, PEAR_ADD, &saved->pair[0], &saved->pair[1], &sum);
+    *out = pear_ir_box(&sum);
+    return 1;
+}
+static void release_test_call(PearContext *ctx, void *frame) {
+    (void)ctx; (void)frame;
+    atomic_fetch_add(&frame_releases, 1);
+}
+static void register_timed(PearContext *ctx) {
+    pear_register_async(ctx, "timed", sizeof(TestCall), timed_lock, release_test_call);
+}
+static PearFunction resolve_test_task(PearContext *ctx, const char *name, void *data) {
+    if (strcmp(name, "$async:timed")) return resolver(ctx, name, data);
+    void (*install)(PearContext *) = register_timed;
+    PearFunction function;
+    memcpy(&function, &install, sizeof(function));
+    return function;
+}
+static int nested_call(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *saved = frame;
+    CHECK(count == 3);
+    if (!saved->step) {
+        saved->owners = pear_frame_new(ctx);
+        saved->group = pear_scope_enter(ctx);
+        saved->task = pear_frame_track(saved->owners, pear_async(ctx, saved->group, "timed", 2, args));
+        saved->other = pear_frame_track(saved->owners, pear_spawn(ctx, saved->group, "add", 2, args + 1));
+        saved->step = 1;
+    }
+    if (saved->step == 1) {
+        if (!pear_poll_await_take(ctx, saved->task, &saved->local)) return 0;
+        pear_frame_track(saved->owners, saved->local);
+        saved->step = 2;
+    }
+    if (saved->step == 2) {
+        if (!pear_poll_builtin(ctx, "std.concurrency.join", 1, &saved->other, &saved->outcome)) return 0;
+        pear_frame_track(saved->owners, saved->outcome);
+        saved->step = 3;
+    }
+    if (saved->step == 3) {
+        PearValue *result;
+        if (!pear_poll_scope_leave(ctx, saved->group, &result)) return 0;
+        CHECK(pear_result_is_ok(ctx, result)); pear_drop(ctx, result);
+        saved->task = pear_frame_track(saved->owners, pear_function(ctx, "lazy", 0, NULL));
+        saved->step = 4;
+    }
+    if (saved->step == 4) {
+        PearValue *params[] = {saved->local, (PearValue *)pear_result_value(ctx, saved->outcome)};
+        if (!pear_poll_invoke(ctx, saved->task, 2, params, &saved->local)) return 0;
+        saved->step = 5;
+    }
+    if (!pear_poll_frame_free(ctx, saved->owners)) return 0;
+    *out = saved->local;
+    return 1;
+}
+static int read_replay(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    (void)frame;
+    return pear_poll_effect_call(ctx, "std.files.Files", "read", count, args, out);
+}
+static int count_down(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *saved = frame;
+    CHECK(count == 1);
+    uint64_t n = pear_as_nat(ctx, args[0]);
+    if (!n) { *out = pear_nat(17); return 1; }
+    if (!saved->local) saved->local = pear_nat(n - 1);
+    if (!pear_poll_call(ctx, "down", 1, &saved->local, out)) return 0;
+    pear_drop(ctx, saved->local);
+    return 1;
+}
+static int locked_failure(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *saved = frame;
+    CHECK(count == 2);
+    if (!saved->step) {
+        PearValue *status;
+        if (!pear_poll_builtin(ctx, "std.concurrency.acquire", 1, args, &status)) {
+            atomic_store(&lock_parked, 1);
+            return 0;
+        }
+        if (status) {
+            pear_drop(ctx, status);
+            *out = pear_result(0, pear_clone(ctx, args[1]));
+            return 1;
+        }
+        saved->local = object(ctx, args[1]);
+        saved->step = 1;
+    }
+    /* Cancellation woke the lock waiter. Its destructor still has to run. */
+    return pear_poll_drop(ctx, saved->local);
+}
+static int wait_for_child(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *saved = frame;
+    if (!saved->task) {
+        saved->group = pear_scope_enter(ctx);
+        saved->task = pear_async(ctx, saved->group, "locked_failure", count, args);
+    }
+    if (!pear_poll_await(ctx, saved->task, out)) return 0;
+    pear_drop(ctx, saved->task);
+    return 1;
+}
+static int update_record(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *s = frame;
+    CHECK(count == 2);
+    if (s->step == 0) {
+        s->owners = pear_frame_new(ctx);
+        s->group = pear_scope_enter(ctx);
+        s->local = pear_frame_track(s->owners, pear_sequence(ctx, PEAR_LIST, 2, args));
+        s->other = pear_frame_track(s->owners, pear_object(ctx, "Record", 1, (const char *[]){"score"}, args, NULL));
+        s->provider = pear_provide(ctx, "Scores", s->other);
+        s->pair[0] = pear_scalar_nat(1);
+        PearValue *cell = (PearValue *)pear_field(ctx, s->other, "score");
+        CHECK(pear_poll_assign(ctx, cell, args[1]));
+        CHECK(pear_poll_assign_owned(ctx, cell, pear_int(3)));
+        CHECK(pear_poll_set_index(ctx, s->local, args[0], cell));
+        CHECK(pear_poll_set_index_owned(ctx, s->local, args[0], pear_int(4)));
+        CHECK(pear_poll_set_index_at(ctx, s->local, &s->pair[0], pear_int(5)));
+        CHECK(pear_poll_set_field(ctx, s->other, "score", pear_item(ctx, s->local, 0)));
+        CHECK(pear_poll_set_field_owned(ctx, s->other, "score",
+            pear_binary(ctx, "+", pear_field(ctx, s->other, "score"), pear_item(ctx, s->local, 1))));
+        CHECK(pear_poll_end_provide(ctx, s->provider));
+        s->outcome = pear_clone(ctx, pear_field(ctx, s->other, "score"));
+        s->step = 1;
+    }
+    if (s->step == 1) {
+        if (!pear_poll_global_set(ctx, "score", s->outcome)) return 0;
+        s->outcome = pear_result(0, pear_clone(ctx, pear_global(ctx, "score")));
+        s->step = 2;
+    }
+    if (s->step == 2) {
+        if (!pear_poll_scope_fail(ctx, s->group, s->outcome)) return 0;
+        s->step = 3;
+    }
+    if (!pear_poll_frame_free(ctx, s->owners)) return 0;
+    *out = pear_unit();
+    return 1;
+}
+static void async_error_order(PearValue *lock) {
+    pear_register(c, "locked_failure", NULL, "rr");
+    pear_register_async(c, "locked_failure", sizeof(TestCall), locked_failure, NULL);
+    pear_register(c, "wait_parent", NULL, "rr");
+    pear_register_async(c, "wait_parent", sizeof(TestCall), wait_for_child, NULL);
+    PearValue *args[] = {lock, I(10)};
+    for (int cancel = 0; cancel < 2; ++cancel) {
+        PearTaskGroup *group = pear_scope_enter(c);
+        ok(B("std.concurrency.acquire", lock));
+        atomic_store(&lock_parked, 0);
+        const char *name = cancel ? "wait_parent" : "locked_failure";
+        PearValue *first = O(pear_async(c, group, name, 2, args));
+        while (!atomic_load(&lock_parked)) sched_yield();
+        PearValue *payload = pear_int(20);
+        PearValue *second = O(pear_async(c, group, "failure", 1, &payload));
+        CHECK(task_join(c, second->as.task));
+        CHECK(!pear_cancelled(c));
+        if (cancel) {
+            unsigned before = destructors;
+            pear_scope_fail(c, group, pear_await_take(c, second));
+            CHECK(!pear_await(c, first) && c->cancellation_fault);
+            CHECK(destructors == before + 1);
+        } else ok(B("std.concurrency.release", lock));
+        PearValue *failure = O(pear_scope_leave(c, group));
+        CHECK(integer(pear_result_value(c, failure)) == 20);
+        if (cancel) ok(B("std.concurrency.release", lock));
+    }
+}
+static int sleep_call(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    (void)frame;
+    return pear_poll_builtin(ctx, "std.temporal.sleep", count, args, out);
+}
+static int consume_box(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    (void)frame;
+    CHECK(count == 1);
+    if (!pear_poll_drop(ctx, args[0])) return 0;
+    *out = pear_unit();
+    return 1;
+}
+static int cleanup_log(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    (void)frame;
+    return pear_poll_builtin(ctx, "log", count, args, out);
+}
+static atomic_uint contenders, acquired;
+static void lock_from_destructor(PearContext *ctx, PearValue *owner) {
+    (void)owner;
+    PearValue *lock = pear_global(ctx, "cleanup_gate");
+    atomic_fetch_add(&contenders, 1);
+    PearValue *status = pear_builtin(ctx, "std.concurrency.acquire", 1, &lock);
+    CHECK(pear_result_is_ok(ctx, status));
+    pear_drop(ctx, status);
+    atomic_fetch_add(&acquired, 1);
+    status = pear_builtin(ctx, "std.concurrency.release", 1, &lock);
+    CHECK(pear_result_is_ok(ctx, status));
+    pear_drop(ctx, status);
+}
+static int log_under_lock(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *s = frame;
+    CHECK(count == 2);
+    if (!s->step) {
+        PearValue *status;
+        CHECK(pear_poll_builtin(ctx, "std.concurrency.acquire", 1, args, &status));
+        CHECK(pear_result_is_ok(ctx, status));
+        pear_drop(ctx, status);
+        s->step = 1;
+        atomic_store(&lock_parked, 1);
+    }
+    /* The holder waits for a child that needs a helper. None of the four
+     * blocked destructors is an ancestor of that child. */
+    while (atomic_load(&contenders) < 4) if (!pear_budget(ctx)) return 0;
+    if (!s->task) {
+        s->group = pear_scope_enter(ctx);
+        s->task = pear_async(ctx, s->group, "cleanup_log", 1, args + 1);
+        CHECK(s->task);
+    }
+    PearValue *logged;
+    if (!pear_poll_await_take(ctx, s->task, &logged)) return 0;
+    CHECK(logged && pear_tag(logged) == PEAR_UNIT);
+    pear_drop(ctx, logged);
+    pear_drop(ctx, s->task);
+    return pear_poll_builtin(ctx, "std.concurrency.release", 1, args, out);
+}
+static void cleanup_lock_owner(PearValue *lock) {
+    const char *path = ".groundwork/cache/runtime/lock-owner.log";
+    pear_set_output(c, path, NULL);
+    pear_global_set(c, "cleanup_gate", pear_clone(c, lock));
+    pear_register(c, "log_under_lock", NULL, "rr");
+    pear_register_async(c, "log_under_lock", sizeof(TestCall), log_under_lock, NULL);
+    PearTaskGroup *group = pear_scope_enter(c);
+    atomic_store(&lock_parked, 0);
+    PearValue *args[] = {lock, S("released")};
+    PearValue *holder = O(pear_async(c, group, "log_under_lock", 2, args));
+    while (!atomic_load(&lock_parked)) sched_yield();
+    for (unsigned i = 0; i < 4; ++i) {
+        PearValue *owner = pear_object(c, "Owner", 0, NULL, NULL, lock_from_destructor);
+        CHECK(O(pear_async(c, group, "consume", 1, &owner)));
+    }
+    ok(O(pear_await_take(c, holder)));
+    ok(O(pear_scope_leave(c, group)));
+    CHECK(atomic_load(&acquired) == 4);
+    pear_set_output(c, NULL, NULL);
+    text(ok(B("std.files.read", S(path))), "released\n");
+    CHECK(!remove(path));
+}
+static int cleanup_waiting;
+static void join_from_destructor(PearContext *ctx, PearValue *owner) {
+    /* Hold all four helpers before any destructor can request more work. */
+    wait_for_all_workers();
+    PearTaskGroup *group = pear_scope_enter(ctx);
+    PearValue *message = (PearValue *)pear_field(ctx, owner, "message");
+    PearValue *task = pear_async(ctx, group, "cleanup_log", 1, &message);
+    CHECK(task);
+    pthread_mutex_lock(&gate);
+    if (++cleanup_waiting == 4) pthread_cond_broadcast(&gate_open);
+    while (cleanup_waiting <= 4) pthread_cond_wait(&gate_open, &gate);
+    pthread_mutex_unlock(&gate);
+    if (pear_as_bool(ctx, pear_field(ctx, owner, "await"))) {
+        PearValue *result = pear_await_take(ctx, task);
+        CHECK(result && pear_tag(result) == PEAR_UNIT);
+        pear_drop(ctx, result);
+    }
+    pear_drop(ctx, task);
+    PearValue *joined = pear_scope_leave(ctx, group);
+    CHECK(pear_result_is_ok(ctx, joined));
+    pear_drop(ctx, joined);
+}
+static void nested_cleanup(void) {
+    const char *path = ".groundwork/cache/runtime/nested-cleanup.log";
+    pear_set_output(c, path, NULL);
+    pear_register(c, "cleanup_log", NULL, "r");
+    pear_register_async(c, "cleanup_log", 0, cleanup_log, NULL);
+    for (int cancel = 0; cancel < 2; ++cancel) {
+        PearTaskGroup *group = pear_scope_enter(c);
+        gate_waiting = 4;
+        cleanup_waiting = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            PearValue *owner = pear_object_owned(c, "Owner", 2, (const char *[]){"message", "await"},
+                (PearValue *[]){pear_string("done", 4), pear_bool(i % 2)}, join_from_destructor);
+            CHECK(O(pear_async(c, group, "consume", 1, &owner)));
+        }
+        pthread_mutex_lock(&gate);
+        while (cleanup_waiting != 4) pthread_cond_wait(&gate_open, &gate);
+        if (cancel) pear_scope_fail(c, group, pear_result(0, pear_int(91)));
+        ++cleanup_waiting;
+        pthread_cond_broadcast(&gate_open);
+        pthread_mutex_unlock(&gate);
+        PearValue *joined = O(pear_scope_leave(c, group));
+        if (cancel) CHECK(integer(pear_result_value(c, joined)) == 91);
+        else ok(joined);
+    }
+    pear_set_output(c, NULL, NULL);
+    text(ok(B("std.files.read", S(path))), "done\ndone\ndone\ndone\ndone\ndone\ndone\ndone\n");
+    CHECK(!remove(path));
+}
+static atomic_uint chain_entered, chain_left;
+static void cleanup_chain(PearContext *ctx, PearValue *owner) {
+    atomic_fetch_add(&chain_entered, 1);
+    uint64_t depth = pear_as_nat(ctx, pear_field(ctx, owner, "depth"));
+    PearTaskGroup *group = depth ? pear_scope_enter(ctx) : NULL;
+    if (group) {
+        PearValue *next = pear_object_owned(ctx, "Owner", 1, (const char *[]){"depth"},
+            (PearValue *[]){pear_nat(depth - 1)}, cleanup_chain);
+        pear_drop(ctx, pear_async(ctx, group, "consume", 1, &next));
+        pear_drop(ctx, pear_scope_leave(ctx, group));
+    }
+    atomic_fetch_add(&chain_left, 1);
+}
+static PearValue *recursive_cleanup(unsigned depth) {
+    atomic_store(&chain_entered, 0);
+    atomic_store(&chain_left, 0);
+    PearTaskGroup *group = pear_scope_enter(c);
+    PearValue *owner = pear_object_owned(c, "Owner", 1, (const char *[]){"depth"},
+        (PearValue *[]){pear_nat(depth)}, cleanup_chain);
+    pear_drop(c, pear_async(c, group, "consume", 1, &owner));
+    PearValue *joined = pear_scope_leave(c, group);
+    CHECK(atomic_load(&chain_entered) == atomic_load(&chain_left));
+    return joined;
+}
+static atomic_int child_returning;
+static PearValue *child_error(PearContext *ctx, size_t count, PearValue *const *args) {
+    CHECK(count == 1);
+    PearValue *result = pear_result(0, object(ctx, args[0]));
+    atomic_store(&child_returning, 1);
+    return result;
+}
+static int body_error(PearContext *ctx, void *frame, size_t count, PearValue *const *args, PearValue **out) {
+    TestCall *saved = frame;
+    if (!saved->task) {
+        saved->group = pear_scope_enter(ctx);
+        saved->task = pear_async(ctx, saved->group, "child_error", count, args);
+        CHECK(saved->task);
+    }
+    /* Give the child a turn even when this loop occupies the only worker. */
+    while (!atomic_load(&child_returning)) if (!pear_budget(ctx)) return 0;
+    if (!pear_poll_drop(ctx, saved->task)) return 0;
+    *out = pear_result(0, pear_int(73));
+    return 1;
+}
+static void async_registration_failures(void) {
+    pear_register(c, "sleep", NULL, "r");
+    pear_register_async(c, "sleep", 0, sleep_call, NULL);
+    PearTaskGroup *group = pear_scope_enter(c);
+    const char *errors[] = {"time is out of range", "cannot register timer"};
+    for (int retry = 0; retry < 2; ++retry) {
+        uint64_t millis = retry ? 60000 : UINT64_MAX;
+        PearValue *duration = N(millis);
+        atomic_store(&reject_wait, retry);
+        PearValue *task = O(pear_async(c, group, "sleep", 1, &duration));
+        PearValue *result = O(pear_await_take(c, task));
+        err(result);
+        text(pear_field(c, pear_result_value(c, result), "message"), errors[retry]);
+    }
+    ok(O(pear_scope_leave(c, group)));
+
+    /* A transfer stays consumed even if launch, resolution, or cleanup fails. */
+    pear_register(c, "consume", NULL, "t");
+    pear_register_async(c, "consume", 0, consume_box, NULL);
+    /* An ordinary close must deliver EOF even if helpers are unavailable. */
+    int peers[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, peers));
+    PearValue *peer = pear_result_take(c, O(tcp_socket(c, peers[0], 0)));
+    group = pear_scope_enter(c);
+    atomic_store(&reject_block, 1);
+    CHECK(O(pear_async(c, group, "consume", 1, &peer)));
+    ok(O(pear_scope_leave(c, group)));
+    atomic_store(&reject_block, 0);
+    char byte;
+    CHECK(recv(peers[1], &byte, 1, MSG_DONTWAIT) == 0);
+    CHECK(!close(peers[1]));
+
+    pear_register(c, "missing", NULL, "t");
+    pear_register_async(c, "missing", 0, NULL, NULL);
+    const char *failures[] = {"cannot start the task scheduler or worker",
+        "resumable function is not available", "cannot register task cleanup"};
+    for (int failure = 0; failure < 3; ++failure) {
+        group = pear_scope_enter(c);
+        PearValue *owner = object(c, I(1));
+        unsigned before = destructors;
+        atomic_store(&reject_start, failure == 0);
+        atomic_store(&reject_block, failure == 2);
+        const char *name = failure == 1 ? "missing" : "consume";
+        PearValue *task = pear_async(c, group, name, 1, &owner);
+        CHECK((task != NULL) == (failure != 0));
+        CHECK(!pear_scope_leave(c, group));
+        CHECK(!strcmp(pear_context_error(c), failures[failure]) && destructors == before + 1);
+        pear_drop(c, task);
+        clear_error();
+    }
+}
+static void async_tasks(void) {
+    start();
+    pear_register(c, "timed", NULL, "rr");
+    pear_register_async(c, "timed", 0, NULL, NULL);
+    pear_register(c, "add", add, "rr");
+    pear_register(c, "lazy", NULL, "rr");
+    pear_set_resolver(c, resolve_test_task, &resolutions);
+    pear_register(c, "nested", NULL, "rrr");
+    pear_register_async(c, "nested", sizeof(TestCall), nested_call, NULL);
+    pear_register(c, "down", NULL, "r");
+    pear_register_async(c, "down", sizeof(TestCall), count_down, NULL);
+    pear_register(c, "failure", failure_linear, "t");
+    pear_register(c, "read", read_task, "r");
+    pear_register_async(c, "read", 0, read_replay, NULL);
+    PearValue *lock = (PearValue *)ok(B("std.concurrency.lock"));
+    PearTaskGroup *group = pear_scope_enter(c);
+    PearValue *args[] = {lock, N(2), N(7)};
+    PearValue *first = O(pear_async(c, group, "nested", 3, args));
+    PearValue *second = O(pear_async(c, group, "timed", 2, args));
+    CHECK(integer(O(pear_await_take(c, first))) == 51);
+    CHECK(integer(O(pear_await(c, second))) == 42);
+    CHECK(integer(O(pear_await(c, second))) == 42);
+    PearValue *depth = N(4096);
+    CHECK(integer(O(pear_await_take(c, O(pear_async(c, group, "down", 1, &depth))))) == 17);
+    ok(O(pear_scope_leave(c, group)));
+    CHECK(atomic_load(&frame_releases) == 2);
+
+    /* On one worker the callback can finish only if a parked timer yields.
+     * Neither arrival nor observation of an async Err cancels the sleeper. */
+    atomic_store(&timer_parked, 0);
+    group = pear_scope_enter(c);
+    PearValue *slow[] = {lock, N(60000)};
+    PearValue *pending = O(pear_async(c, group, "timed", 2, slow));
+    while (!atomic_load(&timer_parked)) sched_yield();
+    PearValue *payload = S("handled");
+    PearValue *owned = pear_clone(c, payload);
+    PearValue *failed = O(pear_async(c, group, "failure", 1, &owned));
+    PearValue *handled = O(pear_await_take(c, failed));
+    CHECK(pear_result_value(c, handled) == owned && !pear_cancelled(c));
+    PearValue *capture = I(40), *arg = I(2);
+    PearValue *callback = O(pear_function_borrowed(c, "add", 1, &capture));
+    PearValue *job = O(pear_async_invoke(c, group, callback, 1, &arg));
+    pear_assign_owned(c, arg, pear_int(99));
+    CHECK(integer(O(pear_await(c, job))) == 42);
+    pear_scope_fail(c, group, pear_result(0, pear_int(91)));
+    CHECK(!pear_await(c, pending) && c->cancellation_fault);
+    CHECK(integer(pear_result_value(c, O(pear_scope_leave(c, group)))) == 91);
+    CHECK(atomic_load(&frame_releases) == 3);
+    ok(B("std.concurrency.acquire", lock)); ok(B("std.concurrency.release", lock));
+
+    group = pear_scope_enter(c);
+    for (int i = 0; i < 128; ++i) {
+        owned = pear_int(i);
+        PearValue *discarded = pear_async(c, group, "failure", 1, &owned);
+        CHECK(task_join(c, discarded->as.task));
+        pear_drop(c, discarded);
+    }
+    CHECK(!pear_cancelled(c));
+    CHECK(integer(pear_result_value(c, O(pear_scope_leave(c, group)))) == 0);
+    async_error_order(lock);
+    async_registration_failures();
+    nested_cleanup();
+    cleanup_lock_owner(lock);
+    CHECK(!recursive_cleanup(4096));
+    CHECK(!strcmp(pear_context_error(c), "nested task cleanup exceeds helper stack budget"));
+    clear_error();
+    ok(O(recursive_cleanup(8)));
+    CHECK(atomic_load(&chain_left) == 9);
+    pear_register(c, "child_error", child_error, "r");
+    pear_register(c, "body_error", NULL, "r");
+    pear_register_async(c, "body_error", sizeof(TestCall), body_error, NULL);
+    group = pear_scope_enter(c);
+    unsigned before = destructors;
+    PearValue *body = O(pear_async(c, group, "body_error", 1, &payload));
+    PearValue *original = O(pear_await_take(c, body));
+    CHECK(integer(pear_result_value(c, original)) == 73 && destructors == before + 1);
+    ok(O(pear_scope_leave(c, group)));
+    pear_register(c, "update", NULL, "rr");
+    pear_register_async(c, "update", sizeof(TestCall), update_record, NULL);
+    group = pear_scope_enter(c);
+    PearValue *values[] = {N(0), I(2)};
+    PearValue *update = O(pear_async(c, group, "update", 2, values));
+    CHECK(integer(pear_result_value(c, O(pear_await(c, update)))) == 9);
+    ok(O(pear_scope_leave(c, group)));
+    const char *recording = ".groundwork/cache/runtime/async.json";
+    write_fixture(recording, "{\"version\":1,\"calls\":[{\"effect\":\"std.files.Files\","
+                  "\"operation\":\"read\",\"arguments\":[\"key\"],\"result\":{\"Ok\":\"saved\"}}]}");
+    PearProviderScope *provider = pear_provide(c, "std.files.Files", B("Replay", S(recording)));
+    group = pear_scope_enter(c);
+    PearValue *key = S("key");
+    text(ok(O(pear_await_take(c, O(pear_async(c, group, "read", 1, &key))))), "saved");
+    ok(O(pear_scope_leave(c, group)));
+    CHECK(!B("std.files.read", key)); clear_error();
+    pear_end_provide(c, provider);
+    CHECK(!remove(recording));
+    finish();
+}
+#endif
 int main(int argc, char **argv) {
 #if defined(PEAR_DESKTOP) && defined(__linux__)
     if (argc == 2 && !strcmp(argv[1], "--desktop")) {
@@ -2997,6 +3537,22 @@ int main(int argc, char **argv) {
     CHECK(!setenv("NO_PROXY", "*", 1));
     CHECK(!setenv("no_proxy", "*", 1));
     signal(SIGPIPE, SIG_IGN);
+    if (argc == 2 && !strcmp(argv[1], "--tasks")) {
+        concurrency(); move_identity(); shared_read_loan(); task_fault_boundaries();
+        puts("runtime tasks: scopes, locks, ownership, cancellation and failure passed"); return 0;
+    }
+#if defined(PEAR_ASYNC) && !defined(__wasm__)
+    CHECK(!setenv("PEAR_WORKERS", "1", 0));
+    if (argc == 2 && !strcmp(argv[1], "--async-tasks")) {
+        async_tasks(); puts("runtime: async task lifecycle passed"); return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--async-waits")) {
+        async_waits(); puts("runtime: async I/O waits passed"); return 0;
+    }
+    if (argc == 1 || (argc == 3 && !strcmp(argv[1], "--adapter"))) {
+        async_tasks(); async_waits();
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--network")) {
         network(); network_server(); puts("runtime network: loopback and socket cleanup passed"); return 0;
     }

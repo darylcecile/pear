@@ -39,6 +39,8 @@ reference is not evidence for that contract.
 - Thread callbacks retain the published pure, nonfailing `() -> T` signature.
   Infer `T` structurally. Require an active task scope. Keep capture loans until
   join or scope exit. A linear task outcome can be extracted only once.
+  `async` uses the same loans without a written scope. See
+  [direct LLVM lowering and async tasks](direct-llvm-async.md).
 - Store the instantiated selected callee signature and resolved canonical class
   field schemas in checked output. Keep declaration signatures generic.
 - Use `Machine.Stage` for a declared concrete stage type.

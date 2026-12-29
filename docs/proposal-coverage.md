@@ -293,10 +293,15 @@ This accounting does not measure Pear source lines or branches.
   migrated CLI, and corrected checker component checks pass.
 - The baseline whole-workspace coverage gate failed. Component passes do not
   remove that failure.
-- ORC artifact reuse saves LLVM IR, not persistent native JIT machine code.
+- The rows above describe the earlier C lowering and `spawn` tasks. Pear now
+  builds LLVM IR directly and adds [`async`](async.md) to the original
+  proposal. No evidence in this record covers those changes. See the
+  [decision](../.groundwork/decisions/direct-llvm-async.md).
+- ORC artifact reuse saves LLVM bitcode, not persistent native JIT machine code.
   Native and wasm object reuse still requires a final link.
-- WebAssembly does not provide native filesystem, network, task, lock, recording
-  capture, or cryptographic capabilities in this runtime. Replay can load saved
+- WebAssembly does not provide native filesystem, network, `spawn`, thread,
+  recording capture, or cryptographic capabilities in this runtime. `async`
+  tasks share one worker. Locks work. Replay can load saved
   data from an explicitly preopened WASI directory.
 - Known state-valued effects have checked descriptors, all-target regression
   assertions, and committee acceptance. Unspecified stages and unresolved

@@ -23,6 +23,9 @@ In a scratch file, type `fib(10).` after `fn fib(n: Nat) -> Nat` and check
 that only `Nat` methods such as `to_string` appear. Hover `Bool.to_string` and
 check `fn Bool.to_string() -> String`. The extension grammar provides TextMate
 highlighting before the server starts.
+Open `examples/async/read_two.pr`. Check that `async` has keyword color. Hover
+it and check for "starts a task". Type `asy` and check that completion offers
+`async`. A function named `async` must keep function color.
 Open `examples/ui/desktop.pr`. Type `desk.` and check for `button`, not
 the private `add` operation. Check `term.read_key` in the terminal example.
 In `counter.pr`, check that `change` has the signature `fn(Nat) -> Nat`.

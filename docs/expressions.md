@@ -69,7 +69,7 @@ Use parentheses to show the intended order.
 | Operators | Meaning |
 | --- | --- |
 | `f(x)` `a.b` `a[i]` `a with { field: value }` | Call, select, index or make an independent object. |
-| `try` `await` `spawn` | Propagate an error, wait for a task or start one. |
+| `try` `await` `async` `spawn` | Propagate an error, wait for a task or start one. |
 | `**` and unary `+` `-` | Raise to a power or apply a sign. `-2 ** 2` gives `-4`. |
 | `*` `/` `%` | Multiply, divide or take the remainder. |
 | `+` `-` | Add or subtract numbers. Use `+` also to join strings. |
@@ -316,7 +316,8 @@ log(twice(fn() -> Int { 3 }))     // 6
 Do not use `Callback[T]` for a function with parameters or a `fails` contract.
 A callback that captures a global value can also fail the type check.
 If it needs an input, bind that input locally inside a function.
-For concurrent calls, see [tasks](language.md#06-concurrent-tasks).
+To start a callback without waiting for it, write `async next()`.
+See [tasks](language.md#06-concurrent-tasks).
 
 ## Reuse code for different types
 

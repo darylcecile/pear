@@ -1,0 +1,14 @@
+import turns.{turn}
+import std.cli as cli
+import std.net as net
+
+let clients = try cli.args()[0].to_nat()
+var listener = try net.tcp_listen("127.0.0.1", 0)
+log(try net.tcp_local_port(listener))
+scope {
+  repeat clients {
+    let peer = try net.tcp_accept(mut listener)
+    try turn(take peer)
+  }
+}
+log("done")

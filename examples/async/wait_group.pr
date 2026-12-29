@@ -1,0 +1,8 @@
+fn greet(name: String) {
+  log("Hello, " + name)
+}
+
+scope {
+  async greet("Mia")
+}
+log("Everyone is here")

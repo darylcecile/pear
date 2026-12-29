@@ -287,6 +287,30 @@
         "run_stdout": "7\n"
       },
       "verification": {"status": "unverified"}
+    },
+    {
+      "id": "async-read-two",
+      "path": "examples/async/read_two.pr",
+      "sections": ["06"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "The Moon\nMia\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "async-methods",
+      "path": "examples/async/methods.pr",
+      "sections": ["06"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "Moon\n7\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "async-wait-group",
+      "path": "examples/async/wait_group.pr",
+      "sections": ["06"],
+      "phase": "run",
+      "expected": {"exit_code": 0, "stdout": "Hello, Mia\nEveryone is here\n", "diagnostics": [], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
     }
   ],
   "errors": [
@@ -491,6 +515,22 @@
         "diagnostics": [],
         "proof": {"status": "incomplete", "model": "Nonnegative", "required": true, "reason_category": "unrefined_transition_parameter"}
       },
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "async-error-two-writers",
+      "path": "examples/async/error_two_writers.pr",
+      "sections": ["06"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "overlapping_task_write", "code": "P204"}], "proof": {"status": "not_applicable"}},
+      "verification": {"status": "unverified"}
+    },
+    {
+      "id": "async-error-short-borrow",
+      "path": "examples/async/error_short_borrow.pr",
+      "sections": ["06"],
+      "phase": "check",
+      "expected": {"exit_code": "nonzero", "stdout": null, "diagnostics": [{"category": "task_outlives_borrow", "code": "P203"}], "proof": {"status": "not_applicable"}},
       "verification": {"status": "unverified"}
     }
   ],

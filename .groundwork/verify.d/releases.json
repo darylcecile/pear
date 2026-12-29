@@ -2,17 +2,17 @@
   "checks": {
     "release-toolkit": {
       "command": "bash .groundwork/scripts/check-release.sh",
-      "expect": "The archive checksum is valid. The CLI runs embedded modules in the JIT and a native executable, and runs an existing non-desktop program with the older runtime layout. The packaged LSP initializes and reports document diagnostics. On macOS both executables have valid ARM64 signatures.",
+      "expect": "The archive checksum is valid. The CLI runs embedded modules in the JIT and a native executable, and runs an existing non-desktop program with the older runtime layout. In the moved toolkit, ORC and native async programs return the expected results, also in a program that uses std.ui. An async program reports a missing scheduler library. A native program without async contains no scheduler symbols. The packaged LSP initializes and reports document diagnostics. On macOS both executables have valid ARM64 signatures.",
       "kind": "workflow",
-      "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "Formula/pear.rb", "crates/pear-backend/src/lib.rs", ".groundwork/scripts/check-release.sh", ".groundwork/scripts/check-macos.sh"],
+      "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "Formula/pear.rb", "crates/pear-backend/src/**", "crates/pear-scheduler/**", ".groundwork/scripts/check-release.sh", ".groundwork/scripts/check-macos.sh"],
       "covers": ["relocatable-toolkit"],
-      "artifacts": ["build.log", "package.log", "smoke.log", "checksum.txt", "contents.txt", "version.txt", "help.txt", "check.json", "run.json", "compile.json", "native.txt", "legacy-fib.txt", "legacy-desktop.txt"]
+      "artifacts": ["build.log", "package.log", "smoke.log", "checksum.txt", "contents.txt", "version.txt", "help.txt", "check.json", "run.json", "compile.json", "native.txt", "legacy-fib.txt", "legacy-desktop.txt", "legacy-async-run.txt", "legacy-async-compile.txt", "async-jit.txt", "async-native.txt", "ui-async-jit.txt", "ui-async-native.txt", "linkage.txt"]
     }
   },
   "behaviours": {
     "relocatable-toolkit": {
-      "description": "Use a downloadable native Pear toolkit on Linux x86_64 or macOS arm64 with its installed runtime and embedded standard modules.",
-      "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "Formula/pear.rb", ".groundwork/scripts/check-macos.sh", "crates/pear-backend/src/lib.rs"],
+      "description": "Use a downloadable native Pear toolkit on Linux x86_64 or macOS arm64 with its installed runtime, task scheduler and embedded standard modules.",
+      "paths": [".github/workflows/release.yml", "scripts/*release.sh", "docs/releases.md", "Formula/pear.rb", ".groundwork/scripts/check-macos.sh", "crates/pear-backend/src/**", "crates/pear-scheduler/**"],
       "entry": "bash .groundwork/scripts/check-release.sh",
       "guide": ".groundwork/guides/releases.md"
     }

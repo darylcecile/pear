@@ -13,11 +13,14 @@ class Pear < Formula
     ENV["LLVM_SYS_201_PREFIX"] = formula_opt_prefix("llvm@20")
     system "cargo", "install", *std_cargo_args(path: "crates/pear-cli")
     system "cargo", "build", "--locked", "--release", "--lib", "-p", "pear-ui-host"
+    system "cargo", "build", "--locked", "--release", "--lib", "-p", "pear-scheduler"
     (pkgshare/"runtime").install Dir["runtime/*.{c,h,inc}"]
     (pkgshare/"runtime").install "runtime/desktop"
     (pkgshare/"runtime/ui").install "runtime/ui/bindings.c", "runtime/ui/pear_ui.h",
                                     "target/release/libpear_ui_host.a",
                                     "target/release/libpear_ui_host.dylib"
+    (pkgshare/"runtime/scheduler").install "target/release/libpear_scheduler.a",
+                                           "target/release/libpear_scheduler.dylib"
     pkgshare.install "stdlib", "examples", "docs"
   end
 
@@ -30,6 +33,15 @@ class Pear < Formula
     assert_equal "pear\n", shell_output("#{bin}/pear run main.pr")
     system bin/"pear", "compile", "main.pr", "-o", "main"
     assert_equal "pear\n", shell_output("./main")
+
+    (testpath/"tasks.pr").write <<~EOS
+      fn seven() -> Int { 7 }
+      let answer = async seven()
+      log(await answer)
+    EOS
+    assert_equal "7\n", shell_output("#{bin}/pear run tasks.pr")
+    system bin/"pear", "compile", "tasks.pr", "-o", "tasks"
+    assert_equal "7\n", shell_output("./tasks")
 
     (testpath/"window.pr").write <<~EOS
       import std.ui as ui

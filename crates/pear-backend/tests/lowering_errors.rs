@@ -174,6 +174,24 @@ fn stale_binding_and_ownership_shapes_cannot_lower_unsafe_writes() {
     let mut invalid = checked("fn f(mut x:String) {x=\"changed\"}");
     invalid.functions.get_mut("__main__.f").unwrap().parameters[0].mode = Ownership::Ref;
     fails(&invalid, "cannot assign borrowed local x");
+
+    let mut invalid = checked("struct Size(n:Int)\nlet s=Size(1) with {n:2}");
+    let StmtKind::Binding { value, .. } = &mut invalid.entry.program.statements[1].kind else {
+        unreachable!()
+    };
+    let ExprKind::With { fields, .. } = &mut value.kind else {
+        unreachable!()
+    };
+    fields[0].0 = "absent".into();
+    fails(&invalid, "invalid record field");
+
+    let mut invalid = checked("struct Size(n:Int)\nprototype Size {fn width()->Int {n}}");
+    for symbol in invalid.symbols.values_mut() {
+        if symbol == "self.n" {
+            *symbol = "self.absent".into();
+        }
+    }
+    fails(&invalid, "missing record field absent");
 }
 
 #[test]
@@ -227,6 +245,24 @@ fn nested_lowering_propagates_missing_metadata_without_partial_code() {
         "var x={\"a\":\"\"}\nx[marker().to_string()]+=\"b\"",
         "fn caller()->Int {return marker()}\ncaller()",
         "fn caller()->Int {marker()}\ncaller()",
+        "fn caller()->Int {await async marker()}",
+        "log(await async Ok(marker()))",
+        "scope {let job=spawn Ok(marker())\nlog(await job)}",
+        "fn consume(take n:Int) {}\nasync consume(take marker())",
+        "fn apply(f:fn()->Int) -> Int {f()}\nasync apply(marker)",
+        "class Box {construct(value:String) {}}\nlog(Box(marker().to_string()).value)",
+        "class Box {construct(value:String) {}}\nlet b=Box(\"a\") with {value:marker().to_string()}",
+        "class Box {construct(value:String) {}}\nlet b=Box(marker().to_string()) with {value:\"b\"}",
+        "struct Size(n:Int)\nfn width(s:Size=Size(marker())) -> Int {s.n}",
+        "struct Size(n:Int)\nfn size()->Size {return if true {Size(marker())} else {Size(1)}}",
+        "struct Size(n:Int)\nfn resize() {var s=Size(0)\ns=Size(marker())}",
+        "struct Size(n:Int)\nfn sizes() {let items=[Size(marker())]\nlog(items[0].n)}",
+        "struct Size(n:Int)\nfor item in [Size(marker())] {log(item.n)}",
+        "struct Size(n:Int)\nlog(len([Size(marker())]))",
+        "struct Size(n:Int)\nlog([Size(1)][len([marker()])].n)",
+        "struct Size(n:Int)\nSize(marker())",
+        "struct Size(n:Int)\nfn pick()->Int {Size(marker()).n}",
+        "fn caller()->String {return marker().to_string()}",
         "if marker()>0 {log(1)}",
         "if true {log(marker())}",
         "if true {log(1)}else{log(marker())}",

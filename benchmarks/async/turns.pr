@@ -1,0 +1,10 @@
+module turns
+import std.net as net
+
+// Greet the client when this task starts. Then return its request.
+export fn turn(take peer: net.Socket) fails net.NetError {
+  try net.tcp_send(mut peer, "started\n".bytes())
+  let request = try net.tcp_receive(mut peer, 64)
+  try net.tcp_send(mut peer, request)
+  try net.close(mut peer)
+}

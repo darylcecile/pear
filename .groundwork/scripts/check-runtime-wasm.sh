@@ -29,14 +29,17 @@ run_build() {
 }
 run_build "$clang" --version
 run_build "$linker" --version
-run_build "$clang" --target=wasm32-wasi --sysroot="$sysroot" -std=c11 -Wall -Wextra -Werror \
+run_build "$clang" --target=wasm32-wasi --sysroot="$sysroot" -std=c11 -Wall -Wextra -Werror -DPEAR_ASYNC \
   -I "$root/runtime" -c "$root/runtime/pear_runtime.c" -o "$cache/runtime.o"
-run_build "$clang" --target=wasm32-wasi --sysroot="$sysroot" -std=c11 -Wall -Wextra -Werror \
+run_build "$clang" --target=wasm32-wasi --sysroot="$sysroot" -std=c11 -Wall -Wextra -Werror -DPEAR_ASYNC \
   -I "$root/runtime" -c "$root/runtime/tests/wasm_test.c" -o "$cache/test.o"
 run_build "$linker" -L "$sysroot/lib/wasm32-wasi" "$sysroot/lib/wasm32-wasi/crt1-command.o" \
   "$cache/test.o" "$cache/runtime.o" -lc -lm "$sysroot/lib/wasm32-wasi/libclang_rt.builtins-wasm32.a" \
   -z stack-size=1048576 -o "$cache/runtime.wasm"
-"$host" "$cache/runtime.wasm" | tee "$cache/tests.log"
+mkdir -p "$cache/replay"
+printf '%s\n' '{"version":1,"calls":[{"effect":"std.files.Files","operation":"read","arguments":["key"],"result":{"Ok":"saved"}}]}' \
+  > "$cache/replay/record.json"
+"$host" --dir="$cache/replay::." "$cache/runtime.wasm" | tee "$cache/tests.log"
 if [ -n "${GROUNDWORK_EVIDENCE_DIR:-}" ]; then
   cp "$cache/"{build.log,tests.log,runtime.wasm} "$GROUNDWORK_EVIDENCE_DIR/"
 fi

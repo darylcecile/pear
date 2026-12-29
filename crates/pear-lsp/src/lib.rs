@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const ASYNC_HELP: &str = "`async work()` starts a task. Use `await job` to get its result. The nearest `scope`, or the current function or script, waits for unfinished tasks.";
 const KEYWORDS: &[&str] = &[
     "always",
     "and",
@@ -66,7 +67,7 @@ const KEYWORDS: &[&str] = &[
 ];
 const BUILTIN_TYPES: &[&str] = &[
     "Bool", "Bytes", "Float", "Int", "List", "Map", "Nat", "Never", "Option", "Result", "Set",
-    "String", "Text", "Tuple", "Unit",
+    "String", "Task", "Text", "Tuple", "Unit",
 ];
 const TOKEN_TYPES: &[&str] = &[
     "keyword",
@@ -115,6 +116,7 @@ struct Document {
     library_members: BTreeMap<String, BTreeMap<String, String>>,
     analysis: Option<Analysis>,
     view_keywords: BTreeSet<usize>,
+    async_keywords: BTreeSet<usize>,
     ui_source: bool,
     recovered_views: BTreeMap<usize, bool>,
 }
@@ -131,8 +133,8 @@ impl Document {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| uri.clone());
         let source = SourceFile::new(path, text);
-        let (program, diagnostics, function_signatures, mut analysis, view_keywords) =
-            match pear_parser::parse_with_view_keywords(&source) {
+        let (program, diagnostics, function_signatures, mut analysis, keywords) =
+            match pear_parser::parse_with_keywords(&source) {
                 Ok((program, keywords)) => {
                     let (diagnostics, function_signatures, analysis) = if check {
                         check_source(&source, &program, search_paths)
@@ -147,13 +149,13 @@ impl Document {
                         keywords,
                     )
                 }
-                Err(diagnostics) => (None, diagnostics, BTreeMap::new(), None, BTreeSet::new()),
+                Err(diagnostics) => (None, diagnostics, BTreeMap::new(), None, Default::default()),
             };
         let mut declarations = program
             .as_ref()
             .map(|program| collect_declarations(&uri, &source, program))
             .unwrap_or_default();
-        if !view_keywords.is_empty()
+        if !keywords.view.is_empty()
             && let Some(analysis) = &mut analysis
         {
             analysis.resolve_view_locals(&source, &declarations);
@@ -180,7 +182,8 @@ impl Document {
             function_signatures,
             library_members,
             analysis,
-            view_keywords,
+            view_keywords: keywords.view,
+            async_keywords: keywords.async_calls,
             ui_source,
             recovered_views,
         }
@@ -672,6 +675,15 @@ impl Server {
             return items;
         }
         let mut items = BTreeMap::<String, Value>::new();
+        if "async".starts_with(&prefix) {
+            items.insert(
+                "async".into(),
+                json!({
+                    "label": "async", "kind": 14, "detail": "Start a task: async work()",
+                    "documentation": {"kind": "markdown", "value": ASYNC_HELP}
+                }),
+            );
+        }
         for keyword in KEYWORDS.iter().chain(["view", "cached", "struct"].iter()) {
             if keyword.starts_with(&prefix) {
                 items.insert(
@@ -775,12 +787,15 @@ impl Server {
         let Some((document, position)) = self.document_and_position(params) else {
             return Value::Null;
         };
-        if let Some(hover) =
-            self.analysis_hover(document, cursor_offset(&document.source, position))
-        {
+        let cursor = cursor_offset(&document.source, position);
+        let (start, _) = identifier_bounds(&document.source.text, cursor);
+        if document.async_keywords.contains(&start) {
+            return json!({"contents": {"kind": "markdown", "value": ASYNC_HELP}});
+        }
+        if let Some(hover) = self.analysis_hover(document, cursor) {
             return hover;
         }
-        let word = word_at(&document.source, position);
+        let word = word_at(document, position);
         if word.is_empty() {
             return Value::Null;
         }
@@ -890,7 +905,7 @@ impl Server {
         {
             return location;
         }
-        let word = word_at(&document.source, position);
+        let word = word_at(document, position);
         if word.is_empty() {
             return Value::Null;
         }
@@ -916,7 +931,7 @@ impl Server {
         let Some((document, position)) = self.document_and_position(params) else {
             return json!([]);
         };
-        let word = word_at(&document.source, position);
+        let word = word_at(document, position);
         if word.is_empty() {
             return json!([]);
         }
@@ -943,7 +958,7 @@ impl Server {
         let Some((document, position)) = self.document_and_position(params) else {
             return Value::Null;
         };
-        let old_name = word_at(&document.source, position);
+        let old_name = word_at(document, position);
         let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
             return Value::Null;
         };
@@ -964,7 +979,7 @@ impl Server {
         let Some((document, position)) = self.document_and_position(params) else {
             return json!([]);
         };
-        let word = word_at(&document.source, position);
+        let word = word_at(document, position);
         if word.is_empty() {
             return json!([]);
         }
@@ -1345,31 +1360,12 @@ fn lsp_character_to_byte(source: &SourceFile, line: usize, character: usize) -> 
     line_start + line_text.len()
 }
 
-fn word_at(source: &SourceFile, position: Position) -> String {
-    let cursor = lsp_character_to_byte(
-        source,
-        position.line.saturating_sub(1),
-        position.column.saturating_sub(1),
-    );
-    let text = &source.text;
-    let mut start = cursor.min(text.len());
-    let mut end = start;
-    while start > 0 {
-        let (index, ch) = text[..start]
-            .char_indices()
-            .next_back()
-            .unwrap_or((0, '\0'));
-        if !identifier_continue(ch) {
-            break;
-        }
-        start = index;
-    }
-    while end < text.len() {
-        let ch = text[end..].chars().next().unwrap_or('\0');
-        if !identifier_continue(ch) {
-            break;
-        }
-        end += ch.len_utf8();
+fn word_at(document: &Document, position: Position) -> String {
+    let cursor = cursor_offset(&document.source, position);
+    let text = &document.source.text;
+    let (start, end) = identifier_bounds(text, cursor);
+    if document.async_keywords.contains(&start) {
+        return String::new();
     }
     text[start..end].to_owned()
 }
@@ -1798,6 +1794,7 @@ fn collect_expr_blocks(expr: &ast::Expr, visit: &mut impl FnMut(&Block)) {
         Unary { operand, .. }
         | Try(operand)
         | Await(operand)
+        | Async(operand)
         | Spawn(operand)
         | Member { value: operand, .. } => collect_expr_blocks(operand, visit),
         With { value, fields } => {
@@ -2214,7 +2211,14 @@ fn lexical_tokens(document: &Document) -> Vec<LexicalToken> {
     let source = &document.source;
     let mut tokens: Vec<_> = lexical_spans(&source.text)
         .into_iter()
-        .map(|(start, end, kind)| make_lexical_token(source, start, end, kind, kind))
+        .map(|(start, end, kind)| {
+            let kind = if document.async_keywords.contains(&start) {
+                0
+            } else {
+                kind
+            };
+            make_lexical_token(source, start, end, kind, kind)
+        })
         .collect();
     for declaration in document
         .declarations
@@ -2511,6 +2515,48 @@ mod tests {
             open["signatures"][0]["parameters"][1]["label"],
             "width: Nat = 480"
         );
+    }
+
+    #[test]
+    fn async_prefix_has_task_help_and_keeps_the_call_and_identifier_resolvable() {
+        let mut server = Server::default();
+        let uri = "file:///async.pr";
+        let text =
+            "fn work() -> Int { 7 }\nlet job = async work()\nlet async = await job\nlog(async)";
+        open(&mut server, uri, text);
+        let point = |mark| marker(uri, text, mark);
+        let help = server.hover(&point("as|ync work"));
+        assert!(
+            help["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("await job")
+        );
+        let definition = server.definition(&point("async |work"));
+        assert_eq!(definition["range"]["start"]["line"], 0, "{definition}");
+        let identifier = server.hover(&point("log(as|ync)"));
+        assert!(
+            identifier["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("Int")
+        );
+        let tokens = server.semantic_tokens(&point("|job ="));
+        assert_eq!(
+            tokens["data"]
+                .as_array()
+                .unwrap()
+                .chunks_exact(5)
+                .filter(|token| token[2] == 5 && token[3] == 0)
+                .count(),
+            2
+        );
+        let mut rename = point("log(as|ync)");
+        rename["newName"] = json!("answer");
+        let edits = server.rename(&rename);
+        assert_eq!(edits["changes"][uri].as_array().unwrap().len(), 2);
+        open(&mut server, uri, "asy");
+        assert!(labels(&server.completion(&at(uri, 0, 3))).contains(&"async".into()));
     }
 
     #[test]

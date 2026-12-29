@@ -1,0 +1,13 @@
+class Photo {
+  construct(width: Nat) { }
+}
+
+fn crop(mut photo: Photo, width: Nat) {
+  photo.width = width
+}
+
+if true {
+  var photo = Photo(100)
+  let job = async crop(mut photo, 80)
+}
+log("done")

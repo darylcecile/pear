@@ -71,7 +71,7 @@ fn checked(source: &str) -> CheckResult {
 
 fn native(result: &CheckResult, directory: &Directory) -> String {
     let artifact = pear_backend::compile(result, &directory.options(Target::Native)).unwrap();
-    let ir = fs::read_to_string(artifact.llvm_ir.unwrap()).unwrap();
+    let ir = fs::read_to_string(artifact.llvm_ir).unwrap();
     assert!(
         ir.contains("define "),
         "LLVM IR contains no compiled functions"
@@ -123,12 +123,29 @@ fn fibonacci_uses_native_code_in_all_three_modes() {
         let evidence = Path::new(&evidence);
         fs::create_dir_all(evidence).unwrap();
         fs::copy(artifact.path, evidence.join("fibonacci.wasm")).unwrap();
-        fs::copy(artifact.generated_c.unwrap(), evidence.join("fibonacci.c")).unwrap();
-        fs::copy(artifact.llvm_ir.unwrap(), evidence.join("fibonacci.ll")).unwrap();
+        fs::copy(artifact.llvm_ir, evidence.join("fibonacci.ll")).unwrap();
         fs::write(evidence.join("execution.txt"), format!(
             "ORC: {}native: 55\nWASI: 55\nmaterialized: {:?}\nstartup_seconds: {}\nexecution_seconds: {}\n",
             jit.stdout, jit.compiled_functions, jit.startup_seconds, jit.execution_seconds
         )).unwrap();
+    }
+}
+
+#[test]
+fn orc_reuses_a_function_across_direct_and_callback_calls() {
+    let directory = Directory::new();
+    let mut options = directory.options(Target::Jit);
+    options.optimize = 2;
+    let direct_first = "log(order(1, 2))\nlog(callback(3, 4))";
+    let callback_first = "log(callback(1, 2))\nlog(order(3, 4))";
+    for calls in [direct_first, callback_first, direct_first] {
+        let result = checked(&format!(
+            "fn order(a: Int, b: Int) -> Int {{ a * 10 + b }}\nlet callback = order\n{calls}"
+        ));
+        let jit = pear_backend::run(&result, &[], &options).unwrap();
+        assert_eq!(jit.exit_code, 0, "{}", jit.stderr);
+        assert_eq!(jit.stdout, "12\n34\n");
+        assert_eq!(jit.compiled_functions, ["__main__.order", "__pear_entry"]);
     }
 }
 
@@ -148,10 +165,12 @@ provide Greeter = Friend() { log(Greeter.greet()) }
     let directory = Directory::new();
     for target in [Target::Native, Target::Wasm] {
         let artifact = pear_backend::compile(&result, &directory.options(target)).unwrap();
-        let source = fs::read_to_string(artifact.generated_c.unwrap()).unwrap();
+        let source = fs::read_to_string(artifact.llvm_ir).unwrap();
         let kept = |name: &str| {
             let symbol: String = name.bytes().map(|byte| format!("{byte:02x}")).collect();
-            source.contains(&format!("pear_fn_{symbol}("))
+            source.lines().any(|line| {
+                line.starts_with("define ") && line.contains(&format!("@pear_fn_{symbol}("))
+            })
         };
         assert!(kept("__main__.Friend.greet") && kept("__main__.salute"));
         assert!(!kept("__main__.Stranger.greet") && !kept("__main__.unused"));
@@ -478,7 +497,7 @@ log(caller())
         let mut files = fs::read_dir(options.cache_dir.join("llvm-artifacts"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "ll"))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "bc"))
             .collect::<Vec<_>>();
         files.sort();
         files

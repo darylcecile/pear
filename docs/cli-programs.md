@@ -181,17 +181,16 @@ let upper = try process.shell("printf pear | tr a-z A-Z")
 log(upper.stdout)  // PEAR
 ```
 
-Both calls wait for the child. To do other work while it runs, use
-`spawn` in a `scope`. You do not need a separate process handle.
+Both calls wait for the child. To do other work while it runs, put `async`
+before the call. You do not need a separate process handle.
 
 ```pear
 import std.process as process
 
-scope {
-  let child = spawn process.run("true")
-  let output = try await child
-  log(output.exit_code)  // 0
-}
+let child = async process.run("true")
+log("The command started")
+let output = try await child
+log(output.exit_code)  // 0
 ```
 
 The default timeout is 30 seconds. For a different limit, use

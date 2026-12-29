@@ -21,6 +21,8 @@ Adding `examples/failing-tests` must add an assertion failure and return 4.
 Only annotations resolved to `std.testing.test` select functions.
 
 Diagnostics come from `Diagnostic::to_json` and `Diagnostic::render`.
+A compile result has `artifact` with `format_version` 2, `path`, `target` and
+`llvm_ir`. It has no `generated_c`. Check that `llvm_ir` names an existing file.
 Proof status is not a diagnostic string. JSON has a separate `proofs` array.
 Exit codes are 0 success, 1 rejected source or failed formatting check,
 2 usage error, 3 tool or I/O failure, and 4 a failed executed program.

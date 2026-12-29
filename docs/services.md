@@ -97,10 +97,80 @@ Keep both import aliases. The generated methods use `http` and `net`.
 Run `pear expand examples/web/main.pr` to see the generated calls.
 To add a route, add a marked method. It must take no arguments and return `String`.
 
+## Serve more than one client
+
+The example above finishes one client before it accepts the next. A client
+that connects and sends nothing makes the others wait. Put `async` before the
+work for each connection to prevent this.
+
+Save this program as `two_clients.pr` beside `router.pr`:
+
+```pear
+import router as http
+import std.net as net
+
+@http.controller
+class HealthController {
+  @http.get("/health")
+  fn health() -> String {
+    "ok\n"
+  }
+}
+
+fn reply(take peer: net.Socket) {
+  let app = HealthController()
+  match app.handle(mut peer) {
+    Ok(_) => log("Reply sent")
+    Err(error) => log("Client failed: " + error.message)
+  }
+}
+
+var listener = try net.tcp_listen("127.0.0.1", 8080)
+log("Ready")
+var clients = 0
+while clients < 2 {
+  // Accept returns an error if no client connects in five seconds.
+  match net.tcp_accept(mut listener) {
+    Ok(peer) => {
+      async reply(take peer)
+      clients += 1
+    }
+    Err(_) => {}
+  }
+}
+```
+
+Build a native executable, so that you can see `Ready` before it ends:
+
+```sh
+pear compile two_clients.pr -o two_clients
+./two_clients
+```
+
+Wait for `Ready`. In a second terminal, connect a client that sends nothing
+for four seconds. Then send a request:
+
+```sh
+sleep 4 | nc 127.0.0.1 8080 &
+curl --noproxy '*' http://127.0.0.1:8080/health
+```
+
+Expect `ok` from `curl` without a wait for the silent client. The script waits
+for both tasks, then ends.
+
+- `take` gives the socket to the task. The task closes it.
+- `reply` handles its own error. One failed client does not stop the other.
+- Create the controller in the task. Do not share a value that a handler changes.
+- This program accepts two clients. A server that accepts clients without a
+  limit also needs a limit on active tasks.
+
+Read [Do two things at the same time](async.md) for the task rules.
+
 ## Protocol limits
 
 This is a small HTTP/1.1 subset, not a production HTTP server.
-It handles one client at a time and one ASCII `GET` per connection.
+`main.pr` handles one client at a time. The router accepts one ASCII `GET` per
+connection.
 Use CRLF line endings, one `Host` header and no body, `Content-Length`
 or `Transfer-Encoding`. The router compares the request target exactly.
 It does not decode URLs, parse query strings or validate a host address.

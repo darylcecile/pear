@@ -1,0 +1,30 @@
+module service
+import router as http
+import std.net as net
+
+@http.controller
+class StatusController {
+  @http.get("/health")
+  fn health() -> String {
+    "ok\n"
+  }
+
+  @http.get("/ready")
+  fn ready() -> String {
+    "ready\n"
+  }
+}
+
+// Reply once. Then wait until the client closes, so the client frees the port.
+export fn reply(take peer: net.Socket) {
+  let app = StatusController()
+  match app.handle(mut peer) {
+    Ok(_) => {
+      match net.tcp_receive(mut peer, 1) {
+        Ok(_) => {}
+        Err(_) => {}
+      }
+    }
+    Err(_) => {}
+  }
+}

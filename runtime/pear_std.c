@@ -485,7 +485,7 @@ static PearValue *stdout_writer_call(PearContext *c, const char *op, size_t coun
     if (writing && !require(c, args[1], PEAR_BYTES)) return NULL;
 
     Shared *shared = c->shared;
-    mutex_lock(&shared->mutex);
+    mutex_lock(&shared->output_mutex);
     if (writing) {
         const char *data = args[1]->as.text.bytes;
         size_t remaining = args[1]->as.text.size;
@@ -498,17 +498,17 @@ static PearValue *stdout_writer_call(PearContext *c, const char *op, size_t coun
             remaining -= chunk;
             if (writer->size == writer->capacity && !stdout_writer_flush_locked(c, writer)) {
                 int code = errno;
-                mutex_unlock(&shared->mutex);
+                mutex_unlock(&shared->output_mutex);
                 return error_result(c, type, code ? strerror(code) : "stdout write failed");
             }
         }
-        mutex_unlock(&shared->mutex);
+        mutex_unlock(&shared->output_mutex);
         return primitive_result(c, 1, pear_unit());
     }
 
     int success = stdout_writer_flush_locked(c, writer);
     int code = errno;
-    mutex_unlock(&shared->mutex);
+    mutex_unlock(&shared->output_mutex);
     if (!success) return error_result(c, type, code ? strerror(code) : "stdout write failed");
     if (!strcmp(op, "finish")) writer->finished = 1;
     else if (strcmp(op, "flush")) return error_result(c, type, "unknown stdout writer operation");
@@ -520,10 +520,7 @@ static PearValue *stdout_writer_call(PearContext *c, const char *op, size_t coun
 static int native_files(PearContext *c) {
     for (PearProviderScope *scope = c->providers; scope; scope = scope->previous)
         if (!strcmp(scope->effect, "std.files.Files")) return 0;
-    mutex_lock(&c->shared->mutex);
-    int recording = c->shared->recording != NULL;
-    mutex_unlock(&c->shared->mutex);
-    return !recording;
+    return !atomic_load(&c->shared->recording_active);
 }
 static PearValue *stream_open(PearContext *c, const char *op, const char *type, const PearValue *name) {
     const char *path = c_string(c, name);
