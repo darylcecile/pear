@@ -2086,22 +2086,8 @@ static PearValue *json_made(Json *j, PearValue *v) {
     if (!v) pear_fail(j->context, "out of memory");
     return v;
 }
-static PearValue *json_string(Json *j) {
-    if (j->p == j->end || *j->p++ != '"') { j->invalid = 1; return NULL; }
-    /* Text without escapes is copied in one step. */
-    const char *close = j->p;
-    while (close < j->end && *close != '"' && *close != '\\' && (unsigned char)*close >= 0x20) ++close;
-    if (close < j->end && *close == '"') {
-        size_t n = (size_t)(close - j->p), scalars;
-        const char *text = j->p;
-        j->p = close + 1;
-        if (utf8_count(text, n, &scalars)) return json_made(j, text_copy(PEAR_STRING, text, n, scalars));
-        j->invalid = 1; return NULL;
-    }
-    /* Escapes never decode to more bytes than they use. */
-    while (close < j->end && *close != '"') close += *close == '\\' && j->end - close > 1 ? 2 : 1;
-    char *text = allocate(j->context, (size_t)(close - j->p) + 1, 1);
-    if (!text) { j->invalid = 1; return NULL; }
+/* Start after the opening quote. Escapes never expand beyond their source length. */
+static size_t json_decode_string(Json *j, char *text) {
     size_t n = 0;
     int closed = 0;
     while (j->p < j->end && !j->invalid) {
@@ -2132,10 +2118,28 @@ static PearValue *json_string(Json *j) {
             default: j->invalid = 1; break;
         }
     }
-    size_t scalars;
-    PearValue *v = closed && !j->invalid ? pear_string(text, n) : NULL;
+    if (!closed) j->invalid = 1;
+    return n;
+}
+static PearValue *json_string(Json *j) {
+    if (j->p == j->end || *j->p++ != '"') { j->invalid = 1; return NULL; }
+    /* Text without escapes is copied in one step. */
+    const char *close = j->p;
+    while (close < j->end && *close != '"' && *close != '\\' && (unsigned char)*close >= 0x20) ++close;
+    if (close < j->end && *close == '"') {
+        size_t n = (size_t)(close - j->p), scalars;
+        const char *text = j->p;
+        j->p = close + 1;
+        if (utf8_count(text, n, &scalars)) return json_made(j, text_copy(PEAR_STRING, text, n, scalars));
+        j->invalid = 1; return NULL;
+    }
+    while (close < j->end && *close != '"') close += *close == '\\' && j->end - close > 1 ? 2 : 1;
+    char *text = allocate(j->context, (size_t)(close - j->p) + 1, 1);
+    if (!text) { j->invalid = 1; return NULL; }
+    size_t n = json_decode_string(j, text), scalars;
+    PearValue *v = !j->invalid ? pear_string(text, n) : NULL;
     if (!v) {
-        if (closed && !j->invalid && utf8_count(text, n, &scalars)) pear_fail(j->context, "out of memory");
+        if (!j->invalid && utf8_count(text, n, &scalars)) pear_fail(j->context, "out of memory");
         j->invalid = 1;
     }
     free(text); return v;

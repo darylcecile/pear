@@ -213,6 +213,10 @@ pub fn primitive_target(name: &str) -> Option<&'static str> {
         "json.doc_parse",
         "json.doc_options",
         "json.doc_select",
+        "json.doc_paths",
+        "json.doc_minify",
+        "json.doc_write",
+        "json.doc_write_string",
         "json.doc_next",
         "json.doc_root",
         "json.doc_field",
@@ -554,6 +558,39 @@ pub fn signatures() -> BTreeMap<String, FunctionType> {
         String,
         json_error,
     );
+    add(
+        "std.json.doc_paths",
+        vec![
+            ("text", String, Ref),
+            ("paths", list(list(String)), Ref),
+            ("depth", Nat, Ref),
+            ("duplicates", String, Ref),
+        ],
+        list(String),
+        json_error,
+    );
+    add(
+        "std.json.doc_minify",
+        vec![
+            ("text", String, Ref),
+            ("depth", Nat, Ref),
+            ("duplicates", String, Ref),
+        ],
+        String,
+        json_error,
+    );
+    for name in ["doc_write", "doc_write_string"] {
+        add(
+            &format!("std.json.{name}"),
+            vec![
+                ("output", Type::named("std.builder.Builder"), Mut),
+                ("document", document.clone(), Ref),
+                ("cursor", cursor.clone(), Ref),
+            ],
+            Unit,
+            json_error,
+        );
+    }
     add(
         "std.json.parser_options",
         vec![("depth", Nat, Ref), ("duplicates", String, Ref)],

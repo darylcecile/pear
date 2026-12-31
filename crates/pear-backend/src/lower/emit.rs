@@ -66,6 +66,8 @@ fn direct_primitive(name: &str) -> Option<(&'static str, &'static str)> {
         "json.doc_string" => ("pear_json_lookup", "PEAR_JSON_STRING"),
         "json.doc_int" => ("pear_json_lookup", "PEAR_JSON_INT"),
         "json.doc_float" => ("pear_json_lookup", "PEAR_JSON_FLOAT"),
+        "json.doc_write" => ("pear_json_lookup", "PEAR_JSON_WRITE"),
+        "json.doc_write_string" => ("pear_json_lookup", "PEAR_JSON_WRITE_STRING"),
         "builder.create" => ("pear_builder_op", "PEAR_BUILDER_CREATE"),
         "builder.append" => ("pear_builder_op", "PEAR_BUILDER_APPEND"),
         "builder.append_bytes" => ("pear_builder_op", "PEAR_BUILDER_APPEND_BYTES"),
@@ -93,6 +95,9 @@ fn fresh_result(name: &str) -> bool {
         || matches!(
             name,
             "pear.runtime.json.parse"
+                | "pear.runtime.json.doc_paths"
+                | "pear.runtime.json.doc_minify"
+                | "pear.runtime.json.doc_select"
                 | "pear.runtime.json.stringify"
                 | "pear.runtime.json.from_float"
                 | "pear.runtime.json.field"

@@ -589,7 +589,7 @@ fn opcode(op: &str) -> Result<Arg> {
     for (prefix, names) in [
         (
             "PEAR_JSON_",
-            "FIELD ITEM ROOT NEXT KIND EMIT NUMBER BOOL STRING INT FLOAT",
+            "FIELD ITEM ROOT NEXT KIND EMIT NUMBER BOOL STRING INT FLOAT WRITE WRITE_STRING",
         ),
         (
             "PEAR_BUILDER_",

@@ -218,6 +218,38 @@ static PearValue *builder_call(PearContext *c, const char *op, size_t count, Pea
     if (!strcmp(op, "drain_bytes")) return pear_builder_op(c, PEAR_BUILDER_DRAIN_BYTES, count, args);
     pear_fail(c, "unknown Builder operation"); return NULL;
 }
+static int builder_reserve(PearContext *c, Builder *buffer, size_t size) {
+    if (buffer->size == SIZE_MAX || size > SIZE_MAX - buffer->size - 1) {
+        pear_fail(c, "buffer too large");
+        return 0;
+    }
+    size_t needed = buffer->size + size;
+    if (needed <= buffer->capacity) return 1;
+    size_t capacity = buffer->capacity ? buffer->capacity : 64;
+    while (capacity < needed) {
+        if (capacity > SIZE_MAX / 2) { capacity = needed; break; }
+        capacity *= 2;
+    }
+    if (capacity > SIZE_MAX - sizeof(Text) - 1) { pear_fail(c, "buffer too large"); return 0; }
+    Text *storage = malloc(sizeof(Text) + capacity + 1);
+    if (!storage) { pear_fail(c, "out of memory"); return 0; }
+    atomic_init(&storage->references, 1);
+    atomic_init(&storage->characters, NULL);
+    if (buffer->storage) {
+        memcpy(storage->bytes, buffer->storage->bytes, buffer->size + 1);
+        free(buffer->storage);
+    } else storage->bytes[0] = 0;
+    buffer->storage = storage;
+    buffer->capacity = capacity;
+    return 1;
+}
+static int builder_append(PearContext *c, Builder *buffer, const char *bytes, size_t size) {
+    if (!builder_reserve(c, buffer, size)) return 0;
+    if (size) memcpy(buffer->storage->bytes + buffer->size, bytes, size);
+    buffer->size += size;
+    if (buffer->storage) buffer->storage->bytes[buffer->size] = 0;
+    return 1;
+}
 PearValue *pear_builder_op(PearContext *c, PearBuilderOp op, size_t count, PearValue *const *args) {
     if (!pear_ready(c)) return NULL;
     if (op == PEAR_BUILDER_CREATE) {
@@ -235,33 +267,7 @@ PearValue *pear_builder_op(PearContext *c, PearBuilderOp op, size_t count, PearV
     Builder *buffer = resource->state;
     if (append) {
         if (!mutable(c, args[0]) || !require(c, args[1], text ? PEAR_STRING : PEAR_BYTES)) return NULL;
-        size_t size = args[1]->as.text.size;
-        if (buffer->size == SIZE_MAX || size > SIZE_MAX - buffer->size - 1) {
-            pear_fail(c, "buffer too large");
-            return NULL;
-        }
-        size_t needed = buffer->size + size;
-        if (needed > buffer->capacity) {
-            size_t capacity = buffer->capacity ? buffer->capacity : 64;
-            while (capacity < needed) {
-                if (capacity > SIZE_MAX / 2) { capacity = needed; break; }
-                capacity *= 2;
-            }
-            if (capacity > SIZE_MAX - sizeof(Text) - 1) { pear_fail(c, "buffer too large"); return NULL; }
-            Text *storage = malloc(sizeof(Text) + capacity + 1);
-            if (!storage) { pear_fail(c, "out of memory"); return NULL; }
-            atomic_init(&storage->references, 1);
-            atomic_init(&storage->characters, NULL);
-            if (buffer->storage) {
-                memcpy(storage->bytes, buffer->storage->bytes, buffer->size + 1);
-                free(buffer->storage);
-            } else storage->bytes[0] = 0;
-            buffer->storage = storage;
-            buffer->capacity = capacity;
-        }
-        if (size) memcpy(buffer->storage->bytes + buffer->size, args[1]->as.text.bytes, size);
-        buffer->size = needed;
-        if (buffer->storage) buffer->storage->bytes[buffer->size] = 0;
+        if (!builder_append(c, buffer, args[1]->as.text.bytes, args[1]->as.text.size)) return NULL;
         return primitive_value(c, pear_unit());
     }
     if (op == PEAR_BUILDER_TO_BYTES)

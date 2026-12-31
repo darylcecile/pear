@@ -76,6 +76,9 @@ pointer. Batch workers read a `List[Bytes]` only until the synchronous call
 joins the batch; they cannot capture owners or access globals. This is a
 separate contract from `spawn`. See `examples/price_pipeline.pr` for the
 native JSON-lines journey and `docs/performance.md` for expected output.
+For [JSON scans and writes](../decisions/json-scans.md), check nested duplicate
+keys, skipped input and stale writes in `json_documents`. Compare native
+measurements with the [JSON scan driver](../../benchmarks/README.md#json-scans).
 
 `stdlib/std/*.pr` owns the public module declarations and function bodies.
 `stdlib/prelude.pr` owns the public String prototype methods.

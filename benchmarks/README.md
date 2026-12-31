@@ -1,5 +1,17 @@
 # Benchmark measurements
 
+## JSON scans
+
+Run `node benchmarks/json_scan.mjs /path/to/baseline/pear target/debug/pear`
+from the project root. Use a baseline installation with its own runtime.
+Both compilers produce native `-O 3` programs. The driver checks every output
+byte on 10,000 JSON lines and reverses run order between trials. It records
+ten process times after warmup in `.groundwork/tmp/json-scan/results.json`.
+Compare cursor reads with direct writes and path selection at each match rate.
+The compaction comparison uses numbers and escapes that both APIs emit alike.
+
+## Compiler measurements
+
 Build the CLI first:
 
 ```sh
