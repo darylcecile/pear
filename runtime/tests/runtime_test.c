@@ -2565,6 +2565,16 @@ static void json_documents(void) {
     text(ok(B("std.json.doc_emit", doc, fresh)), "{\"a\":[2.50e+2,\"\\u00e9\"],\"b\":true}");
     err(B("std.json.doc_parse", S("{\"a\":1,\"\\u0061\":2}")));
     err(B("std.json.doc_parse", S("[1,]")));
+    err(B("std.json.doc_parse", S("[1 2]")));
+    err(B("std.json.doc_parse", S("[1, [2, 3} ]")));
+    PearValue *arrays = O(pear_result_take(c, B("std.json.doc_parse", S("[ [1, 2] \t,\n [], {\"x\":3} ]"))));
+    PearValue *first_array = O(pear_result_take(c, B("std.json.doc_item", arrays, B("std.json.doc_root", arrays), N(0))));
+    PearValue *second_array = O(pear_result_take(c, B("std.json.doc_next", arrays, first_array)));
+    PearValue *last_object = O(pear_result_take(c, B("std.json.doc_next", arrays, second_array)));
+    text(ok(B("std.json.doc_emit", arrays, first_array)), "[1, 2]");
+    text(ok(B("std.json.doc_emit", arrays, second_array)), "[]");
+    text(ok(B("std.json.doc_emit", arrays, last_object)), "{\"x\":3}");
+    err(B("std.json.doc_next", arrays, last_object));
     PearValue *payload = S("{\"a\":-0,\"other\":[{},null,false],\"\\u0061\": 2.50}");
     text(ok(B("std.json.doc_select", payload, S("a"), N(3), S("last"))), "2.50");
     text(ok(B("std.json.doc_select", payload, S("a"), N(3), S("first"))), "-0");

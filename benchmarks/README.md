@@ -9,6 +9,35 @@ byte on 10,000 JSON lines and reverses run order between trials. It records
 ten process times after warmup in `.groundwork/tmp/json-scan/results.json`.
 Compare cursor reads with direct writes and path selection at each match rate.
 The compaction comparison uses numbers and escapes that both APIs emit alike.
+The validation controls include 64 and 256 numbers, mixed values with
+whitespace, and nested arrays. Pass an optional third compiler with its own
+runtime to interleave the previous implementation with both builds.
+
+### Array validation comparison
+
+The shared object and array loop in `8e8f90d` added per-element work even
+when a document did not need path matching or minification. The revised
+document loop links array children directly and still calls the same value
+validator. These are local Linux x86-64 process medians in milliseconds, not
+budgets or end-to-end pear-jq measurements. Each column used LLVM 20, `-O 3`,
+one pinned CPU, and 30 measured samples (three runs of the driver). The base
+and draft used their own runtime sources. All outputs matched.
+
+| 10,000 rows | Main `ab2682e` | Draft `8e8f90d` | Revised |
+| --- | ---: | ---: | ---: |
+| Validate 64 numbers | 43.11 | 46.10 | 42.53 |
+| Validate 256 numbers | 105.80 | 116.24 | 100.55 |
+| Validate spaced mixed array | 26.42 | 26.19 | 25.67 |
+| Validate nested array | 31.89 | 33.10 | 32.21 |
+| Validate object | 40.90 | 42.02 | 41.38 |
+| Project 0% / 40% / 100% | 37.37 / 57.60 / 83.50 | 31.04 / 38.48 / 47.54 | 31.37 / 38.45 / 46.80 |
+| Decode plain / escaped string | 49.45 / 69.38 | 41.54 / 59.53 | 41.50 / 59.57 |
+| Compact | 58.11 | 26.73 | 26.67 |
+
+Projection compares main's cursor reads with `select_paths`. Decoding compares
+`string_at` plus append with `write_string_at`. Compaction compares `parse`
+and `stringify` with `minify`. Validation uses `document` and `kind_at` in all
+three builds. The small increases for nested arrays and objects remain visible.
 
 ## Compiler measurements
 

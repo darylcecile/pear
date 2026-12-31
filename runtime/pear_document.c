@@ -71,14 +71,17 @@ static int document_identity(uint64_t *id) {
     }
     return 0;
 }
-static void document_space(DocumentScan *s) {
+static void document_skip_space(DocumentScan *s) {
     const char *text = s->document->text;
-    size_t start = s->pos;
     while (s->pos < s->size && (text[s->pos] == ' ' || text[s->pos] == '\t' ||
            text[s->pos] == '\r' || text[s->pos] == '\n')) ++s->pos;
+}
+static void document_space(DocumentScan *s) {
+    size_t start = s->pos;
+    document_skip_space(s);
     if (s->compact && (start != s->pos || s->pos == s->size)) {
         size_t length = start - s->copied;
-        memcpy(s->compact->as.text.bytes + s->written, text + s->copied, length);
+        memcpy(s->compact->as.text.bytes + s->written, s->document->text + s->copied, length);
         s->written += length;
         s->copied = s->pos;
     }
@@ -149,9 +152,16 @@ static int document_string(DocumentScan *s, DocumentKey *key, int owned) {
             ++s->pos;
         } else if (ch == '"') {
             size_t size = s->pos - start - 2, scalars;
-            if (!escaped && !owned && (!key || size < UINT32_MAX)) {
-                if (!utf8_count(text + start + 1, size, &scalars)) return 0;
-                if (key) *key = (DocumentKey){text + start + 1, size, NULL};
+            if (!escaped) {
+                const char *bytes = text + start + 1;
+                if (!utf8_count(bytes, size, &scalars)) return 0;
+                if (!key) return 1;
+                PearValue *owner = NULL;
+                if (owned || size >= UINT32_MAX) {
+                    owner = primitive_value(s->context, text_copy(PEAR_STRING, bytes, size, scalars));
+                    if (!owner) return 0;
+                }
+                *key = (DocumentKey){bytes, size, owner};
                 return 1;
             }
             Json json = {s->context, text + start, text + s->pos, 0, 0};
@@ -195,15 +205,37 @@ static void document_leave(DocumentScan *s, unsigned depth, size_t start) {
     }
 }
 static int document_value(DocumentScan *s, unsigned depth, size_t *out);
+static void document_link(Document *d, size_t parent, size_t *last, size_t child) {
+    if (*last == SIZE_MAX) d->nodes[parent].first = child;
+    else d->nodes[*last].next = child;
+    *last = child;
+}
+/* Full arrays only link nodes. Keep key and projection state out of this loop. */
+static int document_array(DocumentScan *s, unsigned depth, size_t node) {
+    Document *d = s->document;
+    size_t last = SIZE_MAX;
+    while (s->pos < s->size) {
+        size_t child;
+        if (!document_value(s, depth + 1, &child)) return 0;
+        document_link(d, node, &last, child);
+        document_skip_space(s);
+        if (s->pos == s->size) return 0;
+        if (d->text[s->pos] == ']') { ++s->pos; return 1; }
+        if (d->text[s->pos++] != ',') return 0;
+        document_skip_space(s);
+    }
+    return 0;
+}
 static int document_children(DocumentScan *s, unsigned depth, size_t node, int map) {
     Document *d = s->document;
     char close = map ? '}' : ']';
-    size_t last = SIZE_MAX, index = 0;
-    int scan_only = s->paths || s->compact;
-    int match = document_has_paths(s, depth, map);
     ++s->pos;
     document_space(s);
     if (s->pos < s->size && d->text[s->pos] == close) { ++s->pos; return 1; }
+    int scan_only = s->paths || s->compact;
+    if (!map && !scan_only) return document_array(s, depth, node);
+    size_t last = SIZE_MAX, index = 0;
+    int match = document_has_paths(s, depth, map);
     PearValue *seen = NULL;
     DocumentKey key = {0};
     if (map && d->options.duplicates == DOC_REJECT) {
@@ -222,30 +254,27 @@ static int document_children(DocumentScan *s, unsigned depth, size_t node, int m
             document_space(s);
             if (s->pos == s->size || d->text[s->pos++] != ':') break;
             document_space(s);
-        }
-        size_t child, start = s->pos;
-        if (match && map) document_enter(s, depth, key);
-        else if (match) {
+            if (match) document_enter(s, depth, key);
+        } else if (match) {
             char digits[3 * sizeof(size_t) + 1];
             size_t length = (size_t)snprintf(digits, sizeof(digits), "%zu", index++);
             document_enter(s, depth, (DocumentKey){digits, length, NULL});
         }
+        size_t child, start = s->pos;
         if (!document_value(s, depth + 1, &child)) break;
         if (scan_only) {
             if (match) document_leave(s, depth, start);
             pear_drop(s->context, key.owner);
         } else {
             if (key.owner) d->nodes[child].key.owner = key.owner;
-            else if (map) {
+            else {
                 /* Include the closing quote so an empty key also has nonzero length. */
                 d->nodes[child].key.plain = key.bytes;
                 d->nodes[child].plain_length = (uint32_t)key.size + 1;
             }
-            if (last == SIZE_MAX) d->nodes[node].first = child;
-            else d->nodes[last].next = child;
-            last = child;
+            document_link(d, node, &last, child);
         }
-        if (map) key = (DocumentKey){0};
+        key = (DocumentKey){0};
         document_space(s);
         if (s->pos == s->size) break;
         if (d->text[s->pos] == close) { ++s->pos; complete = 1; break; }
