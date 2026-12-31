@@ -700,6 +700,33 @@ the same defaults. It validates the entire input without copying the source
 or building a node table. Validation still needs temporary storage for
 decoded strings and, under `"reject"`, the keys of open objects.
 
+`select_paths(text, paths, depth, duplicates)` accepts `List[List[String]]`.
+It validates one complete input in one scan, including unselected values.
+It returns owned JSON tokens in path order. An empty path selects the root.
+Each component is a literal decoded object key or, in an array, a zero-based
+decimal index (`"0"`, `"1"`, ... without leading zeros). Missing members
+and paths through scalars return an empty String, distinct from `"null"` and
+the JSON token `""`. Duplicate policy applies at every level. With `"last"`,
+a later parent replaces the earlier parent even if it lacks a requested child.
+Use this for a small set of paths. The scanner compares active members against
+the requested paths and copies all selected tokens, even if you later discard them.
+
+```pear
+let parts = try json.select_paths(line, [["id"], ["items", "0", "name"]], 128, "last")
+```
+
+`write_at(mut output, document, cursor)` appends the original JSON token to
+a `std.builder.Builder`. `write_string_at(mut output, document, cursor)`
+appends the decoded contents of a JSON string without quotes. Both return
+`Unit` and can fail with `JsonError`. They check the cursor before writing.
+The builder owns the appended bytes even after document replacement or drop.
+
+`minify(text, depth, duplicates)` validates the entire input and returns
+an owned String without JSON whitespace outside strings. It preserves number
+spelling, escapes, key order, and all occurrences of permitted duplicate keys.
+It does not normalize values as `parse` followed by `stringify` can.
+The depth and duplicate options have the same defaults as `document_with`.
+
 `replace_at(mut document, cursor, text)` validates the replacement and the
 resulting document before changing the owner. Every successful replacement
 invalidates **all** earlier cursors; obtain a new root. Failure leaves the

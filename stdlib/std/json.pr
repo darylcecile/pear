@@ -1,5 +1,6 @@
 module std.json
 #runtime.bindings.json
+import std.builder.{Builder}
 
 export class JsonError {
   construct(message: String) {}
@@ -49,6 +50,12 @@ export fn document_with(text: String, depth: Nat = 128, duplicates: String = "re
 export fn select_field(text: String, name: String, depth: Nat = 128, duplicates: String = "reject") -> String fails JsonError {
   try runtime.doc_select(text, name, depth, duplicates)
 }
+export fn select_paths(text: String, paths: List[List[String]], depth: Nat = 128, duplicates: String = "reject") -> List[String] fails JsonError {
+  try runtime.doc_paths(text, paths, depth, duplicates)
+}
+export fn minify(text: String, depth: Nat = 128, duplicates: String = "reject") -> String fails JsonError {
+  try runtime.doc_minify(text, depth, duplicates)
+}
 export fn root(document: Document) -> Cursor { runtime.doc_root(document) }
 export fn field_at(document: Document, cursor: Cursor, name: String) -> Cursor fails JsonError {
   try runtime.doc_field(document, cursor, name)
@@ -64,6 +71,12 @@ export fn kind_at(document: Document, cursor: Cursor) -> String fails JsonError 
 }
 export fn emit_at(document: Document, cursor: Cursor) -> String fails JsonError {
   try runtime.doc_emit(document, cursor)
+}
+export fn write_at(mut output: Builder, document: Document, cursor: Cursor) fails JsonError {
+  try runtime.doc_write(mut output, document, cursor)
+}
+export fn write_string_at(mut output: Builder, document: Document, cursor: Cursor) fails JsonError {
+  try runtime.doc_write_string(mut output, document, cursor)
 }
 export fn number_text_at(document: Document, cursor: Cursor) -> String fails JsonError {
   try runtime.doc_number(document, cursor)

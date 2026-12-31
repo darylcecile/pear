@@ -1030,6 +1030,7 @@ fn json_documents_keep_owned_cursors_and_number_text() {
     let result = checked(
         r#"
 import std.json as json
+import std.builder as builder
 effect Position {
   fn locate(doc: json.Document) -> json.Cursor
 }
@@ -1064,6 +1065,16 @@ let duplicate = "{\"x\":-0,\"\\u0078\":2.50}"
 let first = try json.document_with(duplicate, 2, "first")
 log(try json.number_text_at(first, try json.field_at(first, json.root(first), "x")))
 log(try json.select_field(duplicate, "x", 2, "last"))
+let source = "{\"a\":{\"b\":-0},\"\\u0061\":{\"b\":1.00e+9,\"s\":\"p\\u0065 ar\"}}"
+let parts = try json.select_paths(source, [["a","s"],["a","b"]], 3, "last")
+log(parts[0])
+log(parts[1])
+log(try json.minify(" [ -0, \" a b \", 1.00e+9 ] "))
+let selected = try json.document(parts[0])
+var output = builder.create()
+try json.write_at(mut output, selected, json.root(selected))
+try json.write_string_at(mut output, selected, json.root(selected))
+log(try builder.to_text(output))
 var limited = try json.parser_with(1)
 match json.feed(mut limited, "[0]".bytes(), true) { Ok(n) => log(n); Err(error) => log("too deep") }
 "#,
@@ -1076,7 +1087,8 @@ match json.feed(mut limited, "[0]".bytes(), true) { Ok(n) => log(n); Err(error) 
         "map\n123456789012345678901234567890\n\
          JSON member not found\nJSON member not found\nJSON cursor has wrong kind\n\
          invalid or stale JSON cursor\nstale\n{\"a\":[2.50]}\n2\nneed_more\n3\n\
-         invalid or stale JSON cursor\n[1,2]\n2\n-0\n2.50\ntoo deep\n"
+         invalid or stale JSON cursor\n[1,2]\n2\n-0\n2.50\n\
+         \"p\\u0065 ar\"\n1.00e+9\n[-0,\" a b \",1.00e+9]\n\"p\\u0065 ar\"pe ar\ntoo deep\n"
     );
     assert_eq!(compiled(&result, &directory, Target::Native), jit.stdout);
     assert_eq!(compiled(&result, &directory, Target::Wasm), jit.stdout);

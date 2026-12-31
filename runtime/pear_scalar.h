@@ -71,7 +71,8 @@ int pear_ready(PearContext *context);
  * call returns an owned value, including both arms of fallible operations. */
 typedef enum PearJsonLookup {
     PEAR_JSON_FIELD, PEAR_JSON_ITEM, PEAR_JSON_ROOT, PEAR_JSON_NEXT, PEAR_JSON_KIND,
-    PEAR_JSON_EMIT, PEAR_JSON_NUMBER, PEAR_JSON_BOOL, PEAR_JSON_STRING, PEAR_JSON_INT, PEAR_JSON_FLOAT
+    PEAR_JSON_EMIT, PEAR_JSON_NUMBER, PEAR_JSON_BOOL, PEAR_JSON_STRING, PEAR_JSON_INT, PEAR_JSON_FLOAT,
+    PEAR_JSON_WRITE, PEAR_JSON_WRITE_STRING
 } PearJsonLookup;
 PearValue *pear_json_lookup(PearContext *context, PearJsonLookup operation,
                             size_t count, PearValue *const *args);
