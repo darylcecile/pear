@@ -77,9 +77,19 @@ run_build cargo build --locked -j3 -p pear-ui-host -p pear-scheduler
 build_tests() {
   local binary=$1
   shift
-  run_build "$cc" "${common[@]}" -DPEAR_UI -DPEAR_UI_RUNTIME_TEST -DPEAR_ASYNC "$@" \
+  local compiler=$cc scheduler="$host/libpear_scheduler.a"
+  if [[ $binary == thread-sanitized && -n ${PEAR_TSAN_CLANG:-} ]]; then
+    # TSan needs to see the Rust scheduler's synchronization as well as C accesses.
+    local triple
+    triple=$(rustc -vV | sed -n 's/^host: //p')
+    run_build env RUSTFLAGS="-Zsanitizer=thread -Zexternal-clangrt" \
+      cargo build --locked -Zbuild-std --target "$triple" --target-dir "$cache/tsan" -p pear-scheduler
+    compiler=$PEAR_TSAN_CLANG
+    scheduler="$cache/tsan/$triple/debug/libpear_scheduler.a"
+  fi
+  run_build "$compiler" "${common[@]}" -DPEAR_UI -DPEAR_UI_RUNTIME_TEST -DPEAR_ASYNC "$@" \
     "$root/runtime/tests/runtime_test.c" "$root/runtime/ui/tests/ownership.c" \
-    -o "$cache/$binary" "$host/$library" "$host/libpear_scheduler.a" -Wl,-rpath,"$host" "${libraries[@]}"
+    -o "$cache/$binary" "$host/$library" "$scheduler" -Wl,-rpath,"$host" "${libraries[@]}"
 }
 run_tests() (
   cd "$cache"
