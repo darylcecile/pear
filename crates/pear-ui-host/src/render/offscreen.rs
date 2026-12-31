@@ -22,7 +22,7 @@ impl Gpu {
             Some(o) => o,
             None => self.offscreen_target(width, height)?,
         };
-        self.prepare(scene, width, height, false)?;
+        self.prepare(scene, width, height, FORMAT)?;
         let mut encoder = self.record(&o.view, FORMAT, scene.background);
         encoder.copy_texture_to_buffer(
             o.texture.as_image_copy(),

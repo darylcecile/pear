@@ -758,10 +758,36 @@ static PearValue *ui_paint(PearContext *c, PearUiOp op, PearValue *const *a) {
     if (!w || !id || w->painter != id || w->pass != PEAR_UI_BUILD)
         return ui_fail(c, "stale or foreign UI painter");
     if (w->paints >= UI_MAX_PAINT) return ui_fail(c, "too many Canvas commands");
-    PearUiPaint p = {.x = ui_dimension(c, a[1], -1000000, 1000000),
-                     .y = ui_dimension(c, a[2], -1000000, 1000000)};
+    int offset = op == PEAR_UI_OP_gpu_draw || op == PEAR_UI_OP_paint_vector;
+    PearUiPaint p = {.x = ui_dimension(c, a[1 + offset], -1000000, 1000000),
+                     .y = ui_dimension(c, a[2 + offset], -1000000, 1000000)};
     PearUiText text = {0};
-    if (op == PEAR_UI_OP_paint_text) {
+    if (op == PEAR_UI_OP_paint_vector) {
+        uint64_t kind = pear_as_nat(c, a[1]);
+        if (kind < PEAR_UI_BEGIN_PATH || kind > PEAR_UI_GRADIENT_END || kind == PEAR_UI_IMAGE)
+            return ui_fail(c, "invalid Canvas vector command");
+        p.kind = (PearUiPaintKind)kind;
+        p.w = ui_dimension(c, a[4], -1000000, 1000000);
+        p.h = ui_dimension(c, a[5], -1000000, 1000000);
+        p.radius = ui_dimension(c, a[6], -1000000, 1000000);
+        p.stroke = ui_dimension(c, a[7], -1000000, 1000000);
+        p.color = ui_color_code(c, a[8]);
+    } else if (op == PEAR_UI_OP_paint_image) {
+        p.kind = PEAR_UI_IMAGE;
+        p.w = ui_dimension(c, a[3], 0, 1000000);
+        p.h = ui_dimension(c, a[4], 0, 1000000);
+        p.radius = ui_dimension(c, a[5], 1, UI_MAX_TEXT / 4);
+        p.stroke = ui_dimension(c, a[6], 1, UI_MAX_TEXT / 4);
+        if (!require(c, a[7], PEAR_BYTES)) return NULL;
+        text = (PearUiText){a[7]->as.text.bytes, a[7]->as.text.size};
+    } else if (op == PEAR_UI_OP_gpu_draw) {
+        uint64_t kind = pear_as_nat(c, a[1]);
+        if (kind < PEAR_UI_GPU_VERTEX || kind > PEAR_UI_GPU_NATIVE) return ui_fail(c, "invalid GPU command");
+        p.kind = (PearUiPaintKind)kind;
+        p.w = ui_dimension(c, a[4], -1000000, 1000000);
+        p.h = ui_dimension(c, a[5], -1000000, 1000000);
+        text = ui_text(c, a[6]);
+    } else if (op == PEAR_UI_OP_paint_text) {
         p.kind = PEAR_UI_PAINT_TEXT;
         text = ui_text(c, a[3]);
         p.color = ui_color_code(c, a[4]);
@@ -782,7 +808,7 @@ static PearValue *ui_paint(PearContext *c, PearUiOp op, PearValue *const *a) {
         p.stroke = ui_dimension(c, a[rect ? 7 : 6], 0, 1000000);
     }
     if (pear_context_failed(c)) return NULL;
-    if (!p.color) return ui_fail(c, "Canvas needs a color");
+    if (!p.color && p.kind <= PEAR_UI_PAINT_TEXT) return ui_fail(c, "Canvas needs a color");
     if (w->paints == w->paint_capacity) {
         size_t cap = w->paint_capacity ? w->paint_capacity * 2 : 16;
         PearUiPaint *items = realloc(w->paint, cap * sizeof(*items));
@@ -876,6 +902,8 @@ static PearValue *ui_dispatch(PearContext *c, PearUiOp op, PearValue *const *a, 
     if (op == PEAR_UI_OP_rgb) return ui_rgb(c, a);
     if (op == PEAR_UI_OP_signal) return ui_signal(c, a[0]);
     if (op == PEAR_UI_OP_read_signal) return pear_clone(c, a[0]);
+    if (op == PEAR_UI_OP_gpu_draw || op == PEAR_UI_OP_paint_vector || op == PEAR_UI_OP_paint_image)
+        return ui_paint(c, op, a);
     if (op >= PEAR_UI_OP_rect && op <= PEAR_UI_OP_paint_text) return ui_paint(c, op, a);
     Resource *r = get_resource(c, a[0], RESOURCE_UI);
     if (!r) return NULL;

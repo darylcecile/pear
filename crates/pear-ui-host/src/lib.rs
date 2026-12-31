@@ -6,6 +6,7 @@ pub mod a11y;
 mod abi;
 #[forbid(unsafe_code)]
 pub mod model;
+pub mod native_gpu;
 pub mod render;
 #[forbid(unsafe_code)]
 pub mod scene;

@@ -72,11 +72,19 @@ static const PearValue *ui_test_node(const PearValue *tree, const PearValue *id)
 static void ui_test_paint_cover(PearValue *window, PearValue *style, PearValue *decorative, PearValue *zero) {
     PearValue *picture = UI(canvas, window, N(7), N(80), N(50), S("Book cover"), decorative, style);
     PearValue *ink = UI(rgb, N(30), N(60), N(120), N(255));
+    UI(gpu_draw, picture, N(21), N(1), zero, zero, N(1), S(""));
+    UI(gpu_draw, picture, N(23), zero, zero, zero, zero,
+       S("fn shade(uv: vec2f) -> vec4f { return frame.params; }"));
     UI(rect, picture, N(2), N(3), N(40), N(20), ink, N(3), zero);
     UI(circle, picture, N(50), N(10), N(4), ink, N(1));
     UI(line, picture, N(1), N(1), N(70), N(1), ink, N(1));
     UI(paint_text, picture, N(5), N(4), S("Pear"), ink, N(15));
     UI(paint_text, picture, N(5), N(22), S("Book"), ink, N(15));
+    UI(paint_vector, picture, N(PEAR_UI_MOVE_TO), N(55), N(32), zero, zero, zero, zero, zero);
+    UI(paint_vector, picture, N(PEAR_UI_CUBIC_TO), N(55), N(16), N(70), N(16), N(70), N(32), zero);
+    UI(paint_vector, picture, N(PEAR_UI_DRAW_PATH), zero, zero, zero, zero, zero, N(2), ink);
+    const uint8_t pixel[] = {255, 120, 0, 255};
+    UI(paint_image, picture, N(55), N(38), N(15), N(4), N(1), N(1), O(pear_bytes(pixel, sizeof(pixel))));
     UI(end_canvas, window, picture);
 }
 
@@ -322,6 +330,7 @@ static void ui_test_validation(void) {
     UI_ERROR(circle, "stale or foreign UI painter", N(123), zero, zero, N(1), color, zero);
     UI_ERROR(circle, "Canvas needs a color", painter, zero, zero, N(1), zero, zero);
     UI_ERROR(circle, "invalid UI color", painter, zero, zero, N(1), N(123), zero);
+    UI_ERROR(gpu_draw, "invalid GPU command", painter, N(25), zero, zero, zero, zero, S(""));
     UI(end_canvas, w, painter);
     CHECK(!ui_test_pass(w));
     CHECK(ui_test_pass(w));

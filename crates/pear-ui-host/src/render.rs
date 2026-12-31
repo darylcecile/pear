@@ -13,6 +13,7 @@ use winit::window::Window;
 
 mod atlas;
 mod batch;
+mod canvas;
 mod glyphs;
 mod offscreen;
 mod pipeline;
@@ -38,6 +39,7 @@ struct Gpu {
     queue: wgpu::Queue,
     surface: Option<Surface>,
     pipeline: Pipeline,
+    canvases: canvas::Canvases,
     frame: Frame,
     glyphs: Glyphs,
     offscreen: Option<Offscreen>,
@@ -158,6 +160,7 @@ impl Gpu {
         let max_texture = device.limits().max_texture_dimension_2d;
         let gpu = Self {
             pipeline: Pipeline::new(&device),
+            canvases: canvas::Canvases::new(&device),
             glyphs: Glyphs::new(&device, max_texture),
             instance,
             adapter,
@@ -197,12 +200,12 @@ impl Gpu {
         scene: &Scene,
         width: u32,
         height: u32,
-        linear_out: bool,
+        format: wgpu::TextureFormat,
     ) -> Result<(), String> {
         let globals = [
             (width as f32).to_bits(),
             (height as f32).to_bits(),
-            u32::from(linear_out),
+            u32::from(format.has_srgb_suffix()),
             0,
         ];
         if globals != self.frame.globals {
@@ -210,6 +213,7 @@ impl Gpu {
             self.frame.globals = globals;
         }
         if self.frame.matches(scene, width, height) {
+            self.canvases.refresh(&self.device, &self.queue, false)?;
             return Ok(());
         }
         self.frame.valid = false;
@@ -224,6 +228,14 @@ impl Gpu {
             &mut self.frame.instances,
         );
         self.upload(scene.items.len())?;
+        self.canvases.prepare(
+            &self.device,
+            &self.queue,
+            scene,
+            size,
+            format,
+            &self.frame.instances,
+        )?;
         self.frame.remember(scene, width, height);
         Ok(())
     }
@@ -284,7 +296,20 @@ impl Gpu {
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, self.pipeline.bind_group(), &[]);
             pass.set_vertex_buffer(0, buffer.slice(..u64::from(count) * Instance::SIZE));
-            pass.draw(0..4, 0..count);
+            let mut first = 0;
+            for canvas in &self.canvases.draws {
+                if first < canvas.at {
+                    pass.draw(0..4, first..canvas.at);
+                }
+                canvas.record(&mut pass);
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, self.pipeline.bind_group(), &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..u64::from(count) * Instance::SIZE));
+                first = canvas.at + 1;
+            }
+            if first < count {
+                pass.draw(0..4, first..count);
+            }
         }
         drop(pass);
         encoder

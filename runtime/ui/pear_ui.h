@@ -101,8 +101,20 @@ typedef struct {
     uint32_t pressed;
 } PearUiEvent;
 
-typedef enum { PEAR_UI_PAINT_RECT, PEAR_UI_PAINT_CIRCLE, PEAR_UI_PAINT_LINE, PEAR_UI_PAINT_TEXT } PearUiPaintKind;
-/* RECT: x y w h radius. CIRCLE: center x y, radius. LINE: from x y to w h. stroke 0 = fill. */
+typedef enum { PEAR_UI_PAINT_RECT, PEAR_UI_PAINT_CIRCLE, PEAR_UI_PAINT_LINE, PEAR_UI_PAINT_TEXT,
+    PEAR_UI_BEGIN_PATH, PEAR_UI_MOVE_TO, PEAR_UI_LINE_TO, PEAR_UI_QUAD_TO, PEAR_UI_CUBIC_TO,
+    PEAR_UI_CLOSE_PATH, PEAR_UI_DRAW_PATH, PEAR_UI_STATE, PEAR_UI_ROTATE, PEAR_UI_TRANSFORM,
+    PEAR_UI_CLIP, PEAR_UI_LINEAR, PEAR_UI_RADIAL, PEAR_UI_IMAGE, PEAR_UI_BLEND, PEAR_UI_GRADIENT_END,
+    PEAR_UI_GPU_VERTEX = 20, PEAR_UI_GPU_UNIFORM, PEAR_UI_GPU_TEXTURE,
+    PEAR_UI_GPU_SHADER, PEAR_UI_GPU_NATIVE } PearUiPaintKind;
+/* RECT: x y w h radius. CIRCLE: center x y, radius. LINE: from x y to w h. stroke 0 = fill.
+ * CURVES: control points then endpoint, in x y w h radius stroke. TRANSFORM: a b c d tx ty.
+ * STATE: x=0 save, x=1 restore. ROTATE: x degrees. BLEND: x mode. CLIP uses the current path.
+ * LINEAR: x y to w h. RADIAL: x y, w radius. GRADIENT_END supplies the second color and fills.
+ * IMAGE: destination x y w h; radius stroke are source width and height; text holds RGBA bytes.
+ * GPU_VERTEX: normalized x y and UV in w h. GPU_UNIFORM: four floats in x y w h.
+ * GPU_TEXTURE: x y dimensions and RGBA hex in text. GPU_SHADER/NATIVE: x animation flag,
+ * text is WGSL source or registered renderer name. Each draw consumes its inputs. */
 typedef struct {
     PearUiPaintKind kind;
     float x, y, w, h, radius, stroke, size;

@@ -137,8 +137,31 @@ export fn Slider(mut ui: Ui, site: Nat, mut value: Float, label: String, minimum
   runtime.slider(mut ui, site, mut value, label, minimum, maximum, step, style)
 }
 
+export class BlendMode { construct(code: Float) {} }
+export prototype source_over = BlendMode(0)
+export prototype multiply = BlendMode(1)
+export prototype screen = BlendMode(2)
+export prototype overlay = BlendMode(3)
+export prototype plus = BlendMode(4)
+export prototype erase = BlendMode(5)
+
 export class Painter {
   construct(id: Nat) {}
+  fn vertex(x: Float, y: Float, u: Float, v: Float) {
+    runtime.gpu_draw(id, 20, x, y, u, v, "")
+  }
+  fn uniform(x: Float, y: Float = 0.0, z: Float = 0.0, w: Float = 0.0) {
+    runtime.gpu_draw(id, 21, x, y, z, w, "")
+  }
+  fn texture(width: Float, height: Float, rgba: String) {
+    runtime.gpu_draw(id, 22, width, height, 0.0, 0.0, rgba)
+  }
+  fn shader(source: String, animated: Bool = false) {
+    runtime.gpu_draw(id, 23, if animated { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, source)
+  }
+  fn native_gpu(name: String, animated: Bool = false) {
+    runtime.gpu_draw(id, 24, if animated { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, name)
+  }
   fn rect(x: Float, y: Float, width: Float, height: Float, color: Color, radius: Float = 0.0, stroke: Float = 0.0) {
     runtime.rect(id, x, y, width, height, color.code, radius, stroke)
   }
@@ -151,6 +174,41 @@ export class Painter {
   fn text(x: Float, y: Float, value: String, color: Color, size: Float = 16.0) {
     runtime.paint_text(id, x, y, value, color.code, size)
   }
+  fn begin_path() { runtime.paint_vector(id, 4, 0, 0, 0, 0, 0, 0, 0) }
+  fn move_to(x: Float, y: Float) { runtime.paint_vector(id, 5, x, y, 0, 0, 0, 0, 0) }
+  fn line_to(x: Float, y: Float) { runtime.paint_vector(id, 6, x, y, 0, 0, 0, 0, 0) }
+  fn quad_to(cx: Float, cy: Float, x: Float, y: Float) {
+    runtime.paint_vector(id, 7, cx, cy, x, y, 0, 0, 0)
+  }
+  fn cubic_to(cx: Float, cy: Float, cx2: Float, cy2: Float, x: Float, y: Float) {
+    runtime.paint_vector(id, 8, cx, cy, cx2, cy2, x, y, 0)
+  }
+  fn close_path() { runtime.paint_vector(id, 9, 0, 0, 0, 0, 0, 0, 0) }
+  fn fill(color: Color) { runtime.paint_vector(id, 10, 0, 0, 0, 0, 0, 0, color.code) }
+  fn stroke(color: Color, width: Float = 1.0) {
+    runtime.paint_vector(id, 10, 0, 0, 0, 0, 0, width, color.code)
+  }
+  fn save() { runtime.paint_vector(id, 11, 0, 0, 0, 0, 0, 0, 0) }
+  fn restore() { runtime.paint_vector(id, 11, 1, 0, 0, 0, 0, 0, 0) }
+  fn rotate(degrees: Float) { runtime.paint_vector(id, 12, degrees, 0, 0, 0, 0, 0, 0) }
+  fn transform(a: Float, b: Float, c: Float, d: Float, tx: Float, ty: Float) {
+    runtime.paint_vector(id, 13, a, b, c, d, tx, ty, 0)
+  }
+  fn translate(x: Float, y: Float) { runtime.paint_vector(id, 13, 1, 0, 0, 1, x, y, 0) }
+  fn scale(x: Float, y: Float) { runtime.paint_vector(id, 13, x, 0, 0, y, 0, 0, 0) }
+  fn clip() { runtime.paint_vector(id, 14, 0, 0, 0, 0, 0, 0, 0) }
+  fn linear_gradient(x: Float, y: Float, x2: Float, y2: Float, first: Color, finish: Color) {
+    runtime.paint_vector(id, 15, x, y, x2, y2, 0, 0, first.code)
+    runtime.paint_vector(id, 19, 0, 0, 0, 0, 0, 0, finish.code)
+  }
+  fn radial_gradient(x: Float, y: Float, radius: Float, first: Color, finish: Color) {
+    runtime.paint_vector(id, 16, x, y, radius, 0, 0, 0, first.code)
+    runtime.paint_vector(id, 19, 0, 0, 0, 0, 0, 0, finish.code)
+  }
+  fn image(x: Float, y: Float, width: Float, height: Float, columns: Nat, rows: Nat, rgba: Bytes) {
+    runtime.paint_image(id, x, y, width, height, columns, rows, rgba)
+  }
+  fn blend(mode: BlendMode) { runtime.paint_vector(id, 18, mode.code, 0, 0, 0, 0, 0, 0) }
 }
 export fn begin_canvas(mut ui: Ui, site: Nat, width: Float, height: Float, label: String,
   decorative: Bool = false, style: Style = default_style) -> Nat {

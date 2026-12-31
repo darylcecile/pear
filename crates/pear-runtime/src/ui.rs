@@ -65,13 +65,16 @@ ui_operations!(
     screenshot,
     root_required,
     read_signal,
+    gpu_draw,
+    paint_vector,
+    paint_image,
 );
 
 pub(super) fn register(
     mut add: impl FnMut(&str, Vec<(&'static str, Type, Ownership)>, Type, Option<&'static str>),
 ) {
     use Ownership::{Mut, Ref, Take};
-    use Type::{Bool, Float, Nat, String, Unit};
+    use Type::{Bool, Bytes, Float, Nat, String, Unit};
     let generic = Type::Variable("T".into());
     let ui = Type::named("std.ui.Ui");
     let style = Type::named("std.ui.Style");
@@ -234,6 +237,24 @@ pub(super) fn register(
     op(
         "paint_text",
         args!(id:Nat,x:Float,y:Float,value:String,color:Nat,size:Float),
+        Unit,
+        None,
+    );
+    op(
+        "gpu_draw",
+        args!(id:Nat,kind:Nat,x:Float,y:Float,w:Float,h:Float,source:String),
+        Unit,
+        None,
+    );
+    op(
+        "paint_vector",
+        args!(id:Nat,kind:Nat,x:Float,y:Float,w:Float,h:Float,u:Float,v:Float,color:Nat),
+        Unit,
+        None,
+    );
+    op(
+        "paint_image",
+        args!(id:Nat,x:Float,y:Float,width:Float,height:Float,columns:Nat,rows:Nat,rgba:Bytes),
         Unit,
         None,
     );

@@ -4,8 +4,10 @@
 
 `runtime/ui/pear_ui.h` defines the C layout. `abi.rs::c_contract` compiles
 C size, alignment and field-offset assertions against Rust's `repr(C)` types.
-With `PEAR_UI_C_LIB` set, it also links and runs the C program with AddressSanitizer
-and UndefinedBehaviorSanitizer. C callers must provide valid readable input
+With `PEAR_UI_C_LIB` set, it also links and runs the C program. Unix builds add
+AddressSanitizer and UndefinedBehaviorSanitizer. The [Windows check](../../docs/windows-ui.md#check-the-host)
+uses the MSVC import library and a separate DX12 callback client.
+C callers must provide valid readable input
 buffers and writable outputs; the host cannot prove arbitrary address validity.
 It checks nulls, alignment, bounds, tags, UTF-8 and finite numeric values.
 

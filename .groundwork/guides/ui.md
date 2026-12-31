@@ -30,6 +30,13 @@ The host never calls Pear code. Only the main task can use a window.
 
 ## Checks
 
+`groundwork verify ui-gpu` runs the [GPU example](../../examples/ui/gpu.pr)
+through `pear run` on an offscreen adapter. Inspect `waves.png` for the
+heading and a luminous wave crossing the blue-to-green rectangle. Check
+`coast.png` for a sunset, curved shoreline and clipped reflection. The
+pixel test checks the order of ordinary widgets, a clipped triangle and an
+image. A software adapter exercises WGSL, not Metal or DX12 interop.
+
 Most `ui-*` checks use headless windows. Two checks open native windows:
 
 - `ui-session-native` checks the window life cycle on macOS. It also replays

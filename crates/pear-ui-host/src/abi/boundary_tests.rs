@@ -555,6 +555,98 @@ fn style_validation_and_color_encodings_cross_the_exported_boundary() {
 }
 
 #[test]
+fn gpu_commands_validate_and_consume_inputs() {
+    let ui = Ui::open();
+    assert_eq!(pear_ui_pass(ui.0), 2);
+    let style = CStyle {
+        set: 24,
+        width: 80.,
+        height: 80.,
+        ..Default::default()
+    };
+    let canvas = node(
+        ui.0,
+        1,
+        CNode {
+            kind: 7,
+            style: &style,
+            ..Default::default()
+        },
+    );
+    let send =
+        |items: &[CPaint]| unsafe { pear_ui_paint(ui.0, canvas, items.as_ptr(), items.len()) };
+    let vertex = CPaint {
+        kind: 20,
+        ..Default::default()
+    };
+    let shader = CPaint {
+        kind: 23,
+        text: "fn shade(uv: vec2f) -> vec4f { return frame.params; }".into(),
+        ..vertex
+    };
+    let image = CPaint {
+        kind: 22,
+        x: 1.,
+        y: 1.,
+        text: "ff0000ff".into(),
+        ..vertex
+    };
+    rejected(ui.0, send(&[vertex]), "GPU inputs need a shader draw");
+    rejected(
+        ui.0,
+        send(&[vertex, shader]),
+        "GPU drawing needs a source and complete triangles",
+    );
+    rejected(
+        ui.0,
+        send(&[CPaint { x: 2., ..image }]),
+        "expected eight hex digits per GPU texture pixel",
+    );
+    rejected(
+        ui.0,
+        send(&[CPaint {
+            text: "xx000000".into(),
+            ..image
+        }]),
+        "invalid GPU texture hex",
+    );
+    rejected(
+        ui.0,
+        send(&[CPaint {
+            x: f32::NAN,
+            ..vertex
+        }]),
+        "invalid GPU input",
+    );
+    let native = CPaint {
+        kind: 24,
+        text: "sample".into(),
+        ..vertex
+    };
+    rejected(
+        ui.0,
+        send(&[image, native]),
+        "native GPU callbacks do not accept shader inputs",
+    );
+    assert_eq!(
+        send(&[
+            vertex,
+            vertex,
+            vertex,
+            image,
+            CPaint {
+                kind: 21,
+                x: 1.,
+                ..vertex
+            },
+            shader,
+            native
+        ]),
+        1
+    );
+}
+
+#[test]
 fn paint_errors_allow_later_valid_commands_to_be_drawn() {
     let ui = Ui::open();
     assert_eq!(pear_ui_pass(ui.0), 2);
@@ -581,7 +673,13 @@ fn paint_errors_allow_later_valid_commands_to_be_drawn() {
     };
     let bad = [0xff];
     let cases = [
-        (CPaint { kind: 4, ..base }, "invalid UI paint kind"),
+        (
+            CPaint {
+                kind: u32::MAX,
+                ..base
+            },
+            "invalid UI paint kind",
+        ),
         (CPaint { color: 0, ..base }, "paint requires a UI color"),
         (
             CPaint { color: 1, ..base },
@@ -657,6 +755,14 @@ fn paint_errors_allow_later_valid_commands_to_be_drawn() {
             pear_ui_paint(ui.0, canvas, large_paints.as_ptr(), 2),
             "Canvas exceeds 1 MiB of text",
         );
+        let green = [0u8, 255, 0, 255];
+        let command = |kind, x, y| CPaint {
+            kind,
+            x,
+            y,
+            ..Default::default()
+        };
+        let blue = 2 << 40 | 0x0000ffff;
         let paints = [
             base,
             CPaint {
@@ -681,6 +787,93 @@ fn paint_errors_allow_later_valid_commands_to_be_drawn() {
                 size: 12.,
                 text: "Hi".into(),
                 ..base
+            },
+            command(11, 0., 0.),
+            CPaint {
+                h: 1.,
+                radius: 40.,
+                ..command(13, 1., 0.)
+            },
+            command(4, 0., 0.),
+            command(5, 0., 0.),
+            command(6, 30., 0.),
+            CPaint {
+                w: 30.,
+                h: 30.,
+                ..command(7, 35., 15.)
+            },
+            CPaint {
+                w: 8.,
+                h: 30.,
+                radius: 0.,
+                stroke: 30.,
+                ..command(8, 20., 30.)
+            },
+            command(9, 0., 0.),
+            command(14, 0., 0.),
+            CPaint {
+                w: 40.,
+                h: 40.,
+                color: blue,
+                ..command(0, -8., -8.)
+            },
+            CPaint {
+                w: 30.,
+                color: base.color,
+                ..command(15, 0., 0.)
+            },
+            CPaint {
+                color: blue,
+                ..command(19, 0., 0.)
+            },
+            CPaint {
+                color: base.color,
+                stroke: 2.,
+                ..command(10, 0., 0.)
+            },
+            command(11, 1., 0.),
+            command(18, 1., 0.),
+            CPaint {
+                radius: 1.,
+                stroke: 1.,
+                w: 16.,
+                h: 8.,
+                text: Text {
+                    data: green.as_ptr(),
+                    length: green.len(),
+                },
+                ..command(17, 20., 12.)
+            },
+            command(18, 0., 0.),
+            command(12, 90., 0.),
+            command(4, 0., 0.),
+            command(5, 40., -24.),
+            command(6, 60., -24.),
+            command(6, 60., -4.),
+            command(6, 40., -4.),
+            command(9, 0., 0.),
+            CPaint {
+                w: 10.,
+                color: blue,
+                ..command(16, 50., -14.)
+            },
+            CPaint {
+                color: base.color,
+                ..command(19, 0., 0.)
+            },
+            CPaint {
+                text: "fn shade(uv: vec2f) -> vec4f {
+                    if all(uv * frame.resolution > vec2f(60.)) { return vec4f(0., 1., 0., 1.); }
+                    return vec4f(0.);
+                }"
+                .into(),
+                ..command(23, 0., 0.)
+            },
+            CPaint {
+                color: blue,
+                w: 8.,
+                h: 8.,
+                ..command(0, 64., -72.)
             },
         ];
         assert_eq!(
@@ -709,6 +902,19 @@ fn paint_errors_allow_later_valid_commands_to_be_drawn() {
         );
         let pixel = 4 * (2 * info.width as usize + 2);
         assert_eq!(&rgba[pixel..pixel + 4], &[255, 0, 0, 255]);
+        let sample = |x: usize, y: usize| {
+            let at = 4 * (y * info.width as usize + x);
+            &rgba[at..at + 4]
+        };
+        assert_eq!(sample(24, 15), &[0, 0, 0, 255]);
+        assert_eq!(sample(33, 15), &[0, 255, 0, 255]);
+        assert!(sample(45, 10)[0] > 180);
+        assert!(sample(65, 10)[2] > 180);
+        assert_eq!(sample(35, 5), sample(78, 5));
+        assert!(sample(14, 50)[2] > 210);
+        assert!(sample(23, 50)[0] > 210);
+        assert_eq!(sample(76, 76), &[0, 255, 0, 255]);
+        assert_eq!(sample(68, 68), &[0, 0, 255, 255]);
         assert_eq!(pear_ui_screenshot(ui.0, Text::default()), -1);
         assert!(error(ui.0).starts_with("cannot create UI screenshot: "));
         assert_eq!(pear_ui_next(ui.0), 1);

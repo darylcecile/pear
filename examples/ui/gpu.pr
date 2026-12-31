@@ -1,0 +1,32 @@
+import std.cli as cli
+import std.gpu as gpu
+import std.ui as ui
+
+view Waves(moving: Bool) {
+  Column(gap: 12, style: ui.Style(padding: 24)) {
+    Heading("Tidal light")
+    Canvas(width: 592, height: 320, label: "Blue and green waves", draw: fn(mut p: ui.Painter) {
+      let shader = "fn shade(uv: vec2f) -> vec4f {
+        let wave = sin(uv.x * 8.0 + frame.time) * 0.12 + 0.52;
+        let light = exp(-abs(uv.y - wave) * frame.params.x);
+        let base = textureSample(image, image_sampler, uv);
+        return vec4f(base.rgb + light * vec3f(0.35, 0.7, 0.55), 1.0);
+      }"
+      p.uniform(14)
+      let mesh = [gpu.Vertex(0, 0, 0, 0), gpu.Vertex(2, 0, 2, 0), gpu.Vertex(0, 2, 0, 2)]
+      gpu.draw(mut p, gpu.Pipeline(shader, moving), mesh, gpu.Texture(2, 1, "102558ff087f81ff"))
+    })
+  }
+}
+
+let paths = cli.args()
+if len(paths) == 0 {
+  try ui.run("Tidal light", view { Waves(true) })
+} else {
+  var window = try ui.open("Tidal light", headless: true)
+  ui.draw(mut window, view { Waves(false) })
+  for path in paths {
+    try ui.screenshot(window, path)
+  }
+  ui.close(mut window)
+}

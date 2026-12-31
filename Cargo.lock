@@ -2288,7 +2288,10 @@ dependencies = [
  "pollster",
  "swash",
  "taffy",
+ "tiny-skia",
  "wgpu",
+ "windows-core",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

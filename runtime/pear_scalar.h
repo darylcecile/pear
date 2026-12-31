@@ -95,7 +95,7 @@ PearValue *pear_data_op(PearContext *context, PearDataOp operation,
     X(input,9) X(checkbox,5) X(switch_control,5) X(slider,8) X(canvas,7) X(end_canvas,2) \
     X(rect,8) X(circle,6) X(line,7) X(paint_text,6) X(rgb,4) X(signal,1) X(tree,1) X(audit,1) \
     X(find,3) X(click,2) X(type_text,3) X(press_key,2) X(screenshot,2) X(root_required,0) X(read_signal,1) \
-    X(end_row,1)
+    X(end_row,1) X(gpu_draw,7) X(paint_vector,9) X(paint_image,8)
 #define PEAR_UI_ENUM(name,count) PEAR_UI_OP_##name,
 typedef enum { PEAR_UI_OPS(PEAR_UI_ENUM) PEAR_UI_OP_COUNT } PearUiOp;
 #undef PEAR_UI_ENUM

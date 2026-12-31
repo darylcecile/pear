@@ -21,6 +21,9 @@ pub(super) struct Instance {
 }
 
 impl Instance {
+    pub(super) fn canvas(&self) -> Option<usize> {
+        (self.kind == 5).then_some(self.color as usize)
+    }
     pub const SIZE: u64 = size_of::<Instance>() as u64;
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: Self::SIZE,
@@ -61,7 +64,7 @@ fn push_all(
     out: &mut Vec<Instance>,
     last: bool,
 ) -> Result<(), Full> {
-    for item in &scene.items {
+    for (index, item) in scene.items.iter().enumerate() {
         let Some(clip) = intersect(edges(item.clip), [0.0, 0.0, size[0], size[1]]) else {
             continue;
         };
@@ -79,6 +82,10 @@ fn push_all(
             }
         };
         match &item.shape {
+            Shape::Image { rect, .. } | Shape::Gpu { rect, .. } => {
+                let r = edges(*rect);
+                push(r, r, [0.; 2], 5, index as u32, 0);
+            }
             Shape::Quad {
                 rect,
                 radius,
