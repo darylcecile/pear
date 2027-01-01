@@ -148,6 +148,12 @@ not match Pear code.
 The sanitizer log records the suppression count.
 TSan checks the real overlap, lock, provider, and shared-read journeys.
 It supplements the explicit synchronization and join assertions.
+When testing across the Rust scheduler boundary, set `PEAR_TSAN_CLANG` to a
+Clang matching rustc's LLVM version and use a nightly Rust toolchain with
+`rust-src`. This builds a separate TSan-instrumented scheduler and standard
+library and links them with Clang's TSan runtime. Otherwise TSan can report
+races across synchronization it cannot see in the ordinary Rust archive.
+This option does not change the compiler for the other sanitizer or gcov runs.
 
 ## Record and Replay
 

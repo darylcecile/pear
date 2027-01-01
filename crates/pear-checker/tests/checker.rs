@@ -44,7 +44,7 @@ fn function_annotations_preserve_the_call_contract() {
 
 #[test]
 fn bundled_standard_modules_are_checked_source_with_canonical_prototypes() {
-    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.native\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nimport std.ui\nimport std.env\nimport std.secret\nimport std.json\nimport std.builder\nimport std.stream\nlog(\"pear\".replace(\"p\", \"b\"))";
+    let text = "import std.files\nimport std.maths\nimport std.net\nimport std.data\nimport std.temporal\nimport std.concurrency\nimport std.crypto\nimport std.cli\nimport std.native\nimport std.process\nimport std.testing\nimport std.regex\nimport std.terminal\nimport std.desktop\nimport std.ui\nimport std.gpu\nimport std.env\nimport std.secret\nimport std.json\nimport std.builder\nimport std.stream\nlog(\"pear\".replace(\"p\", \"b\"))";
     let entry = unit(text);
     let modules = load_modules(&entry, &[]).unwrap();
     assert_eq!(modules.len(), pear_runtime::standard_sources().len());

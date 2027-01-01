@@ -156,7 +156,7 @@ impl Window {
             if objc2::MainThreadMarker::new().is_none() {
                 return Err("native UI windows must open on the main thread".into());
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if !crate::abi::is_main_thread() {
                 return Err("native UI windows must open on the main thread".into());
             }
@@ -374,7 +374,10 @@ impl Window {
             display.window.pre_present_notify();
             display.renderer.draw(scene)?;
             native.frames += 1;
-            self.redraw = false;
+            self.redraw = scene.animated();
+            if self.redraw {
+                self.request_redraw();
+            }
         }
         Ok(())
     }
@@ -505,6 +508,7 @@ impl Window {
                 let size = size.to_logical::<f32>(scale as f64);
                 if size.width < 1. || size.height < 1. {
                     native.occluded = true;
+                    native.redraw_requested = false;
                     self.wake = None;
                     return Ok(());
                 }
@@ -1141,7 +1145,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn a_native_window_opens_only_on_the_main_thread() {
         let open = || Window::new(String::new(), 64., 40., false).err();

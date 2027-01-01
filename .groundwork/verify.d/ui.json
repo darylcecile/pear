@@ -1,5 +1,13 @@
 {
   "checks": {
+    "ui-gpu": {
+      "command": "cargo build --locked -p pear-ui-host -p pear-cli && target/debug/pear run examples/ui/gpu.pr -- \"$GROUNDWORK_EVIDENCE_DIR/waves.png\" && target/debug/pear run examples/ui/painter.pr -- \"$GROUNDWORK_EVIDENCE_DIR/coast.png\" && cargo test --locked -p pear-ui-host canvas_respects_draw_order_clipping_texture_uniform_and_recovery",
+      "expect": "Pear renders a textured wave and a vector coastline. The host checks clipped triangles, texture and uniform colors, layer order, and recovery after an invalid shader.",
+      "artifacts": ["waves.png", "coast.png"],
+      "paths": ["crates/pear-ui-host/**", "runtime/ui/**", "stdlib/std/gpu.pr", "stdlib/std/ui.pr", "examples/ui/gpu.pr", "examples/ui/painter.pr"],
+      "covers": ["ui-host-session"],
+      "kind": "workflow"
+    },
     "ui-views": {
       "command": "cargo test -p pear-parser -p pear-checker",
       "expect": "View syntax parses and formats stably. Lowering accepts valid views and rejects impure builds, unsafe state, invalid slots and invalid lists with P610 to P619.",

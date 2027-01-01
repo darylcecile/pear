@@ -12,6 +12,82 @@ const RED: Rgba = Rgba([1.0, 0.0, 0.0, 1.0]);
 const BLUE: Rgba = Rgba([0.0, 0.0, 1.0, 1.0]);
 const BLACK: Rgba = Rgba([0.0, 0.0, 0.0, 1.0]);
 
+#[test]
+fn shader_clock_only_advances_for_animated_draws() {
+    with_renderer(|r| {
+        let canvas = |animated| Shape::Gpu {
+            rect: rect(0., 0., 8., 8.),
+            opacity: 0.5,
+            draw: Arc::new(crate::scene::GpuDraw {
+                source:
+                    "fn shade(uv: vec2f) -> vec4f { return vec4f(min(frame.time, 1.0), 0, 0, 1); }"
+                        .into(),
+                animated,
+                ..Default::default()
+            }),
+        };
+        let still = scene(8, 8, vec![canvas(false)]);
+        let moving = scene(8, 8, vec![canvas(true)]);
+        assert!(!still.animated());
+        let gray = pixel(&r.read(&still).unwrap(), 8, 4, 4);
+        assert_eq!(gray[0], gray[1]);
+        assert!((126..=129).contains(&gray[0]));
+        r.read(&moving).unwrap();
+        r.gpu.as_mut().unwrap().canvases.start -= std::time::Duration::from_secs(2);
+        let red = pixel(&r.read(&moving).unwrap(), 8, 4, 4);
+        assert_eq!(red, [255, gray[1], gray[2], 255]);
+    });
+}
+
+#[test]
+fn canvas_respects_draw_order_clipping_texture_uniform_and_recovery() {
+    use crate::scene::GpuDraw;
+    with_renderer(|r| {
+        let bounds = rect(0., 0., 16., 16.);
+        let draw = GpuDraw {
+            source: "fn shade(uv: vec2f) -> vec4f { return textureSample(image, image_sampler, uv) * frame.params; }".into(),
+            params: [1.,0.,0.,1.],
+            animated:true,
+            texture:Some(([1,1],Arc::from([255,255,0,255]))),
+            vertices:vec![[0.,0.,0.,0.],[1.,0.,1.,0.],[0.,1.,0.,1.]],
+            ..Default::default()
+        };
+        let mut frame = scene(
+            16,
+            16,
+            vec![
+                quad(bounds, 0., BLUE, 0., CLEAR),
+                Shape::Gpu {
+                    rect: bounds,
+                    opacity: 1.,
+                    draw: Arc::new(draw),
+                },
+                Shape::Image {
+                    rect: rect(4., 4., 1., 1.),
+                    rgba: Arc::from([0, 255, 0, 255]),
+                },
+                quad(rect(6., 4., 2., 2.), 0., BLACK, 0., CLEAR),
+            ],
+        );
+        frame.items[1].clip.x = 2.;
+        assert!(frame.animated());
+        for _ in 0..2 {
+            let px = r.read(&frame).unwrap();
+            assert_eq!(pixel(&px, 16, 0, 1), [0, 0, 255, 255]);
+            assert_eq!(pixel(&px, 16, 3, 3), [255, 0, 0, 255]);
+            assert_eq!(pixel(&px, 16, 4, 4), [0, 255, 0, 255]);
+            assert_eq!(pixel(&px, 16, 6, 4), [0, 0, 0, 255]);
+            assert_eq!(pixel(&px, 16, 13, 13), [0, 0, 255, 255]);
+        }
+        let mut bad = frame.clone();
+        if let Shape::Gpu { draw, .. } = &mut bad.items[1].shape {
+            Arc::make_mut(draw).source = "bad shader".into();
+        }
+        assert!(r.read(&bad).unwrap_err().contains("invalid canvas shader"));
+        assert_eq!(pixel(&r.read(&frame).unwrap(), 16, 3, 3), [255, 0, 0, 255]);
+    });
+}
+
 /// Runs `test` with a renderer, or reports why this computer cannot draw.
 fn with_renderer(test: impl FnOnce(&mut Renderer)) {
     match Renderer::new(None) {

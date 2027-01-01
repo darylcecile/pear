@@ -1,0 +1,53 @@
+import std.cli as cli
+import std.ui as ui
+
+view Coast(sky: Bytes) {
+  Canvas(width: 480, height: 300, label: "Sunset over the sea", draw: fn(mut p: ui.Painter) {
+    p.image(0, 0, 480, 300, 2, 2, sky)
+    p.save()
+    p.translate(302, 140)
+    p.rotate(12)
+    p.scale(1, 0.96)
+    p.blend(ui.screen)
+    p.circle(0, 0, 78, ui.rgb(255, 133, 62))
+    p.restore()
+
+    p.begin_path()
+    p.move_to(0, 172)
+    p.cubic_to(160, 234, 338, 109, 480, 167)
+    p.line_to(480, 300)
+    p.line_to(0, 300)
+    p.close_path()
+    p.linear_gradient(0, 155, 0, 300, ui.rgb(17, 128, 153), ui.rgb(10, 30, 74))
+    p.save()
+    p.clip()
+    p.begin_path()
+    p.move_to(0, 0)
+    p.line_to(480, 0)
+    p.line_to(480, 300)
+    p.line_to(0, 300)
+    p.close_path()
+    p.radial_gradient(302, 140, 128, ui.rgb(255, 211, 122, 200), ui.rgb(255, 160, 82, 0))
+    p.restore()
+
+    p.begin_path()
+    p.move_to(0, 214)
+    p.quad_to(110, 258, 248, 208)
+    p.cubic_to(360, 168, 414, 196, 480, 226)
+    p.stroke(ui.rgb(224, 251, 255, 180), 2)
+  })
+}
+
+let sky = try Bytes.from_list([49, 55, 128, 255, 115, 69, 146, 255,
+  255, 124, 111, 255, 255, 169, 94, 255])
+let paths = cli.args()
+if len(paths) == 0 {
+  try ui.run("Coast", view { Coast(sky) })
+} else {
+  var window = try ui.open("Coast", width: 480, height: 300, headless: true)
+  ui.draw(mut window, view { Coast(sky) })
+  for path in paths {
+    try ui.screenshot(window, path)
+  }
+  ui.close(mut window)
+}

@@ -127,7 +127,7 @@ fn headless_actions_and_keyed_state_agree_in_jit_and_native() {
         build_host(&directory);
         return run_child(&directory.0.join("debug"));
     }
-    for (source, expected) in [
+    let mut cases = vec![
         (
             GREETING,
             "Not saved\nBadge: Not saved\ntrue\nNot saved\nBadge: Not saved\nHello, Zoë\nBadge: Hello, Zoë\n0\n",
@@ -136,25 +136,40 @@ fn headless_actions_and_keyed_state_agree_in_jit_and_native() {
             SHOPPING,
             "Milk\nBread\nMilk\nBread\nBought Bread\nBread\nBought Bread\n[Bread]\n",
         ),
-        // AppKit ships with macOS. The separate GTK development kit is optional on Linux.
-        #[cfg(target_os = "macos")]
-        (
+    ];
+    if cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux")
+            && Command::new("pkg-config")
+                .args(["--exists", "gtk+-3.0"])
+                .status()
+                .is_ok_and(|status| status.success()))
+    {
+        cases.push((
             r#"
 import std.desktop as desktop
+import std.gpu as gpu
 import std.ui as ui
 let event = desktop.Event(1, "Save", 0)
 var window = try ui.test(view {
   Column() {
     Button(event.text)
     Button("Save")
+    Canvas(width: 32, height: 32, label: event.text, draw: fn(mut p: ui.Painter) {
+      p.uniform(1)
+      gpu.draw(mut p, gpu.Pipeline("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, frame.params.x); }", false),
+        [gpu.Vertex(0, 0, 0, 0), gpu.Vertex(1, 0, 1, 0), gpu.Vertex(0, 1, 0, 1)],
+        gpu.Texture(1, 1, "ffffffff"))
+    })
   }
 })
+log(ui.find(window, "image", event.text) != 0)
 for issue in ui.audit(window) { log(issue.code + ": " + issue.name) }
 ui.close(mut window)
 "#,
-            "duplicate-name: Save\n",
-        ),
-    ] {
+            "true\nduplicate-name: Save\n",
+        ));
+    }
+    for (source, expected) in cases {
         let result = checked(source);
         let jit = pear_backend::run(&result, &[], &directory.options(Target::Jit)).unwrap();
         assert_eq!(jit.exit_code, 0, "{}", jit.stderr);

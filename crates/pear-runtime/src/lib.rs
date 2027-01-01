@@ -24,6 +24,7 @@ pub fn standard_sources() -> &'static [(&'static str, &'static str)] {
         ("std.prelude", include_str!("../../../stdlib/prelude.pr")),
         ("std.cli", include_str!("../../../stdlib/std/cli.pr")),
         ("std.ui", include_str!("../../../stdlib/std/ui.pr")),
+        ("std.gpu", include_str!("../../../stdlib/std/gpu.pr")),
         ("std.native", include_str!("../../../stdlib/std/native.pr")),
         (
             "std.terminal",

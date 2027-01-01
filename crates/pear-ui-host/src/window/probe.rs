@@ -80,11 +80,13 @@ fn open(title: &str) -> Window {
 
 fn close(mut window: Window) {
     later(&window, |window| {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         crate::abi::native_request_close(&os(window)).unwrap();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         window.handle(WindowEvent::CloseRequested).unwrap();
     });
+    #[cfg(windows)]
+    until(&mut window, "WM_CLOSE", |w| native(w).closed);
     assert!(!window.next().unwrap());
 }
 

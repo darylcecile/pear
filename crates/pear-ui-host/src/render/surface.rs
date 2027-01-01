@@ -133,7 +133,7 @@ impl Gpu {
         width: u32,
         height: u32,
     ) -> Result<(), String> {
-        let unchanged = self.frame.matches(scene, width, height);
+        let unchanged = !scene.animated() && self.frame.matches(scene, width, height);
         let mut acquired = self.acquire(width, height, unchanged)?;
         if let Acquired::Lost = acquired {
             // Only the surface is gone: make a new one for the same device, and try once more.
@@ -152,7 +152,7 @@ impl Gpu {
             Acquired::Lost => return Err("the window surface was lost".into()),
         };
         let format = self.surface()?.config.format;
-        self.prepare(scene, width, height, format.has_srgb_suffix())?;
+        self.prepare(scene, width, height, format)?;
         let view = frame.texture.create_view(&Default::default());
         let encoder = self.record(&view, format, scene.background);
         self.queue.submit([encoder.finish()]);

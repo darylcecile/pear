@@ -90,10 +90,35 @@ Window scale:
   DPI change. The [winit fix](https://github.com/rust-windowing/winit/pull/4852)
   is open at time of writing.
 
+## Decision 4: composite vector commands in canvas-local layers
+
+Keep the existing paint struct and the fast GPU path for simple canvases.
+When a canvas uses a vector command, rasterize its visible 2D layer with
+tiny-skia at the window scale. This keeps paths, clipping and blend modes
+consistent across backends. A GPU command ends the current layer so that
+its pixels stay in command order. Blend modes do not sample other widgets
+or earlier GPU draws. The cost is a pixel buffer and texture upload per
+visible layer. The [Painter guide](../../docs/ui.md#paths-gradients-and-images)
+describes the input format and layer boundaries.
+
+## GPU drawings share the compositor
+
+The host records shader draws at their position in the scene. It binds the
+canvas pipeline between ordinary UI batches, so a shader cannot clear the
+window or cover a later widget. On animated frames the host updates time
+without running a Pear view or action. A device replacement discards GPU
+objects and rebuilds them from the retained scene. Trusted native callbacks
+draw into a separate texture on the same queue; Pear never holds a native
+pointer. See [GPU drawing](../../docs/gpu.md).
+
 ## Not included
 
 - WebAssembly. `pear compile --target wasm` rejects `std.ui`.
-- Windows and mobile.
+- Mobile and a Windows compiler distribution. The experimental
+  [Windows host](../../docs/windows-ui.md) uses DX12 only so that native GPU
+  callbacks receive DX12 objects even if Vulkan is installed. Its C clients
+  share one host DLL and one thread-local callback registry. The general C
+  runtime still needs Unix APIs.
 - Rich text with styled runs or inline links. `Text` draws one style.
 - Menus, dialogs, file pickers, tables and drag and drop. `std.desktop` stays
   for native GTK and AppKit controls.

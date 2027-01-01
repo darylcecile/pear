@@ -401,8 +401,11 @@ Use `if` and `else` to choose one of two actions.
 
 ### Level 3: draw with Canvas
 
-`Canvas` calls your `draw` function with a `Painter`. The painter has `rect`,
-`circle`, `line` and `text`. The point `(0, 0)` is the top left corner.
+For custom WGSL shaders, textured triangles and native rendering extensions,
+see [Draw with the GPU](gpu.md).
+
+`Canvas` calls your `draw` function with a `Painter`. Use `rect`, `circle`,
+`line` and `text` for simple shapes and labels. The point `(0, 0)` is the top left corner.
 Give the canvas a `label`, or set `decorative: true` if it gives no information.
 
 ```pear
@@ -431,6 +434,60 @@ view Dots() {
 ```
 
 See [all three levels in one window](../examples/ui/components.pr).
+
+#### Paths, gradients and images
+
+Start a path with `begin_path()`. Use `move_to(x, y)` to start a contour and
+`line_to(x, y)` for straight segments. A quadratic curve takes one control
+point before its endpoint. A cubic curve takes two. `close_path()` connects
+the last point to the start of the contour.
+
+```pear
+import std.ui.{ Painter, theme }
+
+view Leaf() {
+  Canvas(width: 96, height: 64, decorative: true, draw: fn(mut p: Painter) {
+    p.save()
+    p.translate(8, 8)
+    p.begin_path()
+    p.move_to(0, 44)
+    p.quad_to(4, 0, 80, 0)
+    p.cubic_to(72, 28, 52, 52, 0, 44)
+    p.close_path()
+    p.linear_gradient(0, 44, 80, 0, theme.accent, theme.surface)
+    p.stroke(theme.accent, 2)
+    p.clip()
+    p.line(0, 44, 80, 0, theme.accent)
+    p.restore()
+  })
+}
+```
+
+`fill(color)` uses the nonzero winding rule. `stroke(color, width)` draws
+the outline. The default width is 1. `linear_gradient(x, y, x2, y2, first, finish)`
+and `radial_gradient(x, y, radius, first, finish)` fill the path with two colors.
+These operations keep the path until the next `begin_path()`.
+
+`clip()` intersects the current clip with the path. `save()` and `restore()`
+store and recover the clip, transform and blend mode, not the path. Use
+`translate(x, y)`, `rotate(degrees)` (clockwise), `scale(x, y)` or
+`transform(a, b, c, d, tx, ty)` to change the local coordinates for subsequent
+draws. The matrix maps a point to `(a*x + c*y + tx, b*x + d*y + ty)`.
+The transform must be invertible.
+
+`image(x, y, width, height, columns, rows, rgba)` scales a bitmap to the
+destination rectangle. Pass `Bytes` with four bytes per pixel in red, green,
+blue, alpha order, left to right from the top row. Use straight alpha. For
+example, `try Bytes.from_list([255, 0, 0, 255])` makes one opaque red pixel.
+Prepare the bytes before the draw callback. Image bytes and text share the
+1 MiB canvas limit.
+
+Use `p.blend(ui.multiply)` with `import std.ui as ui`. Modes are `source_over`
+(default), `multiply`, `screen`, `overlay`, `plus` and `erase`. They affect
+earlier pixels in the same 2D layer, not the widgets behind it. A GPU draw
+ends that layer. The next 2D draw starts a transparent layer.
+
+Run `pear run examples/ui/painter.pr` to see [the complete example](../examples/ui/painter.pr).
 
 ## Animation
 

@@ -287,6 +287,12 @@ fn paint_text(items: &[Paint]) -> usize {
         .iter()
         .map(|p| match p {
             Paint::Text { text, .. } => text.len(),
+            Paint::Vector(crate::model::Vector::Image { pixels, .. }) => pixels.data().len(),
+            Paint::Gpu(draw) => {
+                draw.source.len()
+                    + draw.vertices.len() * 16
+                    + draw.texture.as_ref().map_or(0, |(_, bytes)| bytes.len())
+            }
             _ => 0,
         })
         .sum()

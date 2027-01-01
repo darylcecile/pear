@@ -129,6 +129,8 @@ pub struct Range {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
+    Vector(Vector),
+    Gpu(Arc<crate::scene::GpuDraw>),
     Rect {
         rect: Rect,
         radius: f32,
@@ -153,6 +155,28 @@ pub enum Paint {
         color: Color,
         text: Arc<str>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Vector {
+    Begin,
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Close,
+    Draw(Color, f32),
+    Save,
+    Restore,
+    Transform(tiny_skia::Transform),
+    Clip,
+    Linear([f32; 2], [f32; 2], [Color; 2]),
+    Radial([f32; 2], f32, [Color; 2]),
+    Image {
+        rect: Rect,
+        pixels: Arc<tiny_skia::Pixmap>,
+    },
+    Blend(tiny_skia::BlendMode),
 }
 
 #[derive(Clone, Debug)]

@@ -1,0 +1,23 @@
+module std.gpu
+
+import std.ui.{ Painter }
+
+export class Vertex {
+  construct(x: Float, y: Float, u: Float, v: Float) {}
+}
+
+export class Texture {
+  construct(width: Float, height: Float, rgba: String) {}
+}
+
+export class Pipeline {
+  construct(source: String, animated: Bool = false) {}
+}
+
+export fn draw(mut painter: Painter, pipeline: Pipeline, vertices: List[Vertex], texture: Texture) {
+  painter.texture(texture.width, texture.height, texture.rgba)
+  for vertex in vertices {
+    painter.vertex(vertex.x, vertex.y, vertex.u, vertex.v)
+  }
+  painter.shader(pipeline.source, pipeline.animated)
+}

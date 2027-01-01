@@ -10,6 +10,8 @@ use super::theme::{Theme, contrast, fade, over};
 use crate::model::{Kind, Paint, Token};
 use crate::scene::{GlyphRun, Item, Rect, Rgba, Scene, Shape};
 
+mod vector;
+
 const RING: f32 = 2.0;
 const RING_GAP: f32 = 2.0;
 const SELECTION: f32 = 0.28;
@@ -22,6 +24,7 @@ pub(super) struct Brush<'a> {
     /// Physical pixels.
     clip: Rect,
     opacity: f32,
+    vector_pixels_left: usize,
 }
 
 impl Brush<'_> {
@@ -152,6 +155,7 @@ impl Tree {
             scale: self.scale,
             clip: Rect::default(),
             opacity: 1.0,
+            vector_pixels_left: 32 * 1024 * 1024,
         };
         let view = View {
             focus: self.focused_index().filter(|_| self.focus.active),
@@ -421,10 +425,24 @@ fn underline_link(brush: &mut Brush, node: &Node, [x, y]: [f32; 2], color: Rgba)
 fn draw_canvas(brush: &mut Brush, node: &mut Node) {
     let rect = node.rect;
     brush.clip_to(intersect(node.clip, rect));
+    if node
+        .spec
+        .paint
+        .iter()
+        .any(|p| matches!(p, Paint::Vector(_)))
+    {
+        return vector::draw(brush, node);
+    }
     let at = |[x, y]: [f32; 2]| [rect.x + x, rect.y + y];
     let mut texts = node.extra.iter_mut();
     for paint in node.spec.paint.iter() {
         match paint {
+            Paint::Vector(_) => unreachable!("vector canvases use a composited layer"),
+            Paint::Gpu(draw) => brush.push(Shape::Gpu {
+                rect: brush.snap(rect),
+                opacity: brush.opacity,
+                draw: draw.clone(),
+            }),
             Paint::Rect {
                 rect,
                 radius,

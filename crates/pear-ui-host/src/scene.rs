@@ -30,6 +30,15 @@ pub struct Item {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
+    Image {
+        rect: Rect,
+        rgba: Arc<[u8]>,
+    },
+    Gpu {
+        rect: Rect,
+        opacity: f32,
+        draw: Arc<GpuDraw>,
+    },
     Quad {
         rect: Rect,
         radius: f32,
@@ -50,6 +59,24 @@ pub enum Shape {
         color: Rgba,
     },
     Glyphs(GlyphRun),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuDraw {
+    pub source: Arc<str>,
+    pub native: bool,
+    pub animated: bool,
+    pub params: [f32; 4],
+    pub vertices: Vec<[f32; 4]>,
+    pub texture: Option<([u32; 2], Arc<[u8]>)>,
+}
+
+impl Scene {
+    pub fn animated(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(&item.shape, Shape::Gpu { draw, .. } if draw.animated))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

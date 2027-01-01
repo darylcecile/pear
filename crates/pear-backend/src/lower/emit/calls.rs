@@ -601,7 +601,7 @@ fn opcode(op: &str) -> Result<Arg> {
         ),
         (
             "PEAR_UI_OP_",
-            "open close next pass enter leave slot end_slot place action fired fire ran restore keep key rows reuse column row stack scroll lazy_column spacer divider text heading status progress button input checkbox switch_control slider canvas end_canvas rect circle line paint_text rgb signal tree audit find click type_text press_key screenshot root_required read_signal end_row",
+            "open close next pass enter leave slot end_slot place action fired fire ran restore keep key rows reuse column row stack scroll lazy_column spacer divider text heading status progress button input checkbox switch_control slider canvas end_canvas rect circle line paint_text rgb signal tree audit find click type_text press_key screenshot root_required read_signal end_row gpu_draw paint_vector paint_image",
         ),
     ] {
         if let Some(name) = op.strip_prefix(prefix)

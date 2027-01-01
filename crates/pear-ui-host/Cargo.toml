@@ -25,18 +25,29 @@ accesskit = "0.25"
 accesskit_winit = "0.34.3"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 bytemuck = { version = "1.25", features = ["derive"] }
-libc = "0.2"
 mundy = { version = "0.2.3", default-features = false, features = ["async-io", "callback", "color-scheme", "contrast", "reduced-motion"] }
 parley = "0.14"
 png = "0.18"
 pollster = "1.0"
 swash = "0.2.11"
 taffy = "0.17"
-wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "metal", "vulkan", "gles", "dx12"] }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
 winit = "0.30"
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["metal", "vulkan", "gles"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["dx12"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62"
 
 [dev-dependencies]
 accesskit_consumer = "0.39"

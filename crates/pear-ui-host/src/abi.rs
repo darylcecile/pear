@@ -417,7 +417,69 @@ impl CNode {
     }
 }
 
+mod vector;
+
 impl CPaint {
+    unsafe fn gpu(self, pending: &mut Option<crate::scene::GpuDraw>) -> Result<Option<Paint>> {
+        let values = [self.x, self.y, self.w, self.h];
+        if values
+            .iter()
+            .any(|v| !(-1_000_000.0..=1_000_000.).contains(v))
+        {
+            return Err("invalid GPU input".into());
+        }
+        // SAFETY: the paint buffer remains readable for this call.
+        let source = unsafe { self.text.shared()? };
+        let draw = pending.get_or_insert_default();
+        match self.kind {
+            20 => draw.vertices.push(values),
+            21 => draw.params = values,
+            22 => {
+                let [w, h] = [self.x, self.y].map(|v| v as u32);
+                if w == 0
+                    || h == 0
+                    || w > 8192
+                    || h > 8192
+                    || self.x != w as f32
+                    || self.y != h as f32
+                    || source.len() != (w * h * 8) as usize
+                    || !source.is_ascii()
+                {
+                    return Err("expected eight hex digits per GPU texture pixel".into());
+                }
+                let bytes = (0..source.len())
+                    .step_by(2)
+                    .map(|i| {
+                        u8::from_str_radix(&source[i..i + 2], 16)
+                            .map_err(|_| "invalid GPU texture hex".to_string())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                draw.texture = Some(([w, h], bytes.into()));
+            }
+            23 | 24 => {
+                if source.trim().is_empty()
+                    || !matches!(self.x, 0. | 1.)
+                    || !draw.vertices.len().is_multiple_of(3)
+                {
+                    return Err("GPU drawing needs a source and complete triangles".into());
+                }
+                draw.native = self.kind == 24;
+                if draw.native
+                    && (!draw.vertices.is_empty()
+                        || draw.texture.is_some()
+                        || draw.params != [0.; 4])
+                {
+                    return Err("native GPU callbacks do not accept shader inputs".into());
+                }
+                draw.source = source;
+                draw.animated = self.x != 0.;
+                return Ok(Some(Paint::Gpu(Arc::new(pending.take().unwrap()))));
+            }
+            _ => return Err("invalid GPU command".into()),
+        }
+        Ok(None)
+    }
+
     unsafe fn convert(self) -> Result<Paint> {
         let Self {
             kind,
@@ -510,6 +572,27 @@ pub(crate) fn is_main_thread() -> bool {
     unsafe { libc::gettid() == libc::getpid() }
 }
 
+#[cfg(windows)]
+pub(crate) fn is_main_thread() -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    // Match winit's startup thread check before it tries to create the one event loop.
+    static STARTUP_THREAD: AtomicU32 = AtomicU32::new(0);
+    #[used]
+    // SAFETY: the Windows CRT initializer table expects a void C function with no arguments.
+    #[unsafe(link_section = ".CRT$XCU")]
+    static INIT: extern "C" fn() = {
+        extern "C" fn record_thread() {
+            // SAFETY: GetCurrentThreadId takes no arguments and cannot fail.
+            STARTUP_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+        }
+        record_thread
+    };
+    // SAFETY: the thread ID remains valid for this call.
+    unsafe { GetCurrentThreadId() == STARTUP_THREAD.load(Ordering::Relaxed) }
+}
+
 /// Process CPU consumed by all threads, for the release example and idle probe.
 #[cfg(unix)]
 pub fn process_cpu_time() -> Result<std::time::Duration> {
@@ -526,9 +609,49 @@ pub fn process_cpu_time() -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_micros(micros))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn process_cpu_time() -> Result<std::time::Duration> {
-    Err("this CPU measurement driver requires a Unix host".into())
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the pseudo-handle is valid for this process and all outputs are writable.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut start,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Ok(std::time::Duration::from_micros(
+        (ticks(kernel) + ticks(user)) / 10,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn process_cpu_time() -> Result<std::time::Duration> {
+    Err("this CPU measurement driver requires a Unix or Windows host".into())
+}
+
+#[cfg(all(feature = "native-check", windows))]
+pub(crate) fn native_request_close(window: &winit::window::Window) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle().map_err(|e| e.to_string())?;
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return Err("expected a Win32 window".into());
+    };
+    // SAFETY: winit owns this live HWND. WM_CLOSE has no payload.
+    if unsafe { PostMessageW(handle.hwnd.get() as _, WM_CLOSE, 0, 0) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "native-check", target_os = "macos"))]
@@ -753,13 +876,33 @@ unsafe extern "C" fn pear_ui_paint(
         let items = unsafe { slice(items, count, MAX_PAINT)? };
         let mut total = 0;
         let mut paint = Vec::with_capacity(items.len());
-        for item in items {
+        let mut gpu = None;
+        let mut vectors = vector::Commands::default();
+        let mut items = items.iter();
+        while let Some(item) = items.next() {
             if item.text.length > MAX_TEXT - total {
                 return Err("Canvas exceeds 1 MiB of text".into());
             }
             total += item.text.length;
+            if (4..=19).contains(&item.kind) {
+                // SAFETY: image data belongs to the caller for this call.
+                paint.push(Paint::Vector(unsafe {
+                    vectors.convert(*item, &mut items)?
+                }));
+                continue;
+            }
+            if (20..=24).contains(&item.kind) {
+                // SAFETY: as for ordinary commands below.
+                if let Some(draw) = unsafe { item.gpu(&mut gpu)? } {
+                    paint.push(draw);
+                }
+                continue;
+            }
             // SAFETY: paint strings belong to the caller and remain readable for this call.
             paint.push(unsafe { item.convert()? });
+        }
+        if gpu.is_some() {
+            return Err("GPU inputs need a shader draw".into());
         }
         s.paint(node, paint)
     })
@@ -1083,7 +1226,7 @@ mod tests {
                 color: (1 << 40) | 1,
                 ..Default::default()
             };
-            paint.kind = 4;
+            paint.kind = u32::MAX;
             assert_eq!(pear_ui_paint(ui, id, &paint, 1), -1);
             paint.kind = 0;
             paint.x = f32::NAN;
@@ -1109,7 +1252,7 @@ mod tests {
         std::thread::spawn(move || {
             let ui = ptr::without_provenance_mut(handle);
             // SAFETY: empty input is valid; native open must reject this non-main thread.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             assert!(unsafe { pear_ui_open(Text::default(), 400., 300., 0) }.is_null());
             assert_eq!(pear_ui_next(ui), -1);
             // SAFETY: error bytes belong to this thread's registry and are copied immediately.
@@ -1193,8 +1336,8 @@ mod tests {
         pear_ui_close(ui);
     }
 
-    // Set PEAR_UI_C_LIB to the built shared library to also link and run
-    // the program with ASan and UBSan, not just compile its assertions.
+    // Set PEAR_UI_C_LIB to the shared library (import library on Windows)
+    // to also run the program. Unix builds add ASan and UBSan.
     #[test]
     fn c_contract() {
         let mut c = String::from("#include \"pear_ui.h\"\n#include <assert.h>\n");
@@ -1325,18 +1468,27 @@ int main(void) {
 "#,
         );
         let cwd = std::env::current_dir().unwrap();
-        let binary = cwd.join(format!("pear-ui-c-{}", std::process::id()));
-        let mut cc = Command::new("cc");
+        let lib = std::env::var_os("PEAR_UI_C_LIB").map(|p| std::path::absolute(p).unwrap());
+        // The Windows loader checks the executable's directory for pear_ui_host.dll.
+        let out = lib
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(&cwd);
+        let binary = out.join(format!(
+            "pear-ui-c-{}{}",
+            std::process::id(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        let compiler = if cfg!(windows) { "clang" } else { "cc" };
+        let mut cc = Command::new(compiler);
         cc.env("TMPDIR", &cwd)
             .args(["-std=c11", "-I../../runtime/ui", "-x", "c", "-"]);
-        let lib = std::env::var_os("PEAR_UI_C_LIB");
-        if let Some(lib) = &lib {
-            let path = std::path::Path::new(lib).canonicalize().unwrap();
-            cc.args(["-fsanitize=address,undefined", "-x", "none"])
-                .arg(&path)
-                .arg(format!("-Wl,-rpath,{}", path.parent().unwrap().display()))
-                .arg("-o")
-                .arg(&binary);
+        if let Some(path) = &lib {
+            if !cfg!(windows) {
+                cc.arg("-fsanitize=address,undefined")
+                    .arg(format!("-Wl,-rpath,{}", out.display()));
+            }
+            cc.args(["-x", "none"]).arg(path).arg("-o").arg(&binary);
         } else {
             cc.arg("-fsyntax-only");
         }
