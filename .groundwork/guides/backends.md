@@ -15,6 +15,10 @@ If a callback later needs the boxed entry, ORC compiles only that wrapper.
 `orc_reuses_a_function_across_direct_and_callback_calls` checks both call
 orders with one cache. It then repeats the first case with cached bitcode.
 
+The headless UI test also links `std.desktop` and `std.gpu` together on macOS
+and on Linux when `pkg-config --exists gtk+-3.0` succeeds. Install the GTK 3
+development package on Linux to cover both the JIT loader and native linker.
+
 Set `PEAR_BACKEND_EVIDENCE` to retain Fibonacci LLVM IR, WebAssembly
 and measured output. The Groundwork driver sets it for the run's evidence.
 Tool failure tests run in child processes so their environment overrides cannot
